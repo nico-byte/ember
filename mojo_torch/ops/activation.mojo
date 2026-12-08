@@ -1,27 +1,20 @@
-from mojo_torch import Tensor
+from mojo_torch.tensor import Tensor
 
 
-fn relu[Type: DType](x: Tensor[Type]) -> Tensor[Type]:
+def relu[dtype: DType](x: Tensor[dtype]) -> Tensor[dtype]:
     """ReLU activation: max(0, x)."""
-    var output = Tensor[Type](x.layout.shape)
+    var output = Tensor[dtype](x.layout.shape)
     for i in range(x.size):
-        var val = x.data.load(i)
-        if val > 0:
-            output.data.store(i, val)
-        else:
-            output.data.store(i, 0.0)
+        output.data.unsafe_store(i, max(x.data.unsafe_load(i), 0))
     return output^
 
 
-fn relu_backward[
-    Type: DType
-](output: Tensor[Type], grad_output: Tensor[Type]) -> Tensor[Type]:
-    """ReLU backward: gradient = grad_output if output > 0 else 0."""
-    var grad_input = Tensor[Type](grad_output.layout.shape)
+def relu_backward[
+    dtype: DType
+](output: Tensor[dtype], grad_output: Tensor[dtype]) -> Tensor[dtype]:
+    """ReLU backward: pass the gradient through where the output is positive."""
+    var grad_input = Tensor[dtype](grad_output.layout.shape)
     for i in range(grad_output.size):
-        var out_val = output.data.load(i)
-        if out_val > 0:
-            grad_input.data.store(i, grad_output.data.load(i))
-        else:
-            grad_input.data.store(i, 0.0)
+        if output.data.unsafe_load(i) > 0:
+            grad_input.data.unsafe_store(i, grad_output.data.unsafe_load(i))
     return grad_input^

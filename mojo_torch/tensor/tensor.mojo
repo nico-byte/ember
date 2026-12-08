@@ -1,473 +1,380 @@
-from memory import memcpy
-from memory.unsafe_pointer import UnsafePointer
-from sys import simd_width_of
-from memory import memset_zero, stack_allocation
-from random import randn, rand, seed
-from algorithm.functional import vectorize, parallelize
-from collections.list import List
-from python import Python, PythonObject, ConvertibleFromPython
-import random
+from std.memory import unsafe_memcpy, unsafe_memset_zero
+from std.memory.alloc import unsafe_alloc
+from std.sys import simd_width_of
+from std.algorithm import vectorize
+from std.python import Python, PythonObject
+import std.random as random
 
-alias type = DType.float32
-alias nelts = simd_width_of[Scalar[type]]()
+comptime DataPointer[dtype: DType] = MutPointer[
+    Scalar[dtype], MutUntrackedOrigin
+]
+"""Raw storage pointer used by `Tensor`."""
 
 
-struct LayoutTensor(Copyable, Movable, Writable):
+def _row_major_strides(shape: List[Int]) -> List[Int]:
+    """Strides of a C-contiguous (row-major) tensor with the given shape."""
+    var strides = List[Int](length=len(shape), fill=0)
+    var stride = 1
+    for i in reversed(range(len(shape))):
+        strides[i] = stride
+        stride *= shape[i]
+    return strides^
+
+
+struct LayoutTensor(Copyable, Writable):
+    """Shape and strides of a tensor."""
+
     var shape: List[Int]
     var strides: List[Int]
 
-    fn __init__(out self, shape: List[Int]):
+    def __init__(out self, shape: List[Int]):
         self.shape = shape.copy()
-        self.strides = List[Int]()
+        self.strides = _row_major_strides(shape)
 
-        # Compute strides for row-major (C-contiguous) layout
-        var stride = 1
-        for i in range(shape.__len__() - 1, -1, -1):
-            self.strides.append(stride)
-            stride *= shape[i]
-
-        # Reverse strides to match shape order
-        var reversed_strides = List[Int]()
-        for i in range(self.strides.__len__() - 1, -1, -1):
-            reversed_strides.append(self.strides[i])
-        self.strides = reversed_strides.copy()
-
-    fn __init__(out self, shape: List[Int], strides: List[Int]):
+    def __init__(out self, shape: List[Int], strides: List[Int]):
         self.shape = shape.copy()
         self.strides = strides.copy()
 
-    fn __init__(out self, shape: Tuple[Int, Int], strides: Tuple[Int, Int]):
-        self.shape = List[Int](shape[0], shape[1])
-        self.strides = List[Int](strides[0], strides[1])
+    def __init__(out self, shape: Tuple[Int, Int], strides: Tuple[Int, Int]):
+        self.shape = [shape[0], shape[1]]
+        self.strides = [strides[0], strides[1]]
 
-    fn __init__(out self, shape: Tuple[Int, Int]):
-        self.strides = List[Int](shape[1], 1)
-        self.shape = List[Int](shape[0], shape[1])
+    def __init__(out self, shape: Tuple[Int, Int]):
+        self.shape = [shape[0], shape[1]]
+        self.strides = [shape[1], 1]
 
-    @always_inline("nodebug")
-    fn __call__(self, indices: List[Int]) -> Int:
+    @always_inline
+    def __call__(self, indices: List[Int]) -> Int:
+        """Flat offset of a multi-dimensional index."""
         var offset = 0
-        for d in range(indices.__len__()):
+        for d in range(len(indices)):
             offset += indices[d] * self.strides[d]
         return offset
 
-    @always_inline("nodebug")
-    fn size(self) -> Int:
+    @always_inline
+    def rank(self) -> Int:
+        return len(self.shape)
+
+    @always_inline
+    def size(self) -> Int:
         var total = 1
-        for shape in self.shape:
-            total *= shape
+        for dim in self.shape:
+            total *= dim
         return total
 
-    @always_inline("nodebug")
-    fn write_to[W: Writer](self, mut writer: W):
+    def write_to(self, mut writer: Some[Writer]):
         writer.write("Shape: ")
         for dim in self.shape:
             writer.write(dim, " ")
         writer.write("| Strides: ")
         for stride in self.strides:
             writer.write(stride, " ")
-        writer.write("\n")
 
 
-struct Tensor[Type: DType](Copyable, ImplicitlyCopyable, Movable):
+struct Tensor[dtype: DType](Copyable):
+    """N-dimensional row-major tensor.
+
+    A tensor either owns its storage (freed on destruction, deep-copied on
+    `.copy()`) or is a non-owning view created from a raw pointer, e.g. by
+    `slice()`. Views must not outlive the tensor they point into.
     """
-    N-dimensional Tensor.
-    """
 
-    var data: UnsafePointer[Scalar[Type]]
+    comptime simd_width = simd_width_of[Self.dtype]()
+
+    var data: DataPointer[Self.dtype]
     var size: Int
     var layout: LayoutTensor
+    var _owns_data: Bool
 
-    fn __init__(out self, dims: List[Int]):
-        self.layout = LayoutTensor(dims)
-        self.size = self.layout.size()
-        self.data = UnsafePointer[Scalar[Type]].alloc(self.size)
-        memset_zero(self.data, self.size)
+    # ===------------------------------------------------------------------=== #
+    # Construction and lifecycle
+    # ===------------------------------------------------------------------=== #
 
-    fn __init__(out self, *dims: Int):
-        shape = [dim for dim in dims]
-        self.layout = LayoutTensor(shape)
-        self.size = self.layout.size()
-        self.data = UnsafePointer[Scalar[Type]].alloc(self.size)
-        memset_zero(self.data, self.size)
+    def __init__(out self, var layout: LayoutTensor):
+        """Allocate a zero-initialized tensor with the given layout."""
+        self.size = layout.size()
+        self.layout = layout^
+        # Always allocate at least one element so scalar tensors work.
+        self.data = unsafe_alloc[Scalar[Self.dtype]](max(self.size, 1))
+        unsafe_memset_zero(self.data, max(self.size, 1))
+        self._owns_data = True
 
-    fn __init__(out self, dims: List[Int], default_value: Scalar[Type]):
-        self.layout = LayoutTensor(dims)
-        self.size = self.layout.size()
-        self.data = UnsafePointer[Scalar[Type]].alloc(self.size)
-        for i in range(self.size):
-            self.data.store(i, default_value)
+    def __init__(out self, shape: List[Int]):
+        self = Self(LayoutTensor(shape))
 
-    fn __init__(out self, *dims: Int, default_value: Scalar[Type]):
-        shape = [dim for dim in dims]
-        self.layout = LayoutTensor(shape)
-        self.size = self.layout.size()
-        self.data = UnsafePointer[Scalar[Type]].alloc(self.size)
-        for i in range(self.size):
-            self.data.store(i, default_value)
+    def __init__(out self, *dims: Int):
+        var shape = List[Int]()
+        for dim in dims:
+            shape.append(dim)
+        self = Self(LayoutTensor(shape))
 
-    fn __init__(
-        out self, data: UnsafePointer[Scalar[Type]], var layout: LayoutTensor
+    def __init__(out self, shape: List[Int], fill: Scalar[Self.dtype]):
+        self = Self(shape)
+        self.fill(fill)
+
+    def __init__(
+        out self, data: DataPointer[Self.dtype], var layout: LayoutTensor
     ):
-        self.data = UnsafePointer[Scalar[Type]](data)
-        self.layout = layout.copy()
-        self.size = self.layout.size()
-
-    fn __init__(out self, data: UnsafePointer[Scalar[Type]], shape: Tuple[Int, Int]):
+        """Create a non-owning view over existing memory."""
         self.data = data
-        self.layout = LayoutTensor(shape)
-        self.size = self.layout.size()
+        self.size = layout.size()
+        self.layout = layout^
+        self._owns_data = False
+
+    def __init__(
+        out self, data: DataPointer[Self.dtype], shape: Tuple[Int, Int]
+    ):
+        """Create a non-owning 2D row-major view over existing memory."""
+        self = Self(data, LayoutTensor(shape))
+
+    def __init__(out self, *, copy: Self):
+        """Deep copy: the result always owns a contiguous copy of the data."""
+        self.layout = copy.layout.copy()
+        self.size = copy.size
+        self.data = unsafe_alloc[Scalar[Self.dtype]](max(self.size, 1))
+        unsafe_memcpy(dest=self.data, src=copy.data, count=max(self.size, 1))
+        self._owns_data = True
+
+    def __deinit__(deinit self):
+        if self._owns_data:
+            self.data.unsafe_free()
 
     @staticmethod
-    fn from_numpy(numpy_array: PythonObject) -> Self:
-        """Create a Tensor from a NumPy ndarray."""
-        try:
-            var np = Python.import_module("numpy")
-
-            # Get shape from numpy array
-            var np_shape = numpy_array.shape
-            var ndim = np_shape.__len__()
-
-            # Create shape vector
-            var shape_list = List[Int]()
-            var total_size = 1
-            for i in range(ndim):
-                var dim = Int(np_shape[i])
-                shape_list.append(dim)
-                total_size *= dim
-
-            # Flatten numpy array to get values
-            var flattened = numpy_array.flatten()
-
-            # Create tensor and populate data
-            var tensor = Self(total_size)
-            tensor.layout.shape = shape_list^
-
-            # Copy values from numpy array
-            for i in range(total_size):
-                tensor.data.store(i, Scalar[Type](flattened[i]))
-
-            tensor.layout.strides = tensor._compute_strides()
-            return tensor^
-        except:
-            print("Failed to create Tensor from numpy array")
-            return Self()
-
-    @staticmethod
-    fn scalar(value: Float32) -> Self:
-        """Create a scalar tensor with empty shape."""
-        var tensor = Self()  # No dimensions = scalar
-        tensor.data.store(0, Scalar[Type](value))
+    def scalar(value: Scalar[Self.dtype]) -> Self:
+        """Create a 0-dimensional (scalar) tensor."""
+        var tensor = Self(List[Int]())
+        tensor.data.unsafe_store(0, value)
         return tensor^
 
-    @always_inline("nodebug")
-    fn slice(self, i: Int, j: Int, ir: Int, jr: Int) -> Self:
-        var shape = (ir, jr)
-        var strides = (self.layout.strides[0], self.layout.strides[1])
-        var offset = self.layout([i, j])
-        return Tensor(self.data + offset, LayoutTensor(shape, strides))
+    @staticmethod
+    def from_numpy(array: PythonObject) raises -> Self:
+        """Create a tensor from a NumPy ndarray (copies the data)."""
+        var shape = List[Int]()
+        for i in range(Int(py=array.ndim)):
+            shape.append(Int(py=array.shape[i]))
 
-    fn _compute_strides(self) -> List[Int]:
-        """Compute strides based on shape for row-major order."""
-        # For scalar tensors (empty shape), return empty strides
-        if self.layout.shape.__len__() == 0:
-            return List[Int]()
+        var tensor = Self(shape)
+        var flat = array.flatten()
+        for i in range(tensor.size):
+            tensor.data.unsafe_store(i, Scalar[Self.dtype](py=flat[i]))
+        return tensor^
 
-        var strides = List[Int]()
-        var stride = 1
-        for i in range(self.layout.shape.__len__() - 1, -1, -1):
-            strides.append(stride)
-            stride *= self.layout.shape[i]
-
-        # Reverse strides to match dimension order
-        var result = List[Int]()
-        for i in range(strides.__len__() - 1, -1, -1):
-            result.append(strides[i])
-        return result^
-
-    fn _flat_index(self, indices: VariadicList[Int]) -> Int:
-        """Convert multi-dimensional indices to flat index."""
-        # For scalar tensors, always return index 0
-        if self.layout.shape.__len__() == 0:
-            return 0
-        var idx = 0
-        for i in range(indices.__len__()):
-            idx += indices[i] * self.layout.strides[i]
-        return idx
-
-    fn __getitem__(self, *indices: Int) -> Scalar[Type]:
-        return self.data.load(self._flat_index(indices))
-
-    fn __setitem__(self, *indices: Int, val: Scalar[Type]):
-        self.data.store(self._flat_index(indices), val)
-
-    fn __setitem__(self, rhs: Tensor[Type]):
+    def fill(mut self, value: Scalar[Self.dtype]):
         for i in range(self.size):
-            self.data.store(i, rhs.data.load(i))
+            self.data.unsafe_store(i, value)
 
-    fn __len__(self) -> Int:
+    def rand(mut self):
+        """Fill with uniform random values in [0, 1)."""
+        random.rand(self.data, self.size)
+
+    # ===------------------------------------------------------------------=== #
+    # Indexing
+    # ===------------------------------------------------------------------=== #
+
+    @always_inline
+    def rank(self) -> Int:
+        return self.layout.rank()
+
+    @always_inline
+    def shape(self) -> ref[self.layout.shape] List[Int]:
+        return self.layout.shape
+
+    @always_inline
+    def slice(self, i: Int, j: Int, rows: Int, cols: Int) -> Self:
+        """Non-owning 2D view of `rows x cols` elements starting at (i, j)."""
+        var offset = self.layout([i, j])
+        return Self(
+            self.data.unsafe_offset(offset),
+            LayoutTensor(
+                (rows, cols), (self.layout.strides[0], self.layout.strides[1])
+            ),
+        )
+
+    def __getitem__(self, *indices: Int) -> Scalar[Self.dtype]:
+        var offset = 0
+        for i in range(len(indices)):
+            offset += indices[i] * self.layout.strides[i]
+        return self.data.unsafe_load(offset)
+
+    def __setitem__(mut self, *indices: Int, val: Scalar[Self.dtype]):
+        var offset = 0
+        for i in range(len(indices)):
+            offset += indices[i] * self.layout.strides[i]
+        self.data.unsafe_store(offset, val)
+
+    def __len__(self) -> Int:
         return self.size
 
-    fn __copyinit__(out self, other: Self):
-        self.layout = other.layout.copy()
-        self.size = other.size
-        self.data = UnsafePointer[Scalar[Type]].alloc(other.size)
-        memcpy(self.data, other.data, other.size)
+    def item(self) -> Scalar[Self.dtype]:
+        """Value of a single-element tensor."""
+        if self.size != 1:
+            print(
+                "Warning: item() called on a tensor with", self.size, "elements"
+            )
+        return self.data.unsafe_load(0)
 
-    # fn reshape(self, *new_dims: Int) -> Tensor:
-    #    """Reshape tensor to new dimensions."""
-    #    var new_size = 1
-    #    for dim in new_dims:
-    #        new_size *= dim
-    #    if new_size != self.size:
-    #        print("Reshape failed: total size mismatch")
-    #        return Self()
-    #    var new_tensor = Self(*new_dims)
-    #    memcpy(new_tensor.data, self.data, self.size)
-    #    return new_tensor
+    # ===------------------------------------------------------------------=== #
+    # Comparison
+    # ===------------------------------------------------------------------=== #
 
-    fn __lt__(self, rhs: Tensor[Type]) -> Bool:
+    def __eq__(self, rhs: Self) -> Bool:
+        if self.layout.shape != rhs.layout.shape:
+            return False
         for i in range(self.size):
-            if self.data.load(i) < rhs.data.load(i):
-                return True
-        return False
-
-    fn __gt__(self, rhs: Tensor[Type]) -> Bool:
-        for i in range(self.size):
-            if self.data.load(i) > rhs.data.load(i):
-                return True
-        return False
-
-    fn __eq__(self, rhs: Tensor[Type]) -> Bool:
-        for i in range(self.size):
-            var self_val: Scalar[Type] = self.data.load(i)
-            var rhs_val: Scalar[Type] = rhs.data.load(i)
-            if self_val < rhs_val or self_val > rhs_val:
+            if self.data.unsafe_load(i) != rhs.data.unsafe_load(i):
                 return False
         return True
 
-    fn __ne__(self, rhs: Tensor[Type]) -> Bool:
+    def __ne__(self, rhs: Self) -> Bool:
         return not self == rhs
 
-    fn __ge__(self, rhs: Tensor[Type]) -> Bool:
-        return self > rhs or self == rhs
+    # ===------------------------------------------------------------------=== #
+    # Elementwise arithmetic
+    # ===------------------------------------------------------------------=== #
 
-    fn __le__(self, rhs: Tensor[Type]) -> Bool:
-        return self < rhs or self == rhs
+    @always_inline
+    def _binary[
+        op: def[w: Int](SIMD[Self.dtype, w], SIMD[Self.dtype, w]) thin -> SIMD[
+            Self.dtype, w
+        ]
+    ](self, rhs: Self) -> Self:
+        var out = Self(self.layout.shape)
 
-    fn __add__(self, rhs: Tensor[Type]) -> Tensor[Type]:
-        var new_tensor: Tensor[Type] = Tensor[Type](self.layout.shape)
-        for i in range(self.size):
-            new_tensor.data.store(i, self.data.load(i) + rhs.data.load(i))
-        return new_tensor^
+        def body[w: Int](i: Int) {mut out, imm self, imm rhs}:
+            out.data.unsafe_store(
+                i,
+                op[w](
+                    self.data.unsafe_load[width=w](i),
+                    rhs.data.unsafe_load[width=w](i),
+                ),
+            )
 
-    fn __pow__(self, rhs: Tensor[Type]) -> Tensor[Type]:
-        var new_tensor: Tensor[Type] = Tensor[Type](self.layout.shape)
-        for i in range(self.size):
-            new_tensor.data.store(i, self.data.load(i) ** rhs.data.load(i))
-        return new_tensor^
+        vectorize[Self.simd_width](self.size, body)
+        return out^
 
-    fn __sub__(self, rhs: Tensor[Type]) -> Tensor[Type]:
-        var new_tensor: Tensor[Type] = Tensor[Type](self.layout.shape)
-        for i in range(self.size):
-            new_tensor.data.store(i, self.data.load(i) - rhs.data.load(i))
-        return new_tensor^
+    @always_inline
+    def _binary_scalar[
+        op: def[w: Int](SIMD[Self.dtype, w], SIMD[Self.dtype, w]) thin -> SIMD[
+            Self.dtype, w
+        ]
+    ](self, rhs: Scalar[Self.dtype]) -> Self:
+        var out = Self(self.layout.shape)
 
-    fn __mul__(self, rhs: Tensor[Type]) -> Tensor[Type]:
-        var new_tensor: Tensor[Type] = Tensor[Type](self.layout.shape)
-        for i in range(self.size):
-            new_tensor.data.store(i, self.data.load(i) * rhs.data.load(i))
-        return new_tensor^
+        def body[w: Int](i: Int) {mut out, imm self, imm rhs}:
+            out.data.unsafe_store(
+                i,
+                op[w](
+                    self.data.unsafe_load[width=w](i), SIMD[Self.dtype, w](rhs)
+                ),
+            )
 
-    fn __truediv__(self, rhs: Tensor[Type]) -> Tensor[Type]:
-        var new_tensor: Tensor[Type] = Tensor[Type](self.layout.shape)
-        for i in range(self.size):
-            new_tensor.data.store(i, self.data.load(i) / rhs.data.load(i))
-        return new_tensor^
+        vectorize[Self.simd_width](self.size, body)
+        return out^
 
-    fn __add__(self, rhs: Scalar[Type]) -> Tensor[Type]:
-        var new_tensor: Tensor[Type] = Tensor[Type](self.layout.shape)
-        for i in range(self.size):
-            new_tensor.data.store(i, self.data.load(i) + rhs)
-        return new_tensor^
+    def __add__(self, rhs: Self) -> Self:
+        return self._binary[_add[Self.dtype, ...]](rhs)
 
-    fn __pow__(self, rhs: Scalar[Type]) -> Tensor[Type]:
-        var new_tensor: Tensor[Type] = Tensor[Type](self.layout.shape)
-        for i in range(self.size):
-            new_tensor.data.store(i, self.data.load(i) ** rhs)
-        return new_tensor^
+    def __sub__(self, rhs: Self) -> Self:
+        return self._binary[_sub[Self.dtype, ...]](rhs)
 
-    fn __sub__(self, rhs: Scalar[Type]) -> Tensor[Type]:
-        var new_tensor: Tensor[Type] = Tensor[Type](self.layout.shape)
-        for i in range(self.size):
-            new_tensor.data.store(i, self.data.load(i) - rhs)
-        return new_tensor^
+    def __mul__(self, rhs: Self) -> Self:
+        return self._binary[_mul[Self.dtype, ...]](rhs)
 
-    fn __mul__(self, rhs: Scalar[Type]) -> Tensor[Type]:
-        var new_tensor: Tensor[Type] = Tensor[Type](self.layout.shape)
-        for i in range(self.size):
-            new_tensor.data.store(i, self.data.load(i) * rhs)
-        return new_tensor^
+    def __truediv__(self, rhs: Self) -> Self:
+        return self._binary[_div[Self.dtype, ...]](rhs)
 
-    fn __truediv__(self, rhs: Scalar[Type]) -> Tensor[Type]:
-        var new_tensor: Tensor[Type] = Tensor[Type](self.layout.shape)
-        for i in range(self.size):
-            new_tensor.data.store(i, self.data.load(i) / rhs)
-        return new_tensor^
+    def __pow__(self, rhs: Self) -> Self:
+        return self._binary[_pow[Self.dtype, ...]](rhs)
 
-    fn __matmul__(self, rhs: Tensor[Type]) -> Tensor[Type]:
-        """
-        Optimized matrix multiplication supporting 2D tensors.
-        2D: [m, k] @ [k, n] -> [m, n].
-        """
-        if self.layout.shape.__len__() == 2 and rhs.layout.shape.__len__() == 2:
-            # 2D matrix multiplication
-            var m = self.layout.shape[0]
-            var k = self.layout.shape[1]
-            var n = rhs.layout.shape[0]
-            var p = rhs.layout.shape[1]
+    def __add__(self, rhs: Scalar[Self.dtype]) -> Self:
+        return self._binary_scalar[_add[Self.dtype, ...]](rhs)
 
-            if k != n:
-                print(
-                    "MatMul not possible -> self.cols: "
-                    + String(k)
-                    + " != rhs.rows: "
-                    + String(n)
-                )
-                return Tensor[Type](0)
+    def __sub__(self, rhs: Scalar[Self.dtype]) -> Self:
+        return self._binary_scalar[_sub[Self.dtype, ...]](rhs)
 
-            var C: Tensor[Type] = Tensor[Type](m, p)
+    def __mul__(self, rhs: Scalar[Self.dtype]) -> Self:
+        return self._binary_scalar[_mul[Self.dtype, ...]](rhs)
 
-            @parameter
-            fn calc_row(row: Int):
-                for col_block in range(0, p, nelts * 4):
-                    for k_val in range(k):
+    def __truediv__(self, rhs: Scalar[Self.dtype]) -> Self:
+        return self._binary_scalar[_div[Self.dtype, ...]](rhs)
 
-                        @parameter
-                        fn dot[nelts_inner: Int](col: Int):
-                            var c_val = C.data.load[width=nelts_inner](
-                                row * p + col + col_block
-                            )
-                            var a_val = self.data.load(row * k + k_val)
-                            var b_val = rhs.data.load[width=nelts_inner](
-                                k_val * p + col + col_block
-                            )
-                            C.data.store[width=nelts_inner](
-                                row * p + col + col_block, c_val + a_val * b_val
-                            )
+    def __pow__(self, rhs: Scalar[Self.dtype]) -> Self:
+        return self._binary_scalar[_pow[Self.dtype, ...]](rhs)
 
-                        vectorize[dot, nelts](min(nelts * 4, p - col_block))
+    # ===------------------------------------------------------------------=== #
+    # Shape manipulation
+    # ===------------------------------------------------------------------=== #
 
-            parallelize[calc_row](m, m)
-            return C^
-        else:
-            print("MatMul only supported for 2D tensors (matrices)")
-            return Tensor[Type](0)
+    def reshape(self, shape: List[Int]) raises -> Self:
+        """Return a contiguous copy with a new shape of the same size."""
+        var result = Self(shape)
+        if result.size != self.size:
+            raise Error(
+                "reshape: cannot reshape ",
+                self.size,
+                " elements into a tensor of ",
+                result.size,
+            )
+        unsafe_memcpy(dest=result.data, src=self.data, count=self.size)
+        return result^
 
-    fn pow(self, rhs: Tensor[Type][]) -> Tensor[Type]:
-        var new_tensor: Tensor[Type] = Tensor[Type](self.layout.shape)
-        for i in range(self.size):
-            new_tensor.data.store(i, rhs.data.load(i) ** self.data.load(i))
-        return new_tensor^
+    def T(self) raises -> Self:
+        """Transpose of a 2D tensor, returned as a contiguous tensor."""
+        if self.rank() != 2:
+            raise Error("T() is only defined for 2D tensors")
+        return self.transpose(0, 1)
 
-    fn T(self) -> Tensor[Type]:
-        """
-        Transpose a 2D tensor (matrix) - swaps rows and columns.
-        Shape [m, n] becomes [n, m].
-        Returns a row-major (C-contiguous) tensor.
-        """
-        if self.layout.shape.__len__() != 2:
-            print("Transpose only supported for 2D tensors")
-            return Tensor[Type](0)
+    def transpose(self, axis1: Int, axis2: Int) raises -> Self:
+        """Swap two axes, returning a contiguous (row-major) tensor."""
+        var rank = self.rank()
+        if axis1 < 0 or axis1 >= rank or axis2 < 0 or axis2 >= rank:
+            raise Error("transpose: axes out of range for rank ", rank)
 
-        var m = self.layout.shape[0]
-        var n = self.layout.shape[1]
-        var new_tensor: Tensor[Type] = Tensor[Type](n, m)
+        var new_shape = self.layout.shape.copy()
+        new_shape[axis1] = self.layout.shape[axis2]
+        new_shape[axis2] = self.layout.shape[axis1]
 
-        for i in range(m):
-            for j in range(n):
-                new_tensor.data.store(
-                    j * m + i,
-                    self.data.load(
-                        i * self.layout.strides[0] + j * self.layout.strides[1]
-                    ),
-                )
+        # Strides to read `self` in the order of the transposed tensor.
+        var src_strides = self.layout.strides.copy()
+        src_strides[axis1] = self.layout.strides[axis2]
+        src_strides[axis2] = self.layout.strides[axis1]
 
-        return new_tensor^
+        var result = Self(new_shape)
+        for flat in range(result.size):
+            var rem = flat
+            var src = 0
+            for d in reversed(range(rank)):
+                src += (rem % new_shape[d]) * src_strides[d]
+                rem //= new_shape[d]
+            result.data.unsafe_store(flat, self.data.unsafe_load(src))
+        return result^
 
-    fn transpose(self, axis1: Int, axis2: Int) -> Tensor[Type]:
-        """
-        Transpose arbitrary axes in an N-dimensional tensor.
-        Swaps the dimensions at axis1 and axis2.
-        Returns a row-major (C-contiguous) tensor.
-        """
-        if (
-            axis1 < 0
-            or axis1 >= self.layout.shape.__len__()
-            or axis2 < 0
-            or axis2 >= self.layout.shape.__len__()
-        ):
-            print("Invalid axes for transpose")
-            return Tensor[Type](0)
 
-        # Create new shape with swapped dimensions
-        var new_shape = List[Int]()
-        for i in range(self.layout.shape.__len__()):
-            if i == axis1:
-                new_shape.append(self.layout.shape[axis2])
-            elif i == axis2:
-                new_shape.append(self.layout.shape[axis1])
-            else:
-                new_shape.append(self.layout.shape[i])
+# ===----------------------------------------------------------------------=== #
+# Elementwise kernels
+# ===----------------------------------------------------------------------=== #
 
-        var new_tensor = Tensor[Type](new_shape)
 
-        # Create index arrays for iteration
-        var old_indices = List[Int]()
-        for _ in range(self.layout.shape.__len__()):
-            old_indices.append(0)
+@always_inline
+def _add[d: DType, w: Int](a: SIMD[d, w], b: SIMD[d, w]) -> SIMD[d, w]:
+    return a + b
 
-        var new_indices = List[Int]()
-        for _ in range(new_shape.__len__()):
-            new_indices.append(0)
 
-        # Copy data with proper transposition to row-major layout
-        for new_flat_idx in range(new_tensor.size):
-            # Convert new flat index to multi-dimensional indices
-            var idx = new_flat_idx
-            for i in range(new_shape.__len__() - 1, -1, -1):
-                new_indices[i] = idx % new_shape[i]
-                idx /= new_shape[i]
+@always_inline
+def _sub[d: DType, w: Int](a: SIMD[d, w], b: SIMD[d, w]) -> SIMD[d, w]:
+    return a - b
 
-            # Map new indices back to old indices (inverse transpose)
-            for i in range(old_indices.__len__()):
-                if i == axis1:
-                    old_indices[i] = new_indices[axis2]
-                elif i == axis2:
-                    old_indices[i] = new_indices[axis1]
-                else:
-                    old_indices[i] = new_indices[i]
 
-            # Calculate old flat index using old strides
-            var old_flat_idx = 0
-            for i in range(old_indices.__len__()):
-                old_flat_idx += old_indices[i] * self.layout.strides[i]
+@always_inline
+def _mul[d: DType, w: Int](a: SIMD[d, w], b: SIMD[d, w]) -> SIMD[d, w]:
+    return a * b
 
-            new_tensor.data.store(new_flat_idx, self.data.load(old_flat_idx))
 
-        return new_tensor^
+@always_inline
+def _div[d: DType, w: Int](a: SIMD[d, w], b: SIMD[d, w]) -> SIMD[d, w]:
+    return a / b
 
-    fn rand(mut self):
-        random.rand(self.data, self.layout.size())
 
-    fn scalar(self) -> Scalar[Type]:
-        """Return the scalar value of a scalar tensor."""
-        if self.layout.shape.__len__() != 0:
-            print("Warning: scalar() called on non-scalar tensor")
-        return self.data.load(0)
-
-    fn item(self) -> Scalar[Type]:
-        """Extract scalar value from a scalar tensor."""
-        if self.layout.shape.__len__() != 0:
-            print("Warning: item() called on non-scalar tensor")
-        return self.data.load(0)
+@always_inline
+def _pow[d: DType, w: Int](a: SIMD[d, w], b: SIMD[d, w]) -> SIMD[d, w]:
+    return a**b

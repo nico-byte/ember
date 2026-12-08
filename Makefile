@@ -1,38 +1,40 @@
 # Mojo-Torch Makefile
 
-.PHONY: test test-pytorch test-all clean help list-tests
+MOJO := uv run mojo
+SOURCES := mojo_torch test main.mojo benchmark_matmul.mojo
 
-# Default target
+.PHONY: help test list-tests run bench format clean
+
 help:
 	@echo "Mojo-Torch Build System"
 	@echo "=========================="
 	@echo "Available targets:"
 	@echo "  test        - Run all Mojo tests"
 	@echo "  list-tests  - List available test files"
+	@echo "  run         - Run main.mojo (matmul timings + Linear demo)"
+	@echo "  bench       - Run the GFLOP/s benchmark and plot it"
+	@echo "  format      - Format Mojo and Python sources"
 	@echo "  clean       - Clean build artifacts"
-	@echo "  help        - Show this help message"
 
-# Run Mojo tests
 test:
 	@echo "Running Mojo Test Suite..."
 	@cd test && uv run python3 run.py
 
-# List available test files
 list-tests:
-	@echo "Available test files:"
-	@find test -name "*_test.mojo" -type f | sed 's|test/||' | sort
+	@cd test && uv run python3 run.py --list
+
+run:
+	@$(MOJO) run -I . main.mojo
+
+bench:
+	@$(MOJO) run -I . benchmark_matmul.mojo
 
 format:
-	@echo "Formatting Mojo source files..."
-	@find . -name "*.mojo" -type f -exec uv run mojo format {} \;
-	@echo "Formatting Python source files..."
+	@$(MOJO) format $(SOURCES)
 	@uv run ruff format .
-	@echo "Formatting complete."
 
-# Clean build artifacts
 clean:
-	@echo "Cleaning build artifacts..."
 	@find . -name "*.pyc" -delete
 	@find . -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
-	@find . -name "temp_test_main.mojo" -delete 2>/dev/null || true
+	@find . -name "temp_*_test.mojo" -delete 2>/dev/null || true
 	@echo "Clean complete"

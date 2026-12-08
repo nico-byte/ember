@@ -1,18 +1,17 @@
 [project]
 name = "mojo-torch"
-version = "0.1.0"
-description = "Add your description here"
+version = "0.2.0"
+description = "A small PyTorch-style tensor library written in Mojo"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "matplotlib>=3.10.7",
-    "max>=25.6.1",
-    "mojo>=0.25.6.0",
+    "mojo==1.2.0",
+    # `max.algorithm.parallelize` (moved out of the Mojo stdlib in 1.x).
+    "max==26.7.0",
     "numpy>=2.3.4",
-    "ruff>=0.14.1",
     "torch>=2.9.0",
+    "matplotlib>=3.10.7",
 ]
 
-# [[tool.uv.index]]
-# name = "mojo"
-# url = "https://dl.modular.com/public/nightly/python/simple/"
+[dependency-groups]
+dev = ["ruff>=0.14.1"]

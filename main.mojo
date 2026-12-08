@@ -1,121 +1,85 @@
+from std.python import Python
+from std.time import perf_counter_ns
+
 from mojo_torch import Tensor, matmul
-from mojo_torch import nn
-from time import perf_counter_ns
-from python import Python
+from mojo_torch.nn import Linear
+
+comptime N = 1024
+comptime NUM_ITER = 500
 
 
-fn main() raises:
-    mojo_shape1 = [1024, 1024]
-    mojo_shape2 = [1024, 1024]
+def report(name: String, total_ns: Float64, min_ns: Float64):
+    print(
+        "matmul (",
+        name,
+        "): avg ",
+        total_ns / NUM_ITER / 1e3,
+        " us, min ",
+        min_ns / 1e3,
+        " us",
+        sep="",
+    )
 
-    python_shape1 = Python.tuple(1024, 1024)
-    python_shape2 = Python.tuple(1024, 1024)
 
-    NUM_ITER = 500
+def main() raises:
+    print("Running", N, "x", N, "matmul benchmarks...")
 
-    print("Running mojo matmul benchmarks...")
-
-    var avg_time = 0.0
-    var min_time = 1e12
-
+    var total = 0.0
+    var best = 1e18
     for _ in range(NUM_ITER):
-        var a = Tensor[DType.float32](mojo_shape1, 1.0)
-        var b = Tensor[DType.float32](mojo_shape2, 1.0)
-
+        var a = Tensor[DType.float32](N, N)
+        var b = Tensor[DType.float32](N, N)
         a.rand()
         b.rand()
 
-        start = perf_counter_ns()
-        var c = matmul(a, b, tiled=True)
-        end = perf_counter_ns()
-        var exec_time = end - start
-        avg_time += Float64(exec_time)
-        min_time = min(min_time, exec_time)
+        var start = perf_counter_ns()
+        var c = matmul(a, b)
+        var elapsed = Float64(perf_counter_ns() - start)
+        _ = c^
+        total += elapsed
+        best = min(best, elapsed)
+    report("mojo", total, best)
 
-        a.data.free()
-        b.data.free()
-        c.data.free()
+    var np = Python.import_module("numpy")
+    var torch = Python.import_module("torch")
+    var shape = Python.tuple(N, N)
 
-    avg_time /= NUM_ITER
-
-    print(
-        "Average time taken for matmul (mojo): ",
-        avg_time / 1e3,
-        " microseconds",
-    )
-    print(
-        "Minimum time taken for matmul (mojo): ",
-        min_time / 1e3,
-        " microseconds",
-    )
-
-    print("\nRunning python matmul benchmarks...")
-    np = Python.import_module("numpy")
-    torch = Python.import_module("torch")
-
-    device = "cpu"
-
-    avg_time = 0.0
-    min_time = 1e12
-
+    total = 0.0
+    best = 1e18
     for _ in range(NUM_ITER):
-        a = np.ones(python_shape1).astype(np.float32)
-        b = np.ones(python_shape2).astype(np.float32)
+        var a = np.ones(shape).astype(np.float32)
+        var b = np.ones(shape).astype(np.float32)
+        var start = perf_counter_ns()
+        _ = np.matmul(a, b)
+        var elapsed = Float64(perf_counter_ns() - start)
+        total += elapsed
+        best = min(best, elapsed)
+    report("numpy", total, best)
 
-        start = perf_counter_ns()
-        c = np.matmul(a, b)
-        end = perf_counter_ns()
-        exec_time = end - start
-        avg_time += Float64(exec_time)
-        min_time = min(min_time, exec_time)
-
-    avg_time /= NUM_ITER
-    print(
-        "Average time taken for matmul (numpy):",
-        avg_time / 1e3,
-        " microseconds",
-    )
-    print(
-        "Minimum time taken for matmul (numpy):",
-        min_time / 1e3,
-        " microseconds",
-    )
-
-    avg_time = 0.0
-    min_time = 1e12
-
+    total = 0.0
+    best = 1e18
     for _ in range(NUM_ITER):
-        torch_a = torch.ones(python_shape1).to(device)
-        torch_b = torch.ones(python_shape2).to(device)
+        var a = torch.ones(shape)
+        var b = torch.ones(shape)
+        var start = perf_counter_ns()
+        _ = torch.matmul(a, b)
+        var elapsed = Float64(perf_counter_ns() - start)
+        total += elapsed
+        best = min(best, elapsed)
+    report("torch", total, best)
 
-        start = perf_counter_ns()
-        c = torch.matmul(torch_a, torch_b)
-        end = perf_counter_ns()
-        exec_time = end - start
-        avg_time += Float64(exec_time)
-        min_time = min(min_time, exec_time)
-
-    avg_time /= NUM_ITER
-    print(
-        "Average time taken for matmul (torch):",
-        avg_time / 1e3,
-        " microseconds",
-    )
-    print(
-        "Minimum time taken for matmul (torch):",
-        min_time / 1e3,
-        " microseconds",
-    )
+    var layer = Linear[DType.float32](512, 256)
+    var input = Tensor[DType.float32](12, 512)  # batch size 12
+    input.rand()
+    var output = layer.forward(input)
+    var grads = layer.backward(input, output)
     print()
-
-    linear_layer = nn.Linear[DType.float32](512, 256, True)
-    var input = Tensor[DType.float32](12, 512)  # Batch size of 12
-    var output = linear_layer.forward(input)
-    var grads = linear_layer.backward(input, output, 0.01)
+    print(layer, "output shape:", output.layout.shape)
     print(
-       "Output shape from Linear layer: [",
-       output.layout.shape[0],
-       ", ",
-       output.layout.shape[1],
-       "]",
+        "grad shapes: input",
+        grads[0].layout.shape,
+        "weight",
+        grads[1].layout.shape,
+        "bias",
+        grads[2].layout.shape,
     )

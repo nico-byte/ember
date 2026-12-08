@@ -48,7 +48,7 @@ def find_test_functions(file_path, test_name):
             content = f.read()
 
         # Find all functions that match the **_test pattern (main test functions)
-        all_functions = re.findall(r"fn\s+(\w+)\s*\([^)]*\)\s*raises?:", content)
+        all_functions = re.findall(r"(?:fn|def)\s+(\w+)\s*\([^)]*\)\s*raises\s*:", content)
         main_functions = []
 
         for func in all_functions:
@@ -69,7 +69,7 @@ def find_test_functions(file_path, test_name):
             ]
 
             for func_name in possible_main_functions:
-                if f"fn {func_name}(" in content:
+                if f"def {func_name}(" in content:
                     main_functions.append(func_name)
                     break
 
@@ -198,7 +198,7 @@ def run_tests(module_name=None, filter_pattern=None):
 
         main_content = f"""{chr(10).join(imports)}
 
-fn main() raises:
+def main() raises:
     print("Running {test_info["name"]} tests...")
     print("="*40)
     
@@ -218,7 +218,7 @@ fn main() raises:
 
             # Run this specific test function
             result = subprocess.run(
-                ["mojo", temp_main_file], capture_output=True, text=True, check=False
+                ["mojo", "run", "-I", "..", temp_main_file], capture_output=True, text=True, check=False
             )
 
             # Parse the results for this test function

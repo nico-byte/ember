@@ -1,1 +1,1 @@
-from .tensor import LayoutTensor, Tensor
+from .tensor import DataPointer, LayoutTensor, Tensor

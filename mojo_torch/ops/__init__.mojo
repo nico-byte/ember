@@ -1,2 +1,2 @@
 from .matmul import matmul
-from .activation import *
+from .activation import relu, relu_backward
