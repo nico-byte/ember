@@ -1,4 +1,4 @@
-from mojo_torch.tensor import Tensor
+from ember.tensor import Tensor
 
 
 def relu[dtype: DType](x: Tensor[dtype]) -> Tensor[dtype]:

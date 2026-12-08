@@ -1,8 +1,8 @@
 from std.python import Python
 from std.time import perf_counter_ns
 
-from mojo_torch import Tensor, matmul
-from mojo_torch.nn import Linear
+from ember import Tensor, matmul
+from ember.nn import Linear
 
 comptime N = 1024
 comptime NUM_ITER = 500

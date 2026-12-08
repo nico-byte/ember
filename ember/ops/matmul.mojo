@@ -14,7 +14,7 @@ from std.utils import IndexList
 
 from max.algorithm import parallelize
 
-from mojo_torch.tensor import DataPointer, LayoutTensor, Tensor
+from ember.tensor import DataPointer, LayoutTensor, Tensor
 
 comptime _SIZE_HINT = 4096
 """Problem-size hint for runtime-shaped matmuls; it only caps the `mc` block,

@@ -1,8 +1,8 @@
 from std.math import sqrt
 import std.random as random
 
-from mojo_torch.tensor import Tensor
-from mojo_torch.ops.matmul import matmul
+from ember.tensor import Tensor
+from ember.ops.matmul import matmul
 
 
 struct Linear[dtype: DType](Writable):

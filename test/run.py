@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Test runner for Mojo-Torch Test Suite
+Test runner for Ember Test Suite
 """
 
 import subprocess
@@ -105,7 +105,7 @@ def detect_module_name():
 
 def run_tests(module_name=None, filter_pattern=None):
     """Run all Mojo test suites and provide pytest-style output"""
-    print("🚀 Mojo-Torch Test Suite Runner")
+    print("🚀 Ember Test Suite Runner")
     print("=" * 50)
 
     # Auto-detect module name if not provided
@@ -389,7 +389,7 @@ def print_pytest_style_summary(test_results_by_function, overall_success):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Run Mojo-Torch test suites with pytest-style output",
+        description="Run Ember test suites with pytest-style output",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:

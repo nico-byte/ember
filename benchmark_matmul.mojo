@@ -4,8 +4,8 @@
 from std.python import Python, PythonObject
 from std.time import perf_counter
 
-from mojo_torch import Tensor
-from mojo_torch.ops.matmul import _matmul
+from ember import Tensor
+from ember.ops.matmul import _matmul
 
 comptime MIN_SIZE = 200
 comptime MAX_SIZE = 4000
@@ -39,7 +39,7 @@ struct Series(Copyable):
 
 
 def benchmark_mojo() raises -> Series:
-    print("Benchmarking mojo_torch")
+    print("Benchmarking ember")
     for _ in range(WARMUP):
         var a = Tensor[F32](MAX_SIZE, MAX_SIZE)
         var b = Tensor[F32](MAX_SIZE, MAX_SIZE)
@@ -106,7 +106,7 @@ def main() raises:
     )
 
     var results: List[Tuple[String, Series]] = [
-        ("mojo_torch", benchmark_mojo()),
+        ("ember", benchmark_mojo()),
         ("numpy", benchmark_python("numpy", np_randn, np.matmul)),
         ("torch (CPU)", benchmark_python("torch", torch.randn, torch.matmul)),
     ]

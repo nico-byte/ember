@@ -1,12 +1,12 @@
-# Mojo-Torch Makefile
+# Ember Makefile
 
 MOJO := uv run mojo
-SOURCES := mojo_torch test main.mojo benchmark_matmul.mojo
+SOURCES := ember test main.mojo benchmark_matmul.mojo
 
 .PHONY: help test list-tests run bench format clean
 
 help:
-	@echo "Mojo-Torch Build System"
+	@echo "Ember Build System"
 	@echo "=========================="
 	@echo "Available targets:"
 	@echo "  test        - Run all Mojo tests"

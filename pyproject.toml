@@ -1,5 +1,5 @@
 [project]
-name = "mojo-torch"
+name = "ember"
 version = "0.2.0"
 description = "A small PyTorch-style tensor library written in Mojo"
 readme = "README.md"

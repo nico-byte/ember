@@ -1,4 +1,4 @@
-# mojo-torch
+# Ember 🔥
 
 A small PyTorch-style tensor library written in [Mojo](https://mojolang.org), built around a
 blocked, SIMD-vectorized and parallel matmul kernel.
@@ -15,8 +15,8 @@ Requires **Mojo 1.2.0** (pinned in `pyproject.toml`) and Linux or macOS. On Wind
 - `nn.Linear`: forward and backward passes, matching the `torch.nn.Linear` layout.
 
 ```mojo
-from mojo_torch import Tensor, matmul
-from mojo_torch.nn import Linear
+from ember import Tensor, matmul
+from ember.nn import Linear
 
 def main() raises:
     var a = Tensor[DType.float32](64, 128)

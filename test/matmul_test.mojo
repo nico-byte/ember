@@ -1,6 +1,6 @@
 from std.python import Python, PythonObject
 
-from mojo_torch import Tensor, matmul
+from ember import Tensor, matmul
 from test.utils.test_results import TensorTestResults
 
 comptime F32 = DType.float32
