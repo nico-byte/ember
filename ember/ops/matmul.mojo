@@ -276,7 +276,8 @@ def pack_A[
             dst_ptr = dst_ptr.unsafe_offset(mr)
             src_ptr = src_ptr.unsafe_offset(1)
 
-    parallelize(pack_panel, (rows + mr - 1) // mr, num_performance_cores())
+    for idx in range((rows + mr - 1) // mr):
+        pack_panel(idx)
 
     # NOTE: The strides are a lie and only used for slicing.
     return Tensor[dtype](
@@ -288,7 +289,7 @@ def pack_A[
 def pack_B[
     dtype: DType, //, kc: Int, nr: Int
 ](Bc_buffer: DataPointer[dtype], Bc: Tensor[dtype]) -> Tensor[dtype]:
-    """Pack a block of B into row-major `nr`-column panels (in parallel)."""
+    """Pack a block of B into row-major `nr`-column panels."""
     comptime simd_width = simd_width_of[dtype]()
     var rows = Bc.layout.shape[0]
     var cols = Bc.layout.shape[1]
@@ -316,12 +317,39 @@ def pack_B[
             dst_ptr = dst_ptr.unsafe_offset(nr)
             src_ptr = src_ptr.unsafe_offset(row_stride)
 
-    parallelize(pack_panel, (cols + nr - 1) // nr, num_performance_cores())
+    for idx in range((cols + nr - 1) // nr):
+        pack_panel(idx)
 
     # NOTE: The strides are a lie and only used for slicing.
     return Tensor[dtype](
         Bc_buffer, LayoutTensor((rows, roundup(cols, nr)), (nr, 1))
     )
+
+
+def _split_grid(
+    M: Int, N: Int, workers: Int, mr: Int, nr: Int
+) -> Tuple[Int, Int]:
+    """Split C into a `rows x cols` grid of blocks, at most one per worker.
+
+    Prefers grids that keep the most workers busy, then the one with the least
+    packing work (each worker packs its own rows of A and columns of B).
+    """
+    var row_panels = (M + mr - 1) // mr
+    var col_panels = (N + nr - 1) // nr
+    var best_rows = 1
+    var best_cols = 1
+    var best_blocks = 1
+    var best_cost = M + N
+    for rows in range(1, min(workers, row_panels) + 1):
+        var cols = min(workers // rows, col_panels)
+        var blocks = rows * cols
+        var cost = (M + rows - 1) // rows + (N + cols - 1) // cols
+        if blocks > best_blocks or (blocks == best_blocks and cost < best_cost):
+            best_rows = rows
+            best_cols = cols
+            best_blocks = blocks
+            best_cost = cost
+    return best_rows, best_cols
 
 
 @always_inline
@@ -333,36 +361,49 @@ def matmul_impl[
     mr: Int,
     nr: Int,
 ](mut C: Tensor[dtype], A: Tensor[dtype], B: Tensor[dtype]):
-    """BLIS-style loop nest: jc -> pc -> ic blocks, then a parallel macro kernel.
+    """Parallel blocked GEMM with a single parallel region.
 
-    All parallelism is a single level (packing and the macro kernel), because
-    nested `parallelize` calls do not scale with the `max` CPU runtime.
-    B is packed across the full width of C per K-block (the `nc` block of
-    classic BLIS), which fits comfortably in L3 for the sizes used here.
+    C is split into one 2D block per worker. Each worker runs the BLIS loop
+    nest (pc -> ic -> macro kernel) on its block with private packing buffers,
+    so there is one `parallelize` barrier per matmul. A few rows of A / columns
+    of B are packed by more than one worker, which is cheap compared to the
+    O(M*N*K) compute and far cheaper than per-K-block barriers.
     """
     var M = C.layout.shape[0]
     var N = C.layout.shape[1]
     var K = A.layout.shape[1]
-    var nc_eff = roundup(N, nr)
+    var workers = num_performance_cores()
 
-    var Ac_buffer = unsafe_alloc[Scalar[dtype]](mc * kc, alignment=64)
-    var Bc_buffer = unsafe_alloc[Scalar[dtype]](kc * nc_eff, alignment=64)
+    var grid = _split_grid(M, N, workers, mr, nr)
+    var grid_rows = grid[0]
+    var grid_cols = grid[1]
+    var block_m = roundup((M + grid_rows - 1) // grid_rows, mr)
+    var block_n = roundup((N + grid_cols - 1) // grid_cols, nr)
 
-    for jc in range(0, N, nc_eff):
-        var nc_cur = min(N - jc, nc_eff)
+    def block(idx: Int) {imm}:
+        var i0 = (idx // grid_cols) * block_m
+        var j0 = (idx % grid_cols) * block_n
+        if i0 >= M or j0 >= N:
+            return
+        var m = min(M - i0, block_m)
+        var n = min(N - j0, block_n)
+
+        var Ac_buffer = unsafe_alloc[Scalar[dtype]](mc * kc, alignment=64)
+        var Bc_buffer = unsafe_alloc[Scalar[dtype]](
+            kc * roundup(n, nr), alignment=64
+        )
         for pc in range(0, K, kc):
-            var kc_cur = min(K - pc, kc)
-            var Bc = pack_B[kc, nr](Bc_buffer, B.slice(pc, jc, kc_cur, nc_cur))
-            for ic in range(0, M, mc):
-                var mc_cur = min(M - ic, mc)
-                var Ac = pack_A[mc, mr](
-                    Ac_buffer, A.slice(ic, pc, mc_cur, kc_cur)
-                )
-                var Cc = C.slice(ic, jc, mc_cur, nc_cur)
+            var k = min(K - pc, kc)
+            var Bc = pack_B[kc, nr](Bc_buffer, B.slice(pc, j0, k, n))
+            for ic in range(i0, i0 + m, mc):
+                var mcur = min(i0 + m - ic, mc)
+                var Ac = pack_A[mc, mr](Ac_buffer, A.slice(ic, pc, mcur, k))
+                var Cc = C.slice(ic, j0, mcur, n)
                 macro_kernel[mr, nr](Cc, Ac, Bc)
+        Ac_buffer.unsafe_free()
+        Bc_buffer.unsafe_free()
 
-    Ac_buffer.unsafe_free()
-    Bc_buffer.unsafe_free()
+    parallelize(block, grid_rows * grid_cols, workers)
 
 
 @always_inline
@@ -372,10 +413,10 @@ def macro_kernel[
     mr: Int,
     nr: Int,
 ](mut Cc: Tensor[dtype], Ac: Tensor[dtype], Bc: Tensor[dtype]):
-    """Run the micro kernel over every (mr x nr) tile of `Cc` in parallel.
+    """Run the micro kernel over every (mr x nr) tile of `Cc`.
 
-    Work items are ordered column-panel-major so each worker streams many A
-    panels against the same packed B panel, which stays hot in L1.
+    Tiles are visited column-panel-major so many A panels stream against the
+    same packed B panel, which stays hot in L1.
     """
     var rows = Cc.layout.shape[0]
     var cols = Cc.layout.shape[1]
@@ -401,7 +442,8 @@ def macro_kernel[
                 c_ptr, c_stride, c_rows, c_cols, a_panel, b_panel, kc
             )
 
-    parallelize(tile, row_tiles * col_tiles, num_performance_cores())
+    for idx in range(row_tiles * col_tiles):
+        tile(idx)
 
 
 @always_inline

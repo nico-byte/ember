@@ -88,6 +88,9 @@ def matmul_test() raises:
     # paths of the blocked GEMM.
     check_matmul(results, "2D x 2D odd sizes", [67, 129], [129, 45])
     check_matmul(results, "2D x 2D large", [256, 300], [300, 520])
+    # Skinny shapes exercise the per-worker grid split.
+    check_matmul(results, "2D x 2D tall-skinny", [1000, 64], [64, 7])
+    check_matmul(results, "2D x 2D short-wide", [3, 500], [500, 900])
     check_mismatch_raises(results)
 
     # Transpose against torch.
