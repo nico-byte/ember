@@ -23,6 +23,7 @@ from ember.tensor._pointer import DataPointer
 from ember.kernels.cpu.intmath import _roundup
 from ember.kernels.cpu.pack import (
     _pack_A,
+    _pack_A_transposed,
     _pack_B,
     _pack_B_transposed,
 )
@@ -42,12 +43,15 @@ def _matmul_impl[
     //,
     mr: Int,
     nr: Int,
+    transpose_a: Bool = False,
     transpose_b: Bool = False,
+    accumulate: Bool = False,
 ](mut C: Tensor[dtype], A: Tensor[dtype], B: Tensor[dtype], mc: Int, kc: Int,):
     """Parallel blocked GEMM with a single parallel region.
 
-    With `transpose_b`, `B` holds B^T ([N, K]) and is read transposed while
-    packing.
+    With `transpose_a`, `A` holds A^T ([K, M]); with `transpose_b`, `B` holds
+    B^T ([N, K]). Both are read transposed while packing. With `accumulate`,
+    the product is added to C; otherwise C is overwritten.
 
     C is split into one 2D block per worker. Each worker runs the BLIS loop
     nest (pc -> ic -> macro kernel) on its block with private packing buffers,
@@ -62,8 +66,10 @@ def _matmul_impl[
     """
     var M = C.layout.shape[0]
     var N = C.layout.shape[1]
-    var K = A.layout.shape[1]
+    var K = A.layout.shape[0] if transpose_a else A.layout.shape[1]
     if K == 0:
+        comptime if accumulate:
+            return  # C + 0 = C
         # Empty sum: no K-block runs, so write the zeros here.
         for i in range(M):
             for j in range(N):
@@ -99,10 +105,17 @@ def _matmul_impl[
                 Bc = _pack_B[nr](Bc_buffer, B.slice(pc, j0, k, n))
             for ic in range(i0, i0 + m, mc):
                 var mcur = min(i0 + m - ic, mc)
-                var Ac = _pack_A[mr](Ac_buffer, A.slice(ic, pc, mcur, k))
+                var Ac: Tensor[dtype]
+                comptime if transpose_a:
+                    Ac = _pack_A_transposed[mr](
+                        Ac_buffer, A.slice(pc, ic, k, mcur)
+                    )
+                else:
+                    Ac = _pack_A[mr](Ac_buffer, A.slice(ic, pc, mcur, k))
                 var Cc = C.slice(ic, j0, mcur, n)
-                # The first K-block overwrites C; later ones add to it.
-                _macro_kernel[mr, nr](Cc, Ac, Bc, pc != 0)
+                # The first K-block overwrites C, unless the caller asked to
+                # add to it; later K-blocks always add.
+                _macro_kernel[mr, nr](Cc, Ac, Bc, accumulate or pc != 0)
         Ac_buffer.unsafe_free()
         Bc_buffer.unsafe_free()
 
@@ -270,24 +283,29 @@ def gemm[
     m: Int,
     n: Int,
     k: Int,
+    transpose_a: Bool = False,
     transpose_b: Bool = False,
+    accumulate: Bool = False,
 ](mut C: Tensor[dtype], A: Tensor[dtype], B: Tensor[dtype]):
-    """Blocked GEMM: C = A @ B, or C = A @ B^T with `transpose_b`.
+    """Blocked GEMM: C = op(A) @ op(B), or C += op(A) @ op(B).
 
-    C is overwritten without being read, so it may be uninitialized. All three
-    tensors are 2D with unit column stride, and their shapes fit; the callers
-    in `ember.ops` check this.
+    op(X) is X, or X^T if the matching `transpose_` parameter is set. Without
+    `accumulate`, C is overwritten without being read, so it may be
+    uninitialized. All three tensors are 2D with unit column stride, and
+    their shapes fit; the callers in `ember.ops` check this.
 
     Parameters:
         dtype: The element type.
         m: A size hint for the rows of C; it caps the `mc` block size.
         n: A size hint for the columns of C (not used yet).
         k: A size hint for the inner dimension (not used yet).
+        transpose_a: If True, `A` is given as A^T, shape [K, M].
         transpose_b: If True, `B` is given as B^T, shape [N, K].
+        accumulate: If True, add the product to C instead of overwriting it.
 
     Args:
         C: The output, shape [M, N].
-        A: The left operand, shape [M, K].
+        A: The left operand, shape [M, K], or [K, M] with `transpose_a`.
         B: The right operand, shape [K, N], or [N, K] with `transpose_b`.
     """
     comptime params = matmul_params[dtype]()
@@ -299,4 +317,6 @@ def gemm[
     comptime forced_kc = get_defined_int["EMBER_KC", 0]()
     var mc = forced_mc if forced_mc > 0 else blocks[0]
     var kc = forced_kc if forced_kc > 0 else blocks[1]
-    _matmul_impl[mr, nr, transpose_b](C, A, B, _roundup(min(mc, m), mr), kc)
+    _matmul_impl[mr, nr, transpose_a, transpose_b, accumulate](
+        C, A, B, _roundup(min(mc, m), mr), kc
+    )

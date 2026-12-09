@@ -4,10 +4,10 @@ SGD uses `axpy` from `ember.kernels.cpu.elementwise`; the optimizers with
 state have a fused loop here that reads each element once.
 """
 
-from std.algorithm import vectorize
 from std.math import sqrt
 from std.sys import simd_width_of
 
+from ember.kernels.cpu.parallel import parallel_vectorize
 from ember.tensor._pointer import DataPointer
 
 
@@ -81,4 +81,4 @@ def adam_update[
             i, param.unsafe_load[width=w](i) - step_size * m_new / denom
         )
 
-    vectorize[simd_width_of[dtype]()](size, body)
+    parallel_vectorize[simd_width_of[dtype]()](size, body)

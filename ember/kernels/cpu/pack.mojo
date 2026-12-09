@@ -58,6 +58,36 @@ def _pack_A[
 
 
 @always_inline
+def _pack_A_transposed[
+    dtype: DType, //, mr: Int
+](Ac_buffer: DataPointer[dtype], At: Tensor[dtype]) -> Tensor[dtype]:
+    """Pack a block of A into `mr`-row panels, reading it from A^T.
+
+    `At` is the (cols x rows) block of A^T, so each column of A is a
+    contiguous row of `At`. The output layout is the same as `_pack_A`'s.
+    """
+    var cols = At.layout.shape[0]
+    var rows = At.layout.shape[1]
+    var row_stride = At.layout.strides[0]
+
+    for idx in range((rows + mr - 1) // mr):
+        var i = idx * mr
+        var dst_ptr = Ac_buffer.unsafe_offset(i * cols)
+        var panel_rows = min(rows - i, mr)
+        for p in range(cols):
+            var src_ptr = At.data.unsafe_offset(p * row_stride + i)
+            for r in range(panel_rows):
+                dst_ptr.unsafe_store(r * cols + p, src_ptr.unsafe_load(r))
+        if panel_rows < mr:
+            unsafe_memset_zero(
+                dst_ptr.unsafe_offset(panel_rows * cols),
+                (mr - panel_rows) * cols,
+            )
+
+    return Tensor[dtype](Ac_buffer, TensorLayout((_roundup(rows, mr), cols)))
+
+
+@always_inline
 def _pack_B[
     dtype: DType, //, nr: Int
 ](Bc_buffer: DataPointer[dtype], Bc: Tensor[dtype]) -> Tensor[dtype]:

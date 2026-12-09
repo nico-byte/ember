@@ -6,7 +6,7 @@ import std.random as random
 from std.sys import simd_width_of
 
 from ember.tensor import Tensor
-from ember.ops.matmul import matmul, matmul_nt
+from ember.ops.matmul import matmul, matmul_nt, matmul_tn
 from ember.nn.param import ParamRef
 
 
@@ -133,7 +133,7 @@ struct Linear[dtype: DType](Writable):
         self, input: Tensor[Self.dtype], grad_output: Tensor[Self.dtype]
     ) raises -> Tensor[Self.dtype]:
         # [out, batch] @ [batch, in] -> [out, in]
-        return matmul(grad_output.T(), input)
+        return matmul_tn(grad_output, input)
 
     def _grad_bias(self, grad_output: Tensor[Self.dtype]) -> Tensor[Self.dtype]:
         # Sum over the batch dimension -> [1, out]
@@ -174,4 +174,3 @@ struct Linear[dtype: DType](Writable):
             writer: The destination.
         """
         writer.write("Linear(", self.in_features, ", ", self.out_features, ")")
-

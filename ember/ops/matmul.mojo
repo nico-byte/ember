@@ -1,4 +1,5 @@
-"""Matrix products: `matmul`, `matmul_nt` and their `_into` forms.
+"""Matrix products: `matmul`, `matmul_nt`, `matmul_tn` and their `_into`
+forms.
 
 This module has the shape rules (1D, 2D and batched inputs, broadcasting)
 and checks the operands. The blocked GEMM kernel that does the work is in
@@ -88,16 +89,24 @@ def matmul_nt[
 
 def matmul_into[
     dtype: DType
-](mut c: Tensor[dtype], a: Tensor[dtype], b: Tensor[dtype]) raises:
+](
+    mut c: Tensor[dtype],
+    a: Tensor[dtype],
+    b: Tensor[dtype],
+    *,
+    accumulate: Bool = False,
+) raises:
     """Write `a @ b` into an existing 2D tensor `c`, without allocation.
 
-    The kernel overwrites `c` and does not read it first. `c` must not share
-    memory with `a` or `b`. All three tensors must be contiguous.
+    The kernel overwrites `c` and does not read it first, or with
+    `accumulate` adds the product to it. `c` must not share memory with `a`
+    or `b`. All three tensors must be contiguous.
 
     Args:
         c: The output, shape [m, n].
         a: The left operand, shape [m, k].
         b: The right operand, shape [k, n].
+        accumulate: If True, compute c += a @ b.
 
     Parameters:
         dtype: The element type.
@@ -130,21 +139,32 @@ def matmul_into[
             c.layout.shape[1],
             "]",
         )
-    gemm[_SIZE_HINT, _SIZE_HINT, _SIZE_HINT](c, a, b)
+    if accumulate:
+        gemm[_SIZE_HINT, _SIZE_HINT, _SIZE_HINT, accumulate=True](c, a, b)
+    else:
+        gemm[_SIZE_HINT, _SIZE_HINT, _SIZE_HINT](c, a, b)
 
 
 def matmul_nt_into[
     dtype: DType
-](mut c: Tensor[dtype], a: Tensor[dtype], b: Tensor[dtype]) raises:
+](
+    mut c: Tensor[dtype],
+    a: Tensor[dtype],
+    b: Tensor[dtype],
+    *,
+    accumulate: Bool = False,
+) raises:
     """Write `a @ b.T` into an existing 2D tensor `c`, without allocation.
 
-    The kernel overwrites `c` and does not read it first. `c` must not share
-    memory with `a` or `b`. All three tensors must be contiguous.
+    The kernel overwrites `c` and does not read it first, or with
+    `accumulate` adds the product to it. `c` must not share memory with `a`
+    or `b`. All three tensors must be contiguous.
 
     Args:
         c: The output, shape [m, n].
         a: The left operand, shape [m, k].
         b: The right operand before the transpose, shape [n, k].
+        accumulate: If True, compute c += a @ b.T.
 
     Parameters:
         dtype: The element type.
@@ -177,7 +197,108 @@ def matmul_nt_into[
             c.layout.shape[1],
             "]",
         )
-    gemm[_SIZE_HINT, _SIZE_HINT, _SIZE_HINT, transpose_b=True](c, a, b)
+    if accumulate:
+        gemm[
+            _SIZE_HINT,
+            _SIZE_HINT,
+            _SIZE_HINT,
+            transpose_b=True,
+            accumulate=True,
+        ](c, a, b)
+    else:
+        gemm[_SIZE_HINT, _SIZE_HINT, _SIZE_HINT, transpose_b=True](c, a, b)
+
+
+def matmul_tn[
+    dtype: DType
+](a: Tensor[dtype], b: Tensor[dtype]) raises -> Tensor[dtype]:
+    """`a.T @ b` for 2D `a` [k, m] and `b` [k, n], without copying `a.T`.
+
+    This is the weight gradient of a linear layer: dW = dyᵀ x, with `dy`
+    [batch, out] and `x` [batch, in].
+
+    Args:
+        a: The left operand before the transpose, shape [k, m].
+        b: The right operand, shape [k, n].
+
+    Parameters:
+        dtype: The element type.
+
+    Returns:
+        A new tensor with shape [m, n].
+
+    Raises:
+        An error if an operand is not 2D or the `k` dimensions do not match.
+    """
+    if a.rank() != 2 or b.rank() != 2:
+        raise Error("matmul_tn: both arguments must be 2D")
+    var c = Tensor[dtype].uninitialized([a.layout.shape[1], b.layout.shape[1]])
+    matmul_tn_into(c, a, b)
+    return c^
+
+
+def matmul_tn_into[
+    dtype: DType
+](
+    mut c: Tensor[dtype],
+    a: Tensor[dtype],
+    b: Tensor[dtype],
+    *,
+    accumulate: Bool = False,
+) raises:
+    """Write `a.T @ b` into an existing 2D tensor `c`, without allocation.
+
+    The kernel overwrites `c` and does not read it first, or with
+    `accumulate` adds the product to it. `c` must not share memory with `a`
+    or `b`. All three tensors must be contiguous.
+
+    Args:
+        c: The output, shape [m, n].
+        a: The left operand before the transpose, shape [k, m].
+        b: The right operand, shape [k, n].
+        accumulate: If True, compute c += a.T @ b.
+
+    Parameters:
+        dtype: The element type.
+
+    Raises:
+        An error if a tensor is not 2D or the shapes do not match.
+    """
+    if a.rank() != 2 or b.rank() != 2 or c.rank() != 2:
+        raise Error("matmul_tn_into: all arguments must be 2D")
+    var k = a.layout.shape[0]
+    var m = a.layout.shape[1]
+    var n = b.layout.shape[1]
+    if (
+        k != b.layout.shape[0]
+        or c.layout.shape[0] != m
+        or c.layout.shape[1] != n
+    ):
+        raise Error(
+            "matmul_tn: shapes [",
+            k,
+            ", ",
+            m,
+            "].T and [",
+            b.layout.shape[0],
+            ", ",
+            n,
+            "] do not fit an output of [",
+            c.layout.shape[0],
+            ", ",
+            c.layout.shape[1],
+            "]",
+        )
+    if accumulate:
+        gemm[
+            _SIZE_HINT,
+            _SIZE_HINT,
+            _SIZE_HINT,
+            transpose_a=True,
+            accumulate=True,
+        ](c, a, b)
+    else:
+        gemm[_SIZE_HINT, _SIZE_HINT, _SIZE_HINT, transpose_a=True](c, a, b)
 
 
 def _dot[

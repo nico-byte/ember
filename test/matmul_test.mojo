@@ -2,6 +2,7 @@ from std.python import Python, PythonObject
 from std.utils.numerics import nan
 
 from ember import Tensor, matmul, matmul_nt, matmul_into, matmul_nt_into
+from ember.ops import matmul_tn, matmul_tn_into
 from ember.kernels.cpu import gemm
 from ember.interop import from_numpy
 from test.utils.test_results import TensorTestResults
@@ -170,6 +171,88 @@ def check_into(mut results: TensorTestResults) raises:
     results.assert_close(Float64(raised), 2, "into: wrong output shape raises")
 
 
+def check_matmul_tn(
+    mut results: TensorTestResults, m: Int, n: Int, k: Int
+) raises:
+    """`matmul_tn(a, b)` must equal `matmul(a.T(), b)` exactly.
+
+    Packing A from A^T gives the same panel values in the same order, so
+    the results match bit for bit.
+    """
+    print("\nTest: matmul_tn (", k, "x", m, ").T @", k, "x", n)
+    var a = Tensor[F32](k, m)
+    var b = Tensor[F32](k, n)
+    a.rand()
+    b.rand()
+    var got = matmul_tn(a, b)
+    results.assert_shape_equal(got.layout.shape, [m, n], "matmul_tn shape")
+    results.assert_close(
+        Float64(_count_differences(got, matmul(a.T(), b))),
+        0,
+        "matmul_tn values",
+    )
+
+
+def _count_not_close(got: Tensor[F32], want: Tensor[F32]) -> Int:
+    var bad = 0
+    for i in range(got.size):
+        var g = Float64(got.data.unsafe_load(i))
+        var w = Float64(want.data.unsafe_load(i))
+        if abs(g - w) > 1e-5 * (1 + abs(w)):
+            bad += 1
+    return bad
+
+
+def check_accumulate(mut results: TensorTestResults) raises:
+    """With `accumulate=True`, the `_into` forms add the product to C."""
+    print("\nTest: matmul _into with accumulate")
+    var a = Tensor[F32](67, 300)
+    var b = Tensor[F32](300, 45)
+    var bt = Tensor[F32](45, 300)
+    var at = Tensor[F32](300, 67)
+    a.rand()
+    b.rand()
+    bt.rand()
+    at.rand()
+    var c = Tensor[F32]([67, 45], fill=7.0)
+    matmul_into(c, a, b, accumulate=True)
+    results.assert_close(
+        Float64(_count_not_close(c, matmul(a, b) + 7.0)),
+        0,
+        "matmul_into accumulate",
+    )
+    c.fill(7.0)
+    matmul_nt_into(c, a, bt, accumulate=True)
+    results.assert_close(
+        Float64(_count_not_close(c, matmul_nt(a, bt) + 7.0)),
+        0,
+        "matmul_nt_into accumulate",
+    )
+    c.fill(7.0)
+    matmul_tn_into(c, at, b, accumulate=True)
+    results.assert_close(
+        Float64(_count_not_close(c, matmul_tn(at, b) + 7.0)),
+        0,
+        "matmul_tn_into accumulate",
+    )
+    # K = 0: the product is zero, so C keeps its values.
+    var z = Tensor[F32]([4, 3], fill=7.0)
+    matmul_into(z, Tensor[F32](4, 0), Tensor[F32](0, 3), accumulate=True)
+    results.assert_close(
+        Float64(_count_differences(z, Tensor[F32]([4, 3], fill=7.0))),
+        0,
+        "K = 0 accumulate keeps C",
+    )
+    var raised = False
+    try:
+        matmul_tn_into(c, at, bt)
+    except:
+        raised = True
+    results.assert_close(
+        Float64(raised), 1, "matmul_tn_into wrong shape raises"
+    )
+
+
 def matmul_test() raises:
     var results = TensorTestResults()
 
@@ -199,6 +282,14 @@ def matmul_test() raises:
     check_matmul_nt(results, 7, 37, 21)
     check_matmul_nt(results, 33, 95, 131)
     check_into(results)
+    # Partial tiles, several K-blocks, a parallel size, and the shape of the
+    # SD19 weight gradient (K = batch is small, M and N are large).
+    check_matmul_tn(results, 1, 1, 1)
+    check_matmul_tn(results, 7, 37, 21)
+    check_matmul_tn(results, 67, 129, 300)
+    check_matmul_tn(results, 33, 95, 1500)
+    check_matmul_tn(results, 1024, 2048, 128)
+    check_accumulate(results)
     print("\nTest: matmul_nt shape mismatch raises")
     var nt_raised = False
     try:

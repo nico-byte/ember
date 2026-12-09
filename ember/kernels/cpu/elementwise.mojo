@@ -1,14 +1,14 @@
 """Elementwise loops over contiguous memory, and the arithmetic they apply.
 
 `unary`, `binary` and `binary_scalar` run a SIMD function over every element
-with `vectorize`. The functions themselves (`add`, `relu`, ...) take and
+on all cores (`parallel_vectorize`). The functions themselves (`add`, `relu`, ...) take and
 return SIMD vectors of any width, so the same formula serves every loop and,
 later, GPU kernels.
 """
 
-from std.algorithm import vectorize
 from std.sys import simd_width_of
 
+from ember.kernels.cpu.parallel import parallel_vectorize
 from ember.tensor._pointer import DataPointer
 
 
@@ -50,7 +50,7 @@ def unary[
     def body[w: Int](i: Int) {imm dst, imm a}:
         dst.unsafe_store(i, f[w](a.unsafe_load[width=w](i)))
 
-    vectorize[simd_width_of[dtype]()](size, body)
+    parallel_vectorize[simd_width_of[dtype]()](size, body)
 
 
 @always_inline
@@ -80,7 +80,7 @@ def binary[
             i, f[w](a.unsafe_load[width=w](i), b.unsafe_load[width=w](i))
         )
 
-    vectorize[simd_width_of[dtype]()](size, body)
+    parallel_vectorize[simd_width_of[dtype]()](size, body)
 
 
 @always_inline
@@ -103,13 +103,18 @@ def binary_scalar[
     def body[w: Int](i: Int) {imm dst, imm a, imm b}:
         dst.unsafe_store(i, f[w](a.unsafe_load[width=w](i), SIMD[dtype, w](b)))
 
-    vectorize[simd_width_of[dtype]()](size, body)
+    parallel_vectorize[simd_width_of[dtype]()](size, body)
 
 
 @always_inline
 def axpy[
     dtype: DType, //
-](y: DataPointer[dtype], x: DataPointer[dtype], alpha: Scalar[dtype], size: Int):
+](
+    y: DataPointer[dtype],
+    x: DataPointer[dtype],
+    alpha: Scalar[dtype],
+    size: Int,
+):
     """In place: y[i] += alpha * x[i] for `size` contiguous elements.
 
     Parameters:
@@ -127,7 +132,7 @@ def axpy[
             i, x.unsafe_load[width=w](i).fma(alpha, y.unsafe_load[width=w](i))
         )
 
-    vectorize[simd_width_of[dtype]()](size, body)
+    parallel_vectorize[simd_width_of[dtype]()](size, body)
 
 
 # ===----------------------------------------------------------------------=== #

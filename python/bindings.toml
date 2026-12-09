@@ -27,6 +27,14 @@ note = "As an `out=` argument of `ember.matmul`, to reuse an output array."
 status = "planned"
 note = "As an `out=` argument of `ember.matmul_nt`."
 
+["ember.ops.matmul_tn"]
+status = "planned"
+note = "`ember.matmul_tn(a, b)` for `a.T @ b` on NumPy arrays, without a copy of `a.T`."
+
+["ember.ops.matmul_tn_into"]
+status = "planned"
+note = "As an `out=` argument of `ember.matmul_tn`."
+
 ["ember.ops.relu"]
 status = "planned"
 note = "`ember.relu(x)` on NumPy arrays."

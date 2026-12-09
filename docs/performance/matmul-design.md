@@ -5,13 +5,13 @@ The 2D kernel follows the BLIS design [^blis] [^goto]. It started from
 call the same 2D kernel for each matrix.
 
 The code is in two layers. [`ember/ops/matmul.mojo`](https://github.com/nico-byte/ember/blob/master/ember/ops/matmul.mojo) has the
-shape rules of `matmul` and `matmul_nt` and checks the operands. The kernel is in
+shape rules of `matmul`, `matmul_nt` and `matmul_tn` and checks the operands. The kernel is in
 [`ember/kernels/cpu/`](https://github.com/nico-byte/ember/blob/master/ember/kernels/cpu), which is internal:
 
 | File            | Contents                                                          |
 | --------------- | ----------------------------------------------------------------- |
 | `gemm.mojo`     | `gemm`, the entry point; the macro kernel and the micro kernel.    |
-| `pack.mojo`     | Packing of A and B into panels, and the transposed packing for B^T. |
+| `pack.mojo`     | Packing of A and B into panels, and the transposed packing for A^T and B^T. |
 | `schedule.mojo` | The number of threads, and the split of C into thread blocks.      |
 | `tuning.mojo`   | `matmul_params` (the register tile) and `cache_block_sizes`.       |
 | `intmath.mojo`  | Rounding, integer square root and log2 for block sizes.            |
@@ -59,6 +59,13 @@ that is in the cache.
 For `matmul_nt`, the stored matrix is B transposed. The packing reads `w x w` tiles from it,
 transposes each tile in registers with `log2(w)` rounds of interleave operations, and writes
 the rows of the panel. Thus `a @ b.T` costs the same as `a @ b`.
+
+For `matmul_tn`, the stored matrix is A transposed. The packing of A reads each column of A
+as a contiguous row of A^T. The A block is small (`mc x kc`), so this costs little. `a.T @ b`
+is the weight gradient of a linear layer, dW = dyᵀ x.
+
+The `_into` forms take `accumulate=True`. Then the first K block also adds to C, so the call
+calculates C += A B. Without it, the first K block overwrites C, and C is never read.
 
 ## Block sizes from the cache
 
