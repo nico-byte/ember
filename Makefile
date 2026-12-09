@@ -3,15 +3,19 @@
 MOJO := uv run mojo
 SOURCES := ember test experiments docs/snippets main.mojo benchmark_matmul.mojo
 
-.PHONY: help test list-tests run bench mnist-data mnist sd19-data sd19 docs-api docs docs-serve format clean
+.PHONY: help test test-python wheel release changelog list-tests run bench mnist-data mnist sd19-data sd19 docs-api docs docs-serve format clean
 
 help:
 	@echo "Ember Build System"
 	@echo "=========================="
 	@echo "Available targets:"
 	@echo "  test        - Run all Mojo tests"
+	@echo "  test-python - Build the ember-mojo wheel and test it in a clean environment"
+	@echo "  wheel       - Build the ember-mojo wheel and sdist into dist/"
+	@echo "  release     - Commit and tag a release (asks for the version; or VERSION=0.3.0)"
+	@echo "  changelog   - Rewrite CHANGELOG.md from the git history"
 	@echo "  list-tests  - List available test files"
-	@echo "  run         - Run main.mojo (matmul timings + Linear demo)"
+	@echo "  run        - Run main.mojo (matmul timings + Linear demo)"
 	@echo "  bench       - Run the GFLOP/s benchmark and plot it"
 	@echo "  mnist-data  - Download MNIST into data/mnist/"
 	@echo "  mnist       - Train the MNIST MLP example"
@@ -25,6 +29,23 @@ help:
 test:
 	@echo "Running Mojo Test Suite..."
 	@cd test && uv run python3 run.py
+
+wheel:
+	@uv build --out-dir dist
+
+# Installs the newest built wheel into a temporary environment, so the tests
+# see the package exactly as pip users get it.
+test-python: wheel
+	@uv run --isolated --no-project --with "$$(ls -t dist/*.whl | head -1)" \
+		--with pytest python -m pytest -q test/python
+
+# Makes the commit and the tag v$(VERSION). It does not push. Without
+# VERSION it asks for the version interactively, like ./version.sh.
+release:
+	@python3 scripts/release.py $(VERSION) $(if $(DRY_RUN),--dry-run,)
+
+changelog:
+	@uv run python scripts/release.py --changelog
 
 list-tests:
 	@cd test && uv run python3 run.py --list

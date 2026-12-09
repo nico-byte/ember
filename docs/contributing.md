@@ -70,6 +70,51 @@ translate.
 - Write paragraphs of six sentences or fewer.
 - Keep code names, numbers and units exact.
 
+## Releases
+
+`./version.sh` makes a release commit and a tag. It does not push.
+
+```sh
+./version.sh
+git push --atomic origin master v0.3.0
+```
+
+`./version.sh` shows all releases, newest first, with their dates and commit counts, and
+the commits since the last release. It suggests the next patch, minor and major versions.
+Type a version, for example `0.3.0`, or the name of a suggestion, for example `minor`. The
+script shows the release notes and asks for a confirmation. After `y`, it makes the commit
+and the tag. An empty answer or Ctrl+C cancels and changes nothing.
+
+Without the questions:
+
+```sh
+make release VERSION=0.3.0 DRY_RUN=1   # show the release notes, change nothing
+make release VERSION=0.3.0             # make the commit v0.3.0 and the tag v0.3.0
+```
+
+The script:
+
+1. Checks that you are on `master`, that the working tree is clean, that `HEAD` contains
+   `origin/master`, and that the version is higher than the last release.
+2. Writes the version into `pyproject.toml` and `uv.lock`.
+3. Writes `CHANGELOG.md` from the git history. The commits since the last tag go under the
+   new version.
+4. Makes the commit `v0.3.0` and the annotated tag `v0.3.0`. The tag message contains the
+   release notes.
+
+Push the commit and the tag with `--atomic`. Then both arrive, or neither does. The tag
+starts the workflow `python-package.yml`, which tests the wheel and publishes it to PyPI.
+
+To undo a release before the push:
+
+```sh
+git tag -d v0.3.0 && git reset --hard HEAD~1
+```
+
+`make changelog` writes `CHANGELOG.md` with an "Unreleased" section for the commits since
+the last release. The commit subjects are the release notes, so write them for readers:
+say what changed, in the imperative ("Add matmul_nt", not "added stuff").
+
 ## Documentation site
 
 ```sh

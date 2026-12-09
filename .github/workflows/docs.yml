@@ -18,6 +18,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the full history and tags, for the changelog
+
+      - name: Write the changelog from the git history
+        run: python3 scripts/release.py --changelog
 
       - uses: astral-sh/setup-uv@v6
         with:

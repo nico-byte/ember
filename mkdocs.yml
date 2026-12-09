@@ -65,6 +65,7 @@ nav:
   - Getting started:
       - Install: getting-started/install.md
       - Quickstart: getting-started/quickstart.md
+      - Use from Python: getting-started/python.md
   - Guide:
       - Tensors: guide/tensors.md
       - Matmul: guide/matmul.md
@@ -87,3 +88,4 @@ nav:
       - ember.nn: reference/nn.md
   - Contributing: contributing.md
   - Bibliography: bibliography.md
+  - Changelog: changelog.md
