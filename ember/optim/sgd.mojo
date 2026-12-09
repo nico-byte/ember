@@ -50,7 +50,7 @@ struct SGD[dtype_: DType](Optimizer):
         Raises:
             Never; the trait allows optimizers that can fail.
         """
-        for p in self.params:
+        for ref p in self.params:
             if p.has_grad():
                 axpy(p.unsafe_ptr(), p.grad_ptr(), -self.lr, p.size())
 

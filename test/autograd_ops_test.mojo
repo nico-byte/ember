@@ -422,22 +422,17 @@ def check_param_lifetime(mut results: TensorTestResults) raises:
     tape.backward(loss)
     # Each output row is 0.5 * 3 + bias 0 = 1.5; 4 outputs per row, 2 rows.
     results.assert_close(
-        Float64(tape[loss].data.unsafe_load(0)), 12, "loss after layer freed"
+        Float64(tape[loss].load(0)), 12, "loss after layer freed"
     )
     # d loss / d w[j, k] = sum over rows of x[r, k] = 2.
-    results.assert_close(
-        Float64(tape.grad(w).data.unsafe_load(5)), 2, "weight gradient"
-    )
+    results.assert_close(Float64(tape.grad(w).load(5)), 2, "weight gradient")
     results.assert_close(Float64(params[0].has_grad()), 1, "flag set")
     results.assert_close(
-        Float64(params[0].grad_tensor().data.unsafe_load(0)), 2, "shared grad"
+        Float64(params[0].grad_tensor().load(0)), 2, "shared grad"
     )
     tape.reset()
     # The optimizer's references alone still keep the memory valid.
-    results.assert_close(
-        Float64(params[0].tensor().data.unsafe_load(0)), 0.5, "value kept"
-    )
-    _ = params^  # a view from `tensor()` does not keep `params` alive
+    results.assert_close(Float64(params[0].tensor().load(0)), 0.5, "value kept")
 
 
 def autograd_ops_test() raises:

@@ -45,5 +45,5 @@ def _cross_entropy_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
     var logits = tape.nodes[i].inputs[0]
     var y = tape.nodes[i].output
     var grad = Value(tape.nodes[i].int_attrs[0])
-    var dy = tape.grad(y).data.unsafe_load(0)
+    var dy = tape.grad(y).load(0)
     tape.accumulate(logits, tape[grad] * dy)

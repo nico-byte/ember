@@ -21,7 +21,7 @@ def sum[dtype: DType, //](mut tape: Tape[dtype], x: Value) raises -> Value:
     Raises:
         An error if the tape already ran its backward pass.
     """
-    var total = sum_all(tape[x].data, tape[x].size)
+    var total = sum_all(tape[x].unsafe_ptr(), tape[x].size)
     return tape.record(
         "sum",
         [x],
@@ -48,7 +48,7 @@ def mean[dtype: DType, //](mut tape: Tape[dtype], x: Value) raises -> Value:
         An error if the tape already ran its backward pass.
     """
     var scale = 1.0 / Float64(tape[x].size)
-    var total = sum_all(tape[x].data, tape[x].size)
+    var total = sum_all(tape[x].unsafe_ptr(), tape[x].size)
     return tape.record(
         "mean",
         [x],
@@ -63,7 +63,7 @@ def _sum_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
     var x = tape.nodes[i].inputs[0]
     var y = tape.nodes[i].output
     var scale = tape.nodes[i].attrs[0]
-    var dy = Float64(tape.grad(y).data.unsafe_load(0))
+    var dy = Float64(tape.grad(y).load(0))
     tape.accumulate(
         x, Tensor[dtype](tape[x].layout.shape, Scalar[dtype](dy * scale))
     )

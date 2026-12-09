@@ -54,7 +54,7 @@ def check_matmul(
     var mismatches = 0
     for i in range(result.size):
         var want = Float64(py=flat[i])
-        var got = Float64(result.data.unsafe_load(i))
+        var got = Float64(result.load(i))
         if abs(got - want) > 1e-5 * Float64(k) + 1e-5 * abs(want):
             mismatches += 1
             if mismatches <= 3:
@@ -90,8 +90,8 @@ def check_overwrites_output(mut results: TensorTestResults) raises:
     gemm[67, 129, 300](c, a, b)
     var bad = 0
     for i in range(c.size):
-        var got = c.data.unsafe_load(i)
-        if got != want.data.unsafe_load(i):  # NaN != anything
+        var got = c.load(i)
+        if got != want.load(i):  # NaN != anything
             bad += 1
     results.assert_close(Float64(bad), 0, "NaN-filled output overwritten")
 
@@ -99,7 +99,7 @@ def check_overwrites_output(mut results: TensorTestResults) raises:
     var z = matmul(Tensor[F32](4, 0), Tensor[F32](0, 3))
     var nonzero = 0
     for i in range(z.size):
-        if z.data.unsafe_load(i) != 0:
+        if z.load(i) != 0:
             nonzero += 1
     results.assert_shape_equal(z.layout.shape, [4, 3], "K = 0 shape")
     results.assert_close(Float64(nonzero), 0, "K = 0 values")
@@ -123,7 +123,7 @@ def check_matmul_nt(
     results.assert_shape_equal(got.layout.shape, [m, n], "matmul_nt shape")
     var bad = 0
     for i in range(min(got.size, want.size)):
-        if got.data.unsafe_load(i) != want.data.unsafe_load(i):
+        if got.load(i) != want.load(i):
             bad += 1
     results.assert_close(Float64(bad), 0, "matmul_nt values")
 
@@ -131,7 +131,7 @@ def check_matmul_nt(
 def _count_differences(got: Tensor[F32], want: Tensor[F32]) -> Int:
     var bad = 0
     for i in range(got.size):
-        if got.data.unsafe_load(i) != want.data.unsafe_load(i):
+        if got.load(i) != want.load(i):
             bad += 1
     return bad
 
@@ -196,8 +196,8 @@ def check_matmul_tn(
 def _count_not_close(got: Tensor[F32], want: Tensor[F32]) -> Int:
     var bad = 0
     for i in range(got.size):
-        var g = Float64(got.data.unsafe_load(i))
-        var w = Float64(want.data.unsafe_load(i))
+        var g = Float64(got.load(i))
+        var w = Float64(want.load(i))
         if abs(g - w) > 1e-5 * (1 + abs(w)):
             bad += 1
     return bad
@@ -311,7 +311,7 @@ def matmul_test() raises:
     var flat = expected.flatten()
     for i in range(result.size):
         results.assert_close(
-            Float64(result.data.unsafe_load(i)),
+            Float64(result.load(i)),
             Float64(py=flat[i]),
             "2D x 2D^T [" + String(i) + "]",
             rtol=1e-5,

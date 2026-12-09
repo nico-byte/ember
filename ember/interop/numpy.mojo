@@ -35,7 +35,7 @@ def from_numpy[dtype: DType](array: PythonObject) raises -> Tensor[dtype]:
 
     var tensor = Tensor[dtype](shape)
     unsafe_memcpy(
-        dest=tensor.data,
+        dest=tensor.unsafe_ptr(),
         src=src.ctypes.data.unsafe_get_as_pointer[dtype](),
         count=tensor.size,
     )
@@ -47,8 +47,8 @@ def numpy_view[dtype: DType](array: PythonObject) raises -> Tensor[dtype]:
 
     The view has the array's shape and strides, so it also works for a
     non-contiguous array; kernels that need contiguous memory check
-    `layout.strides` themselves. The view does not keep the array alive: the
-    array must outlive it.
+    `layout.strides` themselves. The view keeps the array alive, so it stays
+    valid after the array goes out of scope in Python or Mojo.
 
     Parameters:
         dtype: The element type; it must be the array's dtype.
@@ -57,7 +57,7 @@ def numpy_view[dtype: DType](array: PythonObject) raises -> Tensor[dtype]:
         array: A NumPy array.
 
     Returns:
-        A non-owning tensor that reads and writes the array's memory.
+        A tensor that reads and writes the array's memory.
 
     Raises:
         An error if the array's dtype is not `dtype`, or a stride is not a
@@ -82,7 +82,8 @@ def numpy_view[dtype: DType](array: PythonObject) raises -> Tensor[dtype]:
             )
         strides.append(stride // itemsize)
     var ptr = array.ctypes.data.unsafe_get_as_pointer[dtype]()
-    return Tensor[dtype](
+    return Tensor[dtype]._external(
         ptr.unsafe_origin_cast[MutUntrackedOrigin](),
         TensorLayout(shape, strides),
+        array,
     )

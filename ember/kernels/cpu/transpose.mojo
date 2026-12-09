@@ -9,8 +9,8 @@ comptime _TRANSPOSE_TILE = 32
 def transpose_2d[
     dtype: DType
 ](
-    dst: DataPointer[dtype],
-    src: DataPointer[dtype],
+    dst: MutPointer[Scalar[dtype], _],
+    src: Pointer[Scalar[dtype], _],
     rows: Int,
     cols: Int,
     src_row_stride: Int,
@@ -48,8 +48,8 @@ def transpose_2d[
 def copy_strided[
     dtype: DType
 ](
-    dst: DataPointer[dtype],
-    src: DataPointer[dtype],
+    dst: MutPointer[Scalar[dtype], _],
+    src: Pointer[Scalar[dtype], _],
     shape: List[Int],
     src_strides: List[Int],
 ):

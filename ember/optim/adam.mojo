@@ -103,8 +103,8 @@ struct Adam[dtype_: DType](Optimizer):
             adam_update(
                 p.unsafe_ptr(),
                 p.grad_ptr(),
-                self._m[i].data,
-                self._v[i].data,
+                self._m[i].unsafe_ptr(),
+                self._v[i].unsafe_ptr(),
                 p.size(),
                 self.beta1,
                 self.beta2,

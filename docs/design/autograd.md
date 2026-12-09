@@ -384,9 +384,10 @@ browser.
 - A backward function holds the tape mutably. Copy the ids out of the node into local
   variables before you call `tape.grad` or `tape.accumulate`. A field of the node can not
   be an argument of a call on the same tape.
-- Mojo destroys a value after its last use. If a kernel gets the raw pointer `t.data`, `t` is
-  not used after that, so Mojo can free it before the kernel runs. Keep the tensor alive with
-  `_ = t^` after the kernel call. The tests found this bug in `accumulate`.
+- Mojo destroys a value after its last use. Tensor memory is reference-counted, so views on
+  the tape keep their memory alive, and `t.unsafe_ptr()` carries the origin of `t`, so Mojo
+  keeps `t` alive while a kernel uses the pointer. Before this, the tests found a bug in
+  `accumulate`, where a tensor was freed before the kernel that read it.
 
 ### Extension points
 

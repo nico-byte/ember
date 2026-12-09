@@ -43,15 +43,18 @@ def add[
     var out = Tensor[dtype].uninitialized(sa)
     if sa == sb:
         binary[add_fn[dtype, ...]](
-            out.data, tape[a].data, tape[b].data, out.size
+            out.unsafe_ptr(),
+            tape[a].unsafe_ptr(),
+            tape[b].unsafe_ptr(),
+            out.size,
         )
     elif _is_row_broadcast(sa, sb):
         var cols = sa[1]
         for i in range(sa[0]):
             binary[add_fn[dtype, ...]](
-                out.data.unsafe_offset(i * cols),
-                tape[a].data.unsafe_offset(i * cols),
-                tape[b].data,
+                out.unsafe_ptr().unsafe_offset(i * cols),
+                tape[a].unsafe_ptr().unsafe_offset(i * cols),
+                tape[b].unsafe_ptr(),
                 cols,
             )
     else:
@@ -76,6 +79,11 @@ def _add_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
             # The forward pass added b to each row: sum the rows.
             var db = Tensor[dtype].uninitialized(tape[b].layout.shape)
             ref dy = tape.grad(y)
-            sum_rows(db.data, dy.data, dy.layout.shape[0], dy.layout.shape[1])
+            sum_rows(
+                db.unsafe_ptr(),
+                dy.unsafe_ptr(),
+                dy.layout.shape[0],
+                dy.layout.shape[1],
+            )
             tape.accumulate(b, db^)
     tape.accumulate(a, tape.grad(y).copy())

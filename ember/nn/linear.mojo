@@ -72,7 +72,7 @@ struct Linear[dtype_: DType](Module, Writable):
         # Xavier/Glorot uniform initialization.
         var bound = sqrt(6.0 / Float64(in_features + out_features))
         var weight = Tensor[Self.dtype](out_features, in_features)
-        random.rand(weight.data, weight.size, min=-bound, max=bound)
+        random.rand(weight.unsafe_ptr(), weight.size, min=-bound, max=bound)
         self.weight = Parameter(weight^)
         self.bias = Parameter(Tensor[Self.dtype](1, out_features))
 
@@ -111,9 +111,9 @@ struct Linear[dtype_: DType](Module, Writable):
         var output = matmul_nt(input, self.weight.value)
         if self.has_bias:
             var cols = self.out_features
-            var bias = self.bias.value.data
+            var bias = self.bias.value.unsafe_ptr()
             for i in range(output.layout.shape[0]):
-                var row = output.data.unsafe_offset(i * cols)
+                var row = output.unsafe_ptr().unsafe_offset(i * cols)
 
                 def add_bias[w: Int](j: Int) {imm bias, imm row}:
                     row.unsafe_store(

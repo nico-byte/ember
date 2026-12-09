@@ -32,7 +32,7 @@ def _pack_A[
     def pack_panel(idx: Int) {imm}:
         var i = idx * mr
         var dst_ptr = Ac_buffer.unsafe_offset(i * cols)
-        var src_ptr = Ac.data.unsafe_offset(i * row_stride)
+        var src_ptr = Ac.unsafe_ptr().unsafe_offset(i * row_stride)
         var panel_rows = min(rows - i, mr)
         # Row-major panel: each row is a contiguous copy, so packing is a
         # few memcpys; the micro kernel reads the mr rows as parallel streams.
@@ -52,9 +52,11 @@ def _pack_A[
         pack_panel(idx)
 
     # Panels of mr rows are stored one after another, each row-major, so the
-    # row-major layout below is exact; the macro kernel only reads `.data` and
+    # row-major layout below is exact; the macro kernel only reads `.unsafe_ptr()` and
     # the column count.
-    return Tensor[dtype](Ac_buffer, TensorLayout((_roundup(rows, mr), cols)))
+    return Tensor[dtype].unsafe_from_pointer(
+        Ac_buffer, TensorLayout((_roundup(rows, mr), cols))
+    )
 
 
 @always_inline
@@ -75,7 +77,7 @@ def _pack_A_transposed[
         var dst_ptr = Ac_buffer.unsafe_offset(i * cols)
         var panel_rows = min(rows - i, mr)
         for p in range(cols):
-            var src_ptr = At.data.unsafe_offset(p * row_stride + i)
+            var src_ptr = At.unsafe_ptr().unsafe_offset(p * row_stride + i)
             for r in range(panel_rows):
                 dst_ptr.unsafe_store(r * cols + p, src_ptr.unsafe_load(r))
         if panel_rows < mr:
@@ -84,7 +86,9 @@ def _pack_A_transposed[
                 (mr - panel_rows) * cols,
             )
 
-    return Tensor[dtype](Ac_buffer, TensorLayout((_roundup(rows, mr), cols)))
+    return Tensor[dtype].unsafe_from_pointer(
+        Ac_buffer, TensorLayout((_roundup(rows, mr), cols))
+    )
 
 
 @always_inline
@@ -100,7 +104,7 @@ def _pack_B[
     def pack_panel(idx: Int) {imm}:
         var j = idx * nr
         var dst_ptr = Bc_buffer.unsafe_offset(j * rows)
-        var src_ptr = Bc.data.unsafe_offset(j)
+        var src_ptr = Bc.unsafe_ptr().unsafe_offset(j)
         var panel_cols = min(cols - j, nr)
         for _ in range(rows):
 
@@ -123,7 +127,7 @@ def _pack_B[
         pack_panel(idx)
 
     # NOTE: The strides are a lie and only used for slicing.
-    return Tensor[dtype](
+    return Tensor[dtype].unsafe_from_pointer(
         Bc_buffer, TensorLayout((rows, _roundup(cols, nr)), (nr, 1))
     )
 
@@ -168,7 +172,7 @@ def _pack_B_transposed[
         var panel_cols = min(cols - j, nr)
         var tiled_cols = panel_cols // w * w
         for l0 in range(0, tiled_cols, w):
-            var src_ptr = Bt.data.unsafe_offset((j + l0) * row_stride)
+            var src_ptr = Bt.unsafe_ptr().unsafe_offset((j + l0) * row_stride)
             for kk0 in range(0, tiled_rows, w):
                 var tile = Array[SIMD[dtype, w], w](fill=SIMD[dtype, w](0))
                 comptime for i in range(w):
@@ -180,16 +184,16 @@ def _pack_B_transposed[
                 for kk in range(tiled_rows, rows):
                     dst_ptr.unsafe_store(
                         kk * nr + l,
-                        Bt.data.unsafe_load((j + l) * row_stride + kk),
+                        Bt.unsafe_ptr().unsafe_load((j + l) * row_stride + kk),
                     )
         for l in range(tiled_cols, panel_cols):
-            var src_ptr = Bt.data.unsafe_offset((j + l) * row_stride)
+            var src_ptr = Bt.unsafe_ptr().unsafe_offset((j + l) * row_stride)
             for kk in range(rows):
                 dst_ptr.unsafe_store(kk * nr + l, src_ptr.unsafe_load(kk))
         for l in range(panel_cols, nr):
             for kk in range(rows):
                 dst_ptr.unsafe_store(kk * nr + l, Scalar[dtype](0))
 
-    return Tensor[dtype](
+    return Tensor[dtype].unsafe_from_pointer(
         Bc_buffer, TensorLayout((rows, _roundup(cols, nr)), (nr, 1))
     )

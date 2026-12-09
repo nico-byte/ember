@@ -8,7 +8,12 @@ from ember.tensor._pointer import DataPointer
 
 def sum_rows[
     dtype: DType, //
-](dst: DataPointer[dtype], src: DataPointer[dtype], rows: Int, cols: Int):
+](
+    dst: MutPointer[Scalar[dtype], _],
+    src: Pointer[Scalar[dtype], _],
+    rows: Int,
+    cols: Int,
+):
     """Write dst[j] = sum over i of src[i, j], for a row-major matrix.
 
     This is the gradient of a bias that the forward pass added to each row.
@@ -35,7 +40,9 @@ def sum_rows[
         vectorize[simd_width_of[dtype]()](cols, body)
 
 
-def sum_all[dtype: DType, //](src: DataPointer[dtype], size: Int) -> Float64:
+def sum_all[
+    dtype: DType, //
+](src: Pointer[Scalar[dtype], _], size: Int) -> Float64:
     """The sum of `size` contiguous elements, accumulated in Float64.
 
     Parameters:

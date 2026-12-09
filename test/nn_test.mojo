@@ -140,6 +140,46 @@ def check_numpy_view(mut results: TensorTestResults) raises:
     results.assert_close(Float64(raised), 1, "wrong dtype raises")
 
 
+def _bottom_right(t: Tensor[F32]) -> Tensor[F32]:
+    """A slice of a tensor that only this function owns."""
+    var owner = t.copy()
+    return owner.slice(1, 1, 2, 2)
+
+
+def check_view_lifetime(mut results: TensorTestResults) raises:
+    """Views keep their memory alive after the owner is gone."""
+    print("\nTest: views keep memory alive")
+    # The owner's last use is `view()`: Mojo destroys it right after.
+    var owner = Tensor[F32]([4], 3.0)
+    var v = owner.view()
+    var others = List[Tensor[F32]]()
+    for _ in range(64):
+        others.append(Tensor[F32]([4], -1.0))
+    results.assert_close(Float64(v.load(3)), 3, "view outlives its owner")
+    # The owner inside the function is gone when the slice comes back.
+    var src = Tensor[F32]([3, 3], 0.0)
+    for i in range(9):
+        src.store(i, Float32(i))
+    var s = _bottom_right(src)
+    for _ in range(64):
+        others.append(Tensor[F32]([3, 3], -1.0))
+    results.assert_close(Float64(s[0, 0]), 4, "returned slice [0, 0]")
+    results.assert_close(Float64(s[1, 1]), 8, "returned slice [1, 1]")
+    # A NumPy view keeps its array alive after Python drops it.
+    var np = Python.import_module("numpy")
+    var nv = numpy_view[F32](np.full(5, 7.0, dtype=np.float32))
+    for _ in range(64):
+        _ = np.full(5, -1.0, dtype=np.float32)
+    results.assert_close(Float64(nv.load(4)), 7, "NumPy view outlives array")
+    # A pointer from `unsafe_ptr()` keeps its tensor alive while it is used,
+    # even when getting the pointer is the tensor's last use.
+    var t = Tensor[F32]([4], 6.0)
+    var p = t.unsafe_ptr()
+    for _ in range(64):
+        others.append(Tensor[F32]([4], -1.0))
+    results.assert_close(Float64(p.unsafe_load(2)), 6, "pointer keeps tensor")
+
+
 def check_transpose(mut results: TensorTestResults) raises:
     """T() and N-D transpose against numpy, including a strided view."""
     print("\nTest: transpose")
@@ -258,9 +298,9 @@ def check_cross_entropy_errors(mut results: TensorTestResults) raises:
     results.assert_close(Float64(raised), 1, "label out of range raises")
 
 
-def _set_grad(p: ParamRef[F32], g: Tensor[F32]):
+def _set_grad(var p: ParamRef[F32], g: Tensor[F32]):
     """Write a gradient into a parameter, as a backward pass would."""
-    unsafe_memcpy(dest=p.grad_ptr(), src=g.data, count=p.size())
+    unsafe_memcpy(dest=p.grad_ptr(), src=g.unsafe_ptr(), count=p.size())
     p.set_has_grad(True)
 
 
@@ -293,8 +333,8 @@ def check_adam_against_torch(mut results: TensorTestResults) raises:
         w.grad = torch.from_numpy(gw)
         b.grad = torch.from_numpy(gb)
         t_opt.step()
-        _set_grad(layer.parameters()[0], from_numpy[F32](gw))
-        _set_grad(layer.parameters()[1], from_numpy[F32](gb))
+        _set_grad(layer.parameters()[0].copy(), from_numpy[F32](gw))
+        _set_grad(layer.parameters()[1].copy(), from_numpy[F32](gb))
         opt.step()
 
     results.assert_close(Float64(opt.steps), 5, "Adam step count")
@@ -308,6 +348,7 @@ def nn_test() raises:
     check_from_numpy(results)
     check_elementwise(results)
     check_numpy_view(results)
+    check_view_lifetime(results)
     check_transpose(results)
     check_grad_accumulation(results)
     check_cross_entropy_errors(results)

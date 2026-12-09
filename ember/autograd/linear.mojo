@@ -2,7 +2,7 @@
 
 from ember.autograd.add import _is_row_broadcast
 from ember.autograd.tape import Tape, Value
-from ember.kernels.cpu.elementwise import add, binary
+from ember.kernels.cpu.elementwise import add, binary, binary_inplace
 from ember.kernels.cpu.reduce import sum_rows
 from ember.ops.matmul import matmul, matmul_nt, matmul_tn_into
 from ember.tensor import Tensor
@@ -66,8 +66,8 @@ def linear[
         )
     var cols = y.layout.shape[1]
     for i in range(y.layout.shape[0]):
-        var row = y.data.unsafe_offset(i * cols)
-        binary[add[dtype, ...]](row, row, tape[bias].data, cols)
+        var row = y.unsafe_ptr().unsafe_offset(i * cols)
+        binary_inplace[add[dtype, ...]](row, tape[bias].unsafe_ptr(), cols)
     return tape.record(
         "linear",
         [x, weight, bias],
@@ -97,5 +97,10 @@ def _linear_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
         if tape.needs_grad(bias):
             var db = Tensor[dtype].uninitialized(tape[bias].layout.shape)
             ref dy = tape.grad(y)
-            sum_rows(db.data, dy.data, dy.layout.shape[0], dy.layout.shape[1])
+            sum_rows(
+                db.unsafe_ptr(),
+                dy.unsafe_ptr(),
+                dy.layout.shape[0],
+                dy.layout.shape[1],
+            )
             tape.accumulate(bias, db^)

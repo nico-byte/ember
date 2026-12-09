@@ -22,7 +22,9 @@ def relu[dtype: DType](x: Tensor[dtype]) -> Tensor[dtype]:
         A new tensor with the same shape.
     """
     var output = Tensor[dtype].uninitialized(x.layout.shape)
-    unary[activation.relu[dtype, ...]](output.data, x.data, x.size)
+    unary[activation.relu[dtype, ...]](
+        output.unsafe_ptr(), x.unsafe_ptr(), x.size
+    )
     return output^
 
 
@@ -43,7 +45,10 @@ def relu_backward[
     """
     var grad_input = Tensor[dtype].uninitialized(grad_output.layout.shape)
     binary[activation.relu_grad[dtype, ...]](
-        grad_input.data, output.data, grad_output.data, grad_output.size
+        grad_input.unsafe_ptr(),
+        output.unsafe_ptr(),
+        grad_output.unsafe_ptr(),
+        grad_output.size,
     )
     return grad_input^
 
@@ -61,7 +66,9 @@ def sigmoid[dtype: DType](x: Tensor[dtype]) -> Tensor[dtype]:
         A new tensor with the same shape.
     """
     var output = Tensor[dtype].uninitialized(x.layout.shape)
-    unary[activation.sigmoid[dtype, ...]](output.data, x.data, x.size)
+    unary[activation.sigmoid[dtype, ...]](
+        output.unsafe_ptr(), x.unsafe_ptr(), x.size
+    )
     return output^
 
 
@@ -78,5 +85,7 @@ def tanh[dtype: DType](x: Tensor[dtype]) -> Tensor[dtype]:
         A new tensor with the same shape.
     """
     var output = Tensor[dtype].uninitialized(x.layout.shape)
-    unary[activation.tanh[dtype, ...]](output.data, x.data, x.size)
+    unary[activation.tanh[dtype, ...]](
+        output.unsafe_ptr(), x.unsafe_ptr(), x.size
+    )
     return output^

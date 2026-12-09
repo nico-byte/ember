@@ -31,7 +31,7 @@ def mse[
         raise Error("mse: shapes ", p.layout, " and ", t.layout, " differ")
     var total = Float64(0)
     for k in range(p.size):
-        var d = Float64(p.data.unsafe_load(k)) - Float64(t.data.unsafe_load(k))
+        var d = Float64(p.load(k)) - Float64(t.load(k))
         total += d * d
     var loss = Tensor[dtype].scalar(Scalar[dtype](total / Float64(p.size)))
     return tape.record(
@@ -48,7 +48,7 @@ def _mse_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
     var t = tape.nodes[i].inputs[1]
     var y = tape.nodes[i].output
     var n = tape[p].size
-    var scale = 2 * Float64(tape.grad(y).data.unsafe_load(0)) / Float64(n)
+    var scale = 2 * Float64(tape.grad(y).load(0)) / Float64(n)
     # d loss / d prediction = 2 (prediction - target) / n
     var dp = (tape[p] - tape[t]) * Scalar[dtype](scale)
     if tape.needs_grad(t):

@@ -4,8 +4,9 @@ The loops that do the work are in `ember.kernels.cpu`; the shape and
 strides are a `TensorLayout` from `ember.tensor.layout`.
 """
 
-from std.memory import unsafe_memcpy, unsafe_memset_zero
+from std.memory import ArcPointer, unsafe_memcpy, unsafe_memset_zero
 from std.memory.alloc import unsafe_alloc
+from std.python import PythonObject
 from std.sys import simd_width_of
 import std.random as random
 
@@ -24,12 +25,45 @@ from ember.kernels.cpu.elementwise import (
 from ember.kernels.cpu.transpose import copy_strided, transpose_2d
 
 
+struct _Buffer[dtype: DType](Movable):
+    """A block of tensor memory, shared by a tensor and its views.
+
+    Either Ember allocated it and frees it, or it belongs to a Python object
+    (a NumPy array) that the buffer keeps alive.
+    """
+
+    var ptr: DataPointer[Self.dtype]
+    var owned: Bool
+    var keeper: Optional[PythonObject]
+
+    def __init__(
+        out self,
+        ptr: DataPointer[Self.dtype],
+        owned: Bool,
+        var keeper: Optional[PythonObject] = None,
+    ):
+        self.ptr = ptr
+        self.owned = owned
+        self.keeper = keeper^
+
+    def __deinit__(deinit self):
+        if self.owned:
+            self.ptr.unsafe_free()
+
+
+comptime _Shared[dtype: DType] = Optional[ArcPointer[_Buffer[dtype]]]
+
+
 struct Tensor[dtype: DType](Copyable):
     """N-dimensional row-major tensor.
 
-    A tensor either owns its storage (freed on destruction, deep-copied on
-    `.copy()`) or is a non-owning view created from a raw pointer, e.g. by
-    `slice()`. Views must not outlive the tensor they point into.
+    The memory is reference-counted. `view()` and `slice()` share it with
+    `self`, and it is freed when the last tensor that uses it is destroyed,
+    so a view stays valid after its owner is gone. `.copy()` makes a deep
+    copy.
+
+    Only `unsafe_from_pointer` makes a tensor that does not keep its memory
+    alive. Kernels use it, and `unsafe_ptr()`, for raw access.
 
     Parameters:
         dtype: The element type.
@@ -38,13 +72,12 @@ struct Tensor[dtype: DType](Copyable):
     comptime simd_width = simd_width_of[Self.dtype]()
     """SIMD width of `dtype` on this target, used by vectorized loops."""
 
-    var data: DataPointer[Self.dtype]
-    """Pointer to the first element."""
+    var _data: DataPointer[Self.dtype]
     var size: Int
     """Number of elements."""
     var layout: TensorLayout
     """Shape and strides."""
-    var _owns_data: Bool
+    var _buffer: _Shared[Self.dtype]
 
     # ===------------------------------------------------------------------=== #
     # Construction and lifecycle
@@ -56,12 +89,8 @@ struct Tensor[dtype: DType](Copyable):
         Args:
             layout: The shape and strides.
         """
-        self.size = layout.size()
-        self.layout = layout^
-        # Always allocate at least one element so scalar tensors work.
-        self.data = unsafe_alloc[Scalar[Self.dtype]](max(self.size, 1))
-        unsafe_memset_zero(self.data, max(self.size, 1))
-        self._owns_data = True
+        self = Self._allocate(layout^)
+        unsafe_memset_zero(self._data, max(self.size, 1))
 
     def __init__(out self, shape: List[Int]):
         """Allocate a zero-initialized row-major tensor.
@@ -92,53 +121,43 @@ struct Tensor[dtype: DType](Copyable):
         self = Self(shape)
         self.fill(fill)
 
-    def __init__(
-        out self,
-        data: DataPointer[Self.dtype],
-        var layout: TensorLayout,
-        *,
-        owned: Bool = False,
-    ):
-        """Wrap existing memory: a non-owning view by default, or take
-        ownership of an `unsafe_alloc` allocation with `owned=True`.
-
-        Args:
-            data: Pointer to the first element.
-            layout: The shape and strides.
-            owned: If True, the tensor frees `data` on destruction.
-        """
-        self.data = data
-        self.size = layout.size()
-        self.layout = layout^
-        self._owns_data = owned
-
-    def __init__(
-        out self, data: DataPointer[Self.dtype], shape: Tuple[Int, Int]
-    ):
-        """Create a non-owning 2D row-major view over existing memory.
-
-        Args:
-            data: Pointer to the first element.
-            shape: The rows and columns.
-        """
-        self = Self(data, TensorLayout(shape))
-
     def __init__(out self, *, copy: Self):
         """Deep copy: the result always owns a contiguous copy of the data.
 
         Args:
             copy: The tensor to copy.
         """
-        self.layout = copy.layout.copy()
-        self.size = copy.size
-        self.data = unsafe_alloc[Scalar[Self.dtype]](max(self.size, 1))
-        unsafe_memcpy(dest=self.data, src=copy.data, count=max(self.size, 1))
-        self._owns_data = True
+        self = Self._allocate(copy.layout.copy())
+        unsafe_memcpy(dest=self._data, src=copy._data, count=max(self.size, 1))
 
-    def __deinit__(deinit self):
-        """Free the storage if this tensor owns it."""
-        if self._owns_data:
-            self.data.unsafe_free()
+    def __init__(
+        out self,
+        *,
+        _data: DataPointer[Self.dtype],
+        var _layout: TensorLayout,
+        var _buffer: _Shared[Self.dtype],
+    ):
+        """Assemble a tensor from its parts. Internal.
+
+        Args:
+            _data: Pointer to the first element.
+            _layout: The shape and strides.
+            _buffer: The shared memory that `_data` points into, or None.
+        """
+        self._data = _data
+        self.size = _layout.size()
+        self.layout = _layout^
+        self._buffer = _buffer^
+
+    @staticmethod
+    def _allocate(var layout: TensorLayout) -> Self:
+        # Always allocate at least one element so scalar tensors work.
+        var ptr = unsafe_alloc[Scalar[Self.dtype]](max(layout.size(), 1))
+        return Self(
+            _data=ptr,
+            _layout=layout^,
+            _buffer=ArcPointer(_Buffer[Self.dtype](ptr, True)),
+        )
 
     @staticmethod
     def uninitialized(shape: List[Int]) -> Self:
@@ -151,10 +170,69 @@ struct Tensor[dtype: DType](Copyable):
         Returns:
             A new row-major tensor with undefined contents.
         """
-        var layout = TensorLayout(shape)
-        var size = layout.size()
+        return Self._allocate(TensorLayout(shape))
+
+    @staticmethod
+    def unsafe_from_pointer(
+        data: Pointer[Scalar[Self.dtype], _], var layout: TensorLayout
+    ) -> Self:
+        """Wrap memory that the tensor does not own and does not keep alive.
+
+        The memory must stay valid while the tensor, or any view of it, is
+        used. Kernels use it for views inside a call; elsewhere prefer
+        `view()` and `slice()`, which keep the memory alive.
+
+        Args:
+            data: Pointer to the first element.
+            layout: The shape and strides.
+
+        Returns:
+            A tensor over `data`.
+        """
         return Self(
-            unsafe_alloc[Scalar[Self.dtype]](max(size, 1)), layout^, owned=True
+            _data=data.unsafe_mut_cast[True]().unsafe_origin_cast[
+                MutUntrackedOrigin
+            ](),
+            _layout=layout^,
+            _buffer=None,
+        )
+
+    @staticmethod
+    def unsafe_from_pointer(
+        data: Pointer[Scalar[Self.dtype], _], shape: Tuple[Int, Int]
+    ) -> Self:
+        """Wrap row-major 2D memory that the tensor does not keep alive.
+
+        Args:
+            data: Pointer to the first element.
+            shape: The rows and columns.
+
+        Returns:
+            A tensor over `data`.
+        """
+        return Self.unsafe_from_pointer(data, TensorLayout(shape))
+
+    @staticmethod
+    def _external(
+        data: DataPointer[Self.dtype],
+        var layout: TensorLayout,
+        var keeper: PythonObject,
+    ) -> Self:
+        """A tensor over memory that a Python object owns, which it keeps
+        alive. Internal: `ember.interop.numpy_view` uses it.
+
+        Args:
+            data: Pointer to the first element.
+            layout: The shape and strides.
+            keeper: The object that owns the memory.
+
+        Returns:
+            A tensor over `data`.
+        """
+        return Self(
+            _data=data,
+            _layout=layout^,
+            _buffer=ArcPointer(_Buffer[Self.dtype](data, False, keeper^)),
         )
 
     @staticmethod
@@ -168,7 +246,7 @@ struct Tensor[dtype: DType](Copyable):
             A new tensor with shape [].
         """
         var tensor = Self(List[Int]())
-        tensor.data.unsafe_store(0, value)
+        tensor._data.unsafe_store(0, value)
         return tensor^
 
     def fill(mut self, value: Scalar[Self.dtype]):
@@ -178,15 +256,32 @@ struct Tensor[dtype: DType](Copyable):
             value: The new value of each element.
         """
         for i in range(self.size):
-            self.data.unsafe_store(i, value)
+            self._data.unsafe_store(i, value)
 
     def rand(mut self):
         """Fill with uniform random values in [0, 1)."""
-        random.rand(self.data, self.size)
+        random.rand(self._data, self.size)
 
     # ===------------------------------------------------------------------=== #
     # Indexing
     # ===------------------------------------------------------------------=== #
+
+    @always_inline
+    def unsafe_ptr(
+        ref self,
+    ) -> Pointer[Scalar[Self.dtype], origin_of(self)]:
+        """The pointer to the first element, for kernels.
+
+        The pointer carries the origin of the tensor, so Mojo keeps the
+        tensor alive while the pointer is used. It is mutable if the tensor
+        is. There is no bounds check.
+
+        Returns:
+            The pointer.
+        """
+        return self._data.unsafe_mut_cast[
+            origin_of(self).mut
+        ]().unsafe_origin_cast[origin_of(self)]()
 
     @always_inline
     def rank(self) -> Int:
@@ -208,23 +303,27 @@ struct Tensor[dtype: DType](Copyable):
 
     @always_inline
     def view(self) -> Self:
-        """Non-owning view of the whole tensor, with the same layout.
+        """A view of the whole tensor, with the same layout, without a copy.
 
-        Use it to pass a tensor to `Tape.input` without a copy. The view must
-        not outlive `self`. Mojo destroys a value after its last use, and the
-        view is not a use: if `self` is not used after the backward pass,
-        keep it alive with `_ = tensor^` there.
+        The view shares the memory of `self` and keeps it alive, so it stays
+        valid after `self` is destroyed. Use it to pass a tensor to
+        `Tape.input` without a copy.
 
         Returns:
-            A view into the memory of `self`.
+            A tensor that shares the memory of `self`.
         """
-        return Self(self.data, self.layout.copy())
+        return Self(
+            _data=self._data,
+            _layout=self.layout.copy(),
+            _buffer=self._buffer.copy(),
+        )
 
     @always_inline
     def slice(self, i: Int, j: Int, rows: Int, cols: Int) -> Self:
-        """Non-owning 2D view of `rows x cols` elements starting at (i, j).
+        """A 2D view of `rows x cols` elements starting at (i, j).
 
-        The view keeps the strides of `self`. It must not outlive `self`.
+        The view keeps the strides of `self`, shares its memory and keeps it
+        alive.
 
         Args:
             i: The first row.
@@ -233,11 +332,26 @@ struct Tensor[dtype: DType](Copyable):
             cols: The number of columns.
 
         Returns:
-            A view into the memory of `self`.
+            A tensor that shares the memory of `self`.
         """
-        var offset = self.layout([i, j])
         return Self(
-            self.data.unsafe_offset(offset),
+            _data=self._data.unsafe_offset(self.layout([i, j])),
+            _layout=TensorLayout(
+                (rows, cols), (self.layout.strides[0], self.layout.strides[1])
+            ),
+            _buffer=self._buffer.copy(),
+        )
+
+    @always_inline
+    def _unsafe_slice(self, i: Int, j: Int, rows: Int, cols: Int) -> Self:
+        """Like `slice`, but the view does not keep the memory alive.
+
+        For kernels: no reference count changes, so threads that slice the
+        same tensor do not contend for its counter. The caller must use
+        `self` after the view.
+        """
+        return Self.unsafe_from_pointer(
+            self._data.unsafe_offset(self.layout([i, j])),
             TensorLayout(
                 (rows, cols), (self.layout.strides[0], self.layout.strides[1])
             ),
@@ -255,7 +369,7 @@ struct Tensor[dtype: DType](Copyable):
         var offset = 0
         for i in range(len(indices)):
             offset += indices[i] * self.layout.strides[i]
-        return self.data.unsafe_load(offset)
+        return self._data.unsafe_load(offset)
 
     def __setitem__(mut self, *indices: Int, val: Scalar[Self.dtype]):
         """Write one element, e.g. `t[i, j] = v`.
@@ -267,7 +381,33 @@ struct Tensor[dtype: DType](Copyable):
         var offset = 0
         for i in range(len(indices)):
             offset += indices[i] * self.layout.strides[i]
-        self.data.unsafe_store(offset, val)
+        self._data.unsafe_store(offset, val)
+
+    @always_inline
+    def load(self, i: Int) -> Scalar[Self.dtype]:
+        """Read the element at offset `i` from the first element.
+
+        For a contiguous tensor, this is the element at row-major index `i`.
+        Unlike `unsafe_ptr().unsafe_load(i)`, it uses the tensor, so the
+        memory cannot be freed before the read.
+
+        Args:
+            i: The offset in elements.
+
+        Returns:
+            The element value.
+        """
+        return self._data.unsafe_load(i)
+
+    @always_inline
+    def store(mut self, i: Int, value: Scalar[Self.dtype]):
+        """Write the element at offset `i` from the first element.
+
+        Args:
+            i: The offset in elements.
+            value: The new value.
+        """
+        self._data.unsafe_store(i, value)
 
     def __len__(self) -> Int:
         """Number of elements.
@@ -289,7 +429,7 @@ struct Tensor[dtype: DType](Copyable):
             print(
                 "Warning: item() called on a tensor with", self.size, "elements"
             )
-        return self.data.unsafe_load(0)
+        return self._data.unsafe_load(0)
 
     # ===------------------------------------------------------------------=== #
     # Comparison
@@ -307,7 +447,7 @@ struct Tensor[dtype: DType](Copyable):
         if self.layout.shape != rhs.layout.shape:
             return False
         for i in range(self.size):
-            if self.data.unsafe_load(i) != rhs.data.unsafe_load(i):
+            if self._data.unsafe_load(i) != rhs._data.unsafe_load(i):
                 return False
         return True
 
@@ -329,7 +469,7 @@ struct Tensor[dtype: DType](Copyable):
     @always_inline
     def _binary[f: BinaryFn[Self.dtype]](self, rhs: Self) -> Self:
         var result = Self.uninitialized(self.layout.shape)
-        binary[f](result.data, self.data, rhs.data, self.size)
+        binary[f](result._data, self._data, rhs._data, self.size)
         return result^
 
     @always_inline
@@ -337,7 +477,7 @@ struct Tensor[dtype: DType](Copyable):
         f: BinaryFn[Self.dtype]
     ](self, rhs: Scalar[Self.dtype]) -> Self:
         var result = Self.uninitialized(self.layout.shape)
-        binary_scalar[f](result.data, self.data, rhs, self.size)
+        binary_scalar[f](result._data, self._data, rhs, self.size)
         return result^
 
     def __add__(self, rhs: Self) -> Self:
@@ -479,7 +619,7 @@ struct Tensor[dtype: DType](Copyable):
                 " elements into a tensor of ",
                 result.size,
             )
-        unsafe_memcpy(dest=result.data, src=self.data, count=self.size)
+        unsafe_memcpy(dest=result._data, src=self._data, count=self.size)
         return result^
 
     def T(self) raises -> Self:
@@ -526,13 +666,13 @@ struct Tensor[dtype: DType](Copyable):
             return result^
         if rank == 2:
             transpose_2d(
-                result.data,
-                self.data,
+                result._data,
+                self._data,
                 new_shape[0],
                 new_shape[1],
                 src_strides[0],
                 src_strides[1],
             )
         else:
-            copy_strided(result.data, self.data, new_shape, src_strides)
+            copy_strided(result._data, self._data, new_shape, src_strides)
         return result^

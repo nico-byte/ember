@@ -8,7 +8,7 @@ the nodes in the reverse order of their recording.
 from std.memory import unsafe_memcpy
 from std.sys import size_of
 
-from ember.kernels.cpu.elementwise import add, binary
+from ember.kernels.cpu.elementwise import add, binary, binary_inplace
 from ember.nn.param import ParamRef
 from ember.tensor import Tensor, TensorLayout
 
@@ -319,7 +319,7 @@ struct Tape[dtype: DType](Sized):
                     self._values[v.id].layout.shape
                 )
         ref buf = self._grads[v.id]
-        return Tensor[Self.dtype](buf.data, buf.layout.copy())
+        return buf.view()
 
     def set_has_grad(mut self, v: Value):
         """Record that the gradient buffer of a value holds its gradient.
@@ -451,13 +451,14 @@ struct Tape[dtype: DType](Sized):
             return
         ref dst = self._grads[v.id]
         if self._has_grad[v.id]:
-            binary[add[Self.dtype, ...]](
-                dst.data, dst.data, grad.data, dst.size
+            binary_inplace[add[Self.dtype, ...]](
+                dst.unsafe_ptr(), grad.unsafe_ptr(), dst.size
             )
         else:
             # A parameter's buffer is shared with its layer: copy into it.
-            unsafe_memcpy(dest=dst.data, src=grad.data, count=dst.size)
-        _ = grad^  # `grad.data` is a raw pointer: keep `grad` alive until here
+            unsafe_memcpy(
+                dest=dst.unsafe_ptr(), src=grad.unsafe_ptr(), count=dst.size
+            )
         self.set_has_grad(v)
 
     def backward(mut self, loss: Value) raises:

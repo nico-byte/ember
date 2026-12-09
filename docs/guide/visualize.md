@@ -61,10 +61,7 @@ In the viewer, a thick teal border marks a kept value. A dashed edge goes to an 
 from a value that it keeps but does not read as an input, such as the gradient of
 `cross_entropy`.
 
-!!! warning "Keep the batch alive"
-    The tape keeps the parameters alive: it holds shared references to them, so the model
-    may be destroyed before the backward pass. Inputs are different. `batch.view()` gives
-    the tape a view, and Mojo destroys a value after its last use; a view is not a use. In a
-    training loop, the batch buffer is used again in the next step, so this is no problem.
-    In a script that records one step, add `_ = batch^` after the last use of the tape, as
-    the snippet does. Without it, the forward and backward passes read freed memory.
+The tape keeps what it recorded alive. Tensor memory is reference-counted, and the tape holds
+views of the inputs, such as `batch.view()`, and references to the parameters. So the model
+and the batch may be destroyed before the backward pass, and the snippet needs no extra code
+to keep them.

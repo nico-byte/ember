@@ -37,6 +37,9 @@ def _sigmoid_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
     var y = tape.nodes[i].output
     var dx = Tensor[dtype].uninitialized(tape[y].layout.shape)
     binary[activation.sigmoid_grad[dtype, ...]](
-        dx.data, tape[y].data, tape.grad(y).data, dx.size
+        dx.unsafe_ptr(),
+        tape[y].unsafe_ptr(),
+        tape.grad(y).unsafe_ptr(),
+        dx.size,
     )
     tape.accumulate(x, dx^)

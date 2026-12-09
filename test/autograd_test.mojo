@@ -28,7 +28,7 @@ def mul(mut tape: Tape[F32], a: Value, b: Value) raises -> Value:
 def _sum_backward(mut tape: Tape[F32], i: Int) raises:
     var x = tape.nodes[i].inputs[0]
     var y = tape.nodes[i].output
-    var dy = tape.grad(y).data.unsafe_load(0)
+    var dy = tape.grad(y).load(0)
     tape.accumulate(x, Tensor[F32](tape[x].layout.shape, dy))
 
 
@@ -36,7 +36,7 @@ def sum(mut tape: Tape[F32], x: Value) raises -> Value:
     """Sum of all elements, as a one-element tensor."""
     var total = Float32(0)
     for k in range(tape[x].size):
-        total += tape[x].data.unsafe_load(k)
+        total += tape[x].load(k)
     return tape.record("sum", [x], Tensor[F32]([1], total), _sum_backward)
 
 
@@ -76,7 +76,7 @@ def check_chain_against_torch(mut results: TensorTestResults) raises:
     t_loss.backward()
 
     results.assert_close(
-        Float64(tape[loss].data.unsafe_load(0)),
+        Float64(tape[loss].load(0)),
         Float64(py=t_loss.item()),
         "loss value",
         rtol=1e-4,
@@ -127,9 +127,7 @@ def check_errors_and_reset(mut results: TensorTestResults) raises:
 
     var loss = sum(tape, y)
     tape.backward(loss)
-    results.assert_close(
-        Float64(tape.grad(x).data.unsafe_load(0)), 2, "d(x*x)/dx = 2x"
-    )
+    results.assert_close(Float64(tape.grad(x).load(0)), 2, "d(x*x)/dx = 2x")
     results.assert_close(
         Float64(_raises(tape, loss)), 1, "second backward raises"
     )
@@ -145,7 +143,7 @@ def check_errors_and_reset(mut results: TensorTestResults) raises:
     var z = tape.leaf(Tensor[F32]([3], 3.0))
     tape.backward(sum(tape, mul(tape, z, z)))
     results.assert_close(
-        Float64(tape.grad(z).data.unsafe_load(2)), 6, "tape works after reset"
+        Float64(tape.grad(z).load(2)), 6, "tape works after reset"
     )
 
 
@@ -154,14 +152,9 @@ def check_leaf_view(mut results: TensorTestResults) raises:
     print("\nTest: leaf from a view")
     var owner = Tensor[F32]([3], 2.0)
     var tape = Tape[F32]()
-    var v = tape.leaf(Tensor[F32](owner.data, owner.layout.copy()))
-    owner.data.unsafe_store(0, 5)
-    results.assert_close(
-        Float64(tape[v].data.unsafe_load(0)), 5, "leaf shares memory"
-    )
-    # `owner.data` is not a use of `owner`: without this, Mojo may free it
-    # before the store above, which then writes to freed memory.
-    _ = owner^
+    var v = tape.leaf(owner.view())
+    owner.store(0, 5)
+    results.assert_close(Float64(tape[v].load(0)), 5, "leaf shares memory")
 
 
 def autograd_test() raises:

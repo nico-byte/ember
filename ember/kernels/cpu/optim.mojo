@@ -15,10 +15,10 @@ from ember.tensor._pointer import DataPointer
 def adam_update[
     dtype: DType, //
 ](
-    param: DataPointer[dtype],
-    grad: DataPointer[dtype],
-    m: DataPointer[dtype],
-    v: DataPointer[dtype],
+    param: MutPointer[Scalar[dtype], _],
+    grad: Pointer[Scalar[dtype], _],
+    m: MutPointer[Scalar[dtype], _],
+    v: MutPointer[Scalar[dtype], _],
     size: Int,
     beta1: Scalar[dtype],
     beta2: Scalar[dtype],

@@ -104,7 +104,7 @@ def accuracy(model: MLP, x: Tensor[F32], labels: List[Int]) raises -> Float64:
     var logits = model.predict(x)
     var correct = 0
     for i in range(len(labels)):
-        var row = logits.data.unsafe_offset(i * 10)
+        var row = logits.unsafe_ptr().unsafe_offset(i * 10)
         var best = 0
         for j in range(1, 10):
             if row.unsafe_load(j) > row.unsafe_load(best):
@@ -145,8 +145,8 @@ def main() raises:
             for i in range(BATCH):
                 var src = Int(perm.unsafe_load(step * BATCH + i))
                 unsafe_memcpy(
-                    dest=batch_x.data.unsafe_offset(i * INPUTS),
-                    src=train_x.data.unsafe_offset(src * INPUTS),
+                    dest=batch_x.unsafe_ptr().unsafe_offset(i * INPUTS),
+                    src=train_x.unsafe_ptr().unsafe_offset(src * INPUTS),
                     count=INPUTS,
                 )
                 batch_y[i] = train_y[src]

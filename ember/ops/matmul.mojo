@@ -314,7 +314,7 @@ def _dot[
         )
     var acc = Scalar[dtype](0)
     for i in range(a.size):
-        acc += a.data.unsafe_load(i) * b.data.unsafe_load(i)
+        acc += a.unsafe_ptr().unsafe_load(i) * b.unsafe_ptr().unsafe_load(i)
     return Tensor[dtype].scalar(acc)
 
 
@@ -337,8 +337,8 @@ def _matvec[
     for i in range(m):
         var acc = Scalar[dtype](0)
         for j in range(k):
-            acc += a[i, j] * x.data.unsafe_load(j)
-        result.data.unsafe_store(i, acc)
+            acc += a[i, j] * x.unsafe_ptr().unsafe_load(j)
+        result.unsafe_ptr().unsafe_store(i, acc)
     return result^
 
 
@@ -439,20 +439,20 @@ def _batched_matmul[
             coords[d] = rem % batch_shape[d]
             rem //= batch_shape[d]
 
-        var a_view = Tensor[dtype](
-            a.data.unsafe_offset(
+        var a_view = Tensor[dtype].unsafe_from_pointer(
+            a.unsafe_ptr().unsafe_offset(
                 _batch_offset(a.layout.shape, a.layout.strides, coords)
             ),
             (m, k),
         )
-        var b_view = Tensor[dtype](
-            b.data.unsafe_offset(
+        var b_view = Tensor[dtype].unsafe_from_pointer(
+            b.unsafe_ptr().unsafe_offset(
                 _batch_offset(b.layout.shape, b.layout.strides, coords)
             ),
             (k, n),
         )
-        var c_view = Tensor[dtype](
-            result.data.unsafe_offset(batch * m * n), (m, n)
+        var c_view = Tensor[dtype].unsafe_from_pointer(
+            result.unsafe_ptr().unsafe_offset(batch * m * n), (m, n)
         )
         gemm[_SIZE_HINT, _SIZE_HINT, _SIZE_HINT](c_view, a_view, b_view)
 

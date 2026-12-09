@@ -17,7 +17,7 @@ def to_numpy(t: Tensor[F32]) raises -> PythonObject:
     var out = np.zeros(shape, dtype=np.float32)
     unsafe_memcpy(
         dest=out.ctypes.data.unsafe_get_as_pointer[F32](),
-        src=t.data,
+        src=t.unsafe_ptr(),
         count=t.size,
     )
     return out
@@ -39,7 +39,7 @@ def check_tensor(
     var bad = 0
     for i in range(got.size):
         var w = Float64(py=flat[i])
-        var g = Float64(got.data.unsafe_load(i))
+        var g = Float64(got.load(i))
         if abs(g - w) > 1e-5 + 1e-4 * abs(w):
             bad += 1
             if bad <= 3:

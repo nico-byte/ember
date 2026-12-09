@@ -90,8 +90,10 @@ Two bugs came up while writing the snippet and the tests. Both are the same prob
 tape holds views, and Mojo frees a value after its last use.
 
 - A script that records one step and does not use the model after it frees the parameters
-  before the backward pass writes their gradients. The parameter memory is now
-  reference-counted: the tape and the optimizers hold `ParamRef`s, which keep it alive.
+  before the backward pass writes their gradients. Tensor memory is now reference-counted:
+  views, slices, NumPy views and `ParamRef`s keep it alive, so the tape keeps everything it
+  recorded. `unsafe_ptr()` returns a pointer that carries the tensor's origin, so Mojo keeps
+  the tensor alive while the pointer is used, and the kernels take pointers of any origin.
 - A test from stage 1 wrote to a tensor after its last use. It corrupted the heap silently,
   because each test file runs in its own process. All test files now pass in one process too.
 

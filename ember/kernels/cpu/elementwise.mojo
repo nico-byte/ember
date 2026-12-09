@@ -34,7 +34,7 @@ Parameters:
 @always_inline
 def unary[
     dtype: DType, //, f: UnaryFn[dtype]
-](dst: DataPointer[dtype], a: DataPointer[dtype], size: Int):
+](dst: MutPointer[Scalar[dtype], _], a: Pointer[Scalar[dtype], _], size: Int):
     """Write dst[i] = f(a[i]) for `size` contiguous elements.
 
     Parameters:
@@ -57,9 +57,9 @@ def unary[
 def binary[
     dtype: DType, //, f: BinaryFn[dtype]
 ](
-    dst: DataPointer[dtype],
-    a: DataPointer[dtype],
-    b: DataPointer[dtype],
+    dst: MutPointer[Scalar[dtype], _],
+    a: Pointer[Scalar[dtype], _],
+    b: Pointer[Scalar[dtype], _],
     size: Int,
 ):
     """Write dst[i] = f(a[i], b[i]) for `size` contiguous elements.
@@ -84,9 +84,41 @@ def binary[
 
 
 @always_inline
+def binary_inplace[
+    dtype: DType, //, f: BinaryFn[dtype]
+](dst: MutPointer[Scalar[dtype], _], b: Pointer[Scalar[dtype], _], size: Int):
+    """Write dst[i] = f(dst[i], b[i]) for `size` contiguous elements.
+
+    Use it instead of `binary(dst, dst, b, size)`: Mojo does not allow two
+    mutable pointers to the same tensor in one call.
+
+    Parameters:
+        dtype: The element type.
+        f: The function.
+
+    Args:
+        dst: The first input and the output.
+        b: The second input.
+        size: The number of elements.
+    """
+
+    def body[w: Int](i: Int) {imm dst, imm b}:
+        dst.unsafe_store(
+            i, f[w](dst.unsafe_load[width=w](i), b.unsafe_load[width=w](i))
+        )
+
+    parallel_vectorize[simd_width_of[dtype]()](size, body)
+
+
+@always_inline
 def binary_scalar[
     dtype: DType, //, f: BinaryFn[dtype]
-](dst: DataPointer[dtype], a: DataPointer[dtype], b: Scalar[dtype], size: Int,):
+](
+    dst: MutPointer[Scalar[dtype], _],
+    a: Pointer[Scalar[dtype], _],
+    b: Scalar[dtype],
+    size: Int,
+):
     """Write dst[i] = f(a[i], b) for `size` contiguous elements.
 
     Parameters:
@@ -110,8 +142,8 @@ def binary_scalar[
 def axpy[
     dtype: DType, //
 ](
-    y: DataPointer[dtype],
-    x: DataPointer[dtype],
+    y: MutPointer[Scalar[dtype], _],
+    x: Pointer[Scalar[dtype], _],
     alpha: Scalar[dtype],
     size: Int,
 ):

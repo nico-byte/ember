@@ -2,7 +2,7 @@
 
 The Python package `ember` checks shapes, dtypes and memory order, makes
 the output array, and calls `gemm` for each 2D product. `gemm` wraps the
-memory of the NumPy arrays in non-owning tensors (`ember.interop.numpy_view`) and runs the Ember kernel.
+memory of the NumPy arrays in tensors without a copy (`ember.interop.numpy_view`) and runs the Ember kernel.
 """
 
 from std.os import abort
@@ -25,9 +25,9 @@ def PyInit__ext() abi("C") -> PythonObject:
         m.def_function[gemm](
             "gemm",
             docstring=(
-                "gemm(result, a, b, transpose_b): write a @ b (or a @ b.T)"
-                " into result. All three must be C-contiguous 2D arrays of one dtype,"
-                " float32 or float64."
+                "gemm(result, a, b, transpose_b): write a @ b (or a @ b.T) into"
+                " result. All three must be C-contiguous 2D arrays of one"
+                " dtype, float32 or float64."
             ),
         )
         return m.finalize()

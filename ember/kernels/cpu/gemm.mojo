@@ -102,19 +102,23 @@ def _matmul_impl[
             var k = min(K - pc, kc)
             var Bc: Tensor[dtype]
             comptime if transpose_b:
-                Bc = _pack_B_transposed[nr](Bc_buffer, B.slice(j0, pc, n, k))
+                Bc = _pack_B_transposed[nr](
+                    Bc_buffer, B._unsafe_slice(j0, pc, n, k)
+                )
             else:
-                Bc = _pack_B[nr](Bc_buffer, B.slice(pc, j0, k, n))
+                Bc = _pack_B[nr](Bc_buffer, B._unsafe_slice(pc, j0, k, n))
             for ic in range(i0, i0 + m, mc):
                 var mcur = min(i0 + m - ic, mc)
                 var Ac: Tensor[dtype]
                 comptime if transpose_a:
                     Ac = _pack_A_transposed[mr](
-                        Ac_buffer, A.slice(pc, ic, k, mcur)
+                        Ac_buffer, A._unsafe_slice(pc, ic, k, mcur)
                     )
                 else:
-                    Ac = _pack_A[mr](Ac_buffer, A.slice(ic, pc, mcur, k))
-                var Cc = C.slice(ic, j0, mcur, n)
+                    Ac = _pack_A[mr](
+                        Ac_buffer, A._unsafe_slice(ic, pc, mcur, k)
+                    )
+                var Cc = C._unsafe_slice(ic, j0, mcur, n)
                 # The first K-block overwrites C, unless the caller asked to
                 # add to it; later K-blocks always add.
                 _macro_kernel[mr, nr](Cc, Ac, Bc, accumulate or pc != 0)
@@ -156,9 +160,11 @@ def _macro_kernel[
         var jr = (idx // row_tiles) * nr
         var c_rows = min(rows - ir, mr)
         var c_cols = min(cols - jr, nr)
-        var c_ptr = Cc.data.unsafe_offset(ir * c_stride + jr)
-        var a_panel = Ac.data.unsafe_offset(ir * kc)
-        var b_panel = Bc.data.unsafe_offset(jr * kc)
+        # `Cc` is an argument, so it outlives the call: the untracked
+        # pointer is safe here.
+        var c_ptr = Cc._data.unsafe_offset(ir * c_stride + jr)
+        var a_panel = Ac.unsafe_ptr().unsafe_offset(ir * kc)
+        var b_panel = Bc.unsafe_ptr().unsafe_offset(jr * kc)
         var full = c_rows == mr and c_cols == nr
         if full and accumulate:
             _micro_kernel[mr, nr, False, True](
@@ -185,12 +191,12 @@ def _macro_kernel[
 def _micro_kernel[
     dtype: DType, //, mr: Int, nr: Int, padding: Bool, accumulate: Bool
 ](
-    Cr_ptr: DataPointer[dtype],
+    Cr_ptr: MutPointer[Scalar[dtype], _],
     c_stride: Int,
     c_rows: Int,
     c_cols: Int,
-    a_panel: DataPointer[dtype],
-    b_panel: DataPointer[dtype],
+    a_panel: Pointer[Scalar[dtype], _],
+    b_panel: Pointer[Scalar[dtype], _],
     k: Int,
 ):
     """C[c_rows, c_cols] (+)= A_panel[mr, k] @ B_panel[k, nr].

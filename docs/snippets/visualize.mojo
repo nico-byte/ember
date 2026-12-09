@@ -51,6 +51,3 @@ def main() raises:
     tape.write_dot(out_dir + "/tape.dot")  # dot -Tsvg tape.dot -o tape.svg
     tape.write_json(out_dir + "/tape.json")  # for the tape viewer
     # --8<-- [end:record]
-    # The tape holds views of `batch` and of the parameters of `model`.
-    # Mojo frees a value after its last use, so keep both alive until here.
-    _ = batch^  # the tape holds a view of the batch

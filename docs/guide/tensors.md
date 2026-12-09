@@ -29,8 +29,23 @@ t[1, 2] = 4.0
 print(t[1, 2], t.shape(), t.rank(), len(t))  # 4.0 [2, 3] 2 6
 ```
 
-For loops over all elements, use the pointer `t.data` with `unsafe_load` and `unsafe_store`.
-These functions do no bounds check.
+For loops over all elements, `t.load(i)` and `t.store(i, value)` read and write the element at
+offset `i`, which is the row-major index for a contiguous tensor. They do no bounds check.
+
+## Memory and views
+
+The memory of a tensor is reference-counted. `t.view()` and `t.slice(i, j, rows, cols)` share
+it without a copy and keep it alive, so a view stays valid after `t` is destroyed, e.g. when a
+function returns a slice of a local tensor. `t.copy()` makes a deep copy.
+
+Kernels take the pointer `t.unsafe_ptr()`. It carries the origin of `t`, so Mojo keeps `t`
+alive while the pointer is used, and it is mutable only if `t` is. It does no bounds check.
+Kernels take pointers of any origin, e.g. `MutPointer[Scalar[dtype], _]`. Two mutable pointers
+to one tensor in one call are an error; use the in-place kernel, e.g. `binary_inplace`.
+
+`Tensor.unsafe_from_pointer(ptr, layout)` makes a tensor over memory that it does not keep
+alive. Ember uses it inside kernels, for packed buffers and views that only live during the
+call.
 
 ## Arithmetic
 
@@ -76,7 +91,8 @@ the dtype of the tensor and to C order first. Then Ember copies it in one block.
 
 `numpy_view[F32](array)` makes no copy. The tensor reads and writes the memory of the array,
 with its shape and strides, so a transposed array becomes a strided view. The dtype must
-match, and the array must outlive the view. The Python package uses it to run the matmul
+match. The view keeps the array alive, so it stays valid when Python drops the array. The
+Python package uses it to run the matmul
 on NumPy arrays without copies.
 
 To get data out, the tests copy the memory into a NumPy array. See `_to_numpy` in

@@ -45,8 +45,8 @@ def cross_entropy[
         var label = labels[i]
         if label < 0 or label >= cols:
             raise Error(String(t"cross_entropy: label {label} out of range"))
-        var x = logits.data.unsafe_offset(i * cols)
-        var g = grad.data.unsafe_offset(i * cols)
+        var x = logits.unsafe_ptr().unsafe_offset(i * cols)
+        var g = grad.unsafe_ptr().unsafe_offset(i * cols)
 
         # Subtract the row max before exp for numerical stability.
         var row_max = Float64(x.unsafe_load(0))
