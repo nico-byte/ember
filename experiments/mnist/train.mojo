@@ -12,9 +12,11 @@ from std.sys.defines import get_defined_int
 import std.random as random
 from std.time import perf_counter
 
-from ember import Tensor, relu, relu_backward
+from ember import Tensor, relu
+from ember.autograd import Tape, Value
+import ember.autograd as ag
 from ember.interop import from_numpy
-from ember.nn import Linear, ParamRef, cross_entropy
+from ember.nn import Linear, Module, ParamRef
 from ember.optim import SGD
 
 comptime F32 = DType.float32
@@ -46,7 +48,8 @@ def load_labels(np: PythonObject, name: String) raises -> List[Int]:
     return labels^
 
 
-struct MLP:
+struct MLP(Module):
+    comptime dtype = F32
     var fc1: Linear[F32]
     var fc2: Linear[F32]
 
@@ -54,7 +57,11 @@ struct MLP:
         self.fc1 = Linear[F32](784, HIDDEN)
         self.fc2 = Linear[F32](HIDDEN, 10)
 
-    def forward(self, x: Tensor[F32]) raises -> Tensor[F32]:
+    def __call__(self, mut tape: Tape[F32], x: Value) raises -> Value:
+        return self.fc2(tape, ag.relu(tape, self.fc1(tape, x)))
+
+    def predict(self, x: Tensor[F32]) raises -> Tensor[F32]:
+        """The logits without a tape, for evaluation."""
         return self.fc2.forward(relu(self.fc1.forward(x)))
 
     def parameters(self) -> List[ParamRef[F32]]:
@@ -63,22 +70,27 @@ struct MLP:
         return params^
 
     def train_step(
-        mut self, mut opt: SGD[F32], x: Tensor[F32], labels: List[Int]
+        self,
+        mut opt: SGD[F32],
+        mut tape: Tape[F32],
+        x: Tensor[F32],
+        labels: List[Int],
     ) raises -> Float64:
         """One SGD step on a batch; returns the batch loss."""
-        var h = relu(self.fc1.forward(x))
-        var logits = self.fc2.forward(h)
-        var loss_grad = cross_entropy(logits, labels)
-        var g2 = self.fc2.backward(h, loss_grad[1])
-        # The first layer needs no gradient w.r.t. the images.
-        var g1 = self.fc1.backward_params(x, relu_backward(h, g2[0]))
-        # Update the parameters, in the order of `parameters()`.
-        opt.step(g1[0], g1[1], g2[1], g2[2])
-        return loss_grad[0]
+        opt.zero_grad()
+        # The images need no gradient: `input`, not `leaf`.
+        var loss = ag.cross_entropy(
+            tape, self(tape, tape.input(x.view())), labels
+        )
+        tape.backward(loss)
+        opt.step()
+        var value = Float64(tape[loss].item())
+        tape.reset()
+        return value
 
 
 def accuracy(model: MLP, x: Tensor[F32], labels: List[Int]) raises -> Float64:
-    var logits = model.forward(x)
+    var logits = model.predict(x)
     var correct = 0
     for i in range(len(labels)):
         var row = logits.data.unsafe_offset(i * 10)
@@ -105,6 +117,7 @@ def main() raises:
 
     var model = MLP()
     var opt = SGD[F32](model.parameters(), lr=LR)
+    var tape = Tape[F32]()
     var batch_x = Tensor[F32](BATCH, 784)
     var batch_y = List[Int](length=BATCH, fill=0)
     var steps = n // BATCH  # drop the last partial batch
@@ -124,7 +137,7 @@ def main() raises:
                     count=784,
                 )
                 batch_y[i] = train_y[src]
-            total_loss += model.train_step(opt, batch_x, batch_y)
+            total_loss += model.train_step(opt, tape, batch_x, batch_y)
         var seconds = perf_counter() - start
         _ = order  # keep the permutation alive while `perm` is in use
         print(

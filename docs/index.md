@@ -16,12 +16,13 @@ of the test.
 - **`matmul`**: matrix products with the semantics of `torch.matmul`, including
   batches and broadcasting.
 - **`matmul_nt`**: `a @ b.T` without a copy of `b.T`.
-- **`nn.Linear`, `relu`, `nn.cross_entropy`**: the parts of a multilayer perceptron, with
-  backward functions.
+- **`autograd.Tape`**: reverse-mode automatic differentiation. The forward pass records each
+  operation on a tape. `tape.backward(loss)` runs the backward functions in reverse order.
+- **`nn.Linear`, `nn.Module`**: layers and models whose parameters the tape trains.
 - **`optim.SGD`, `optim.Adam`**: optimizers that update the parameters of the layers.
 
-Ember does not have automatic differentiation yet. Each layer has a `backward` function that
-you call yourself. The [autograd proposal](design/autograd.md) describes the next step.
+The [autograd design](design/autograd.md) describes how the tape works, and the
+[training guide](guide/training.md) shows a complete training step.
 
 ## Headline numbers
 

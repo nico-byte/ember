@@ -2,6 +2,8 @@ from std.python import Python
 from std.time import perf_counter_ns
 
 from ember import Tensor, matmul
+from ember.autograd import Tape
+from ember.autograd import sum as tape_sum
 from ember.nn import Linear
 
 comptime N = 1024
@@ -71,15 +73,17 @@ def main() raises:
     var layer = Linear[DType.float32](512, 256)
     var input = Tensor[DType.float32](12, 512)  # batch size 12
     input.rand()
-    var output = layer.forward(input)
-    var grads = layer.backward(input, output)
+    var tape = Tape[DType.float32]()
+    var x = tape.leaf(input^, name="x")
+    var y = layer(tape, x)
+    tape.backward(tape_sum(tape, y))
     print()
-    print(layer, "output shape:", output.layout.shape)
+    print(layer, "output shape:", tape[y].layout.shape)
     print(
         "grad shapes: input",
-        grads[0].layout.shape,
+        tape.grad(x).layout.shape,
         "weight",
-        grads[1].layout.shape,
+        layer.weight.grad.layout.shape,
         "bias",
-        grads[2].layout.shape,
+        layer.bias.grad.layout.shape,
     )

@@ -29,8 +29,10 @@ The first import compiles the kernel for your CPU (about 4 s). See
   does not.
 - `matmul` with `torch.matmul` semantics (1-D, 2-D, batched, broadcasting), and `matmul_nt`
   for `a @ b.T` without copying `b.T`.
-- `nn.Linear`, `relu` and `nn.cross_entropy`, with backward functions.
-  `optim.SGD` and `optim.Adam` update the parameters from their gradients.
+- `autograd.Tape`: reverse-mode automatic differentiation. The forward pass records each
+  operation on a tape, and `tape.backward(loss)` writes the gradients into the parameters.
+- `nn.Linear` and the `nn.Module` trait for models. `optim.SGD` and `optim.Adam` update
+  the parameters from their gradients.
 
 ```mojo
 from ember import Tensor, matmul

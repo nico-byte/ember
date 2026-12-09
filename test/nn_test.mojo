@@ -2,8 +2,10 @@ from std.memory import unsafe_memcpy
 from std.python import Python, PythonObject
 
 from ember import Tensor, relu, relu_backward
+import ember.autograd as ag
+from ember.autograd import Tape
 from ember.interop import from_numpy, numpy_view
-from ember.nn import Linear, cross_entropy
+from ember.nn import Linear, ParamRef, cross_entropy
 from ember.optim import SGD, Adam
 from test.utils.compare import check_tensor as _check, to_numpy as _to_numpy
 from test.utils.test_results import TensorTestResults
@@ -12,7 +14,7 @@ comptime F32 = DType.float32
 
 
 def check_mlp_against_autograd(mut results: TensorTestResults) raises:
-    """Forward, loss and backward of Linear-ReLU-Linear vs torch autograd."""
+    """Linear-ReLU-Linear and cross entropy on the tape vs torch autograd."""
     print("\nTest: 2-layer MLP + cross entropy vs torch autograd")
     var np = Python.import_module("numpy")
     var torch = Python.import_module("torch")
@@ -29,51 +31,54 @@ def check_mlp_against_autograd(mut results: TensorTestResults) raises:
 
     var fc1 = Linear[F32](20, 16)
     var fc2 = Linear[F32](16, 10)
-    fc1.bias.rand()  # non-zero biases so the bias path is exercised
-    fc2.bias.rand()
+    fc1.bias.value.rand()  # non-zero biases so the bias path is exercised
+    fc2.bias.value.rand()
 
-    # Ember forward / backward.
-    var x = from_numpy[F32](x_np)
-    var h = relu(fc1.forward(x))
-    var logits = fc2.forward(h)
-    var loss_grad = cross_entropy(logits, labels)
-    var g2 = fc2.backward(h, loss_grad[1])
-    var g1 = fc1.backward(x, relu_backward(h, g2[0]))
-
-    # Same network in torch.
+    # Same network in torch, from the initial values.
     var param = Python.evaluate(
         "lambda a: __import__('torch').tensor(a, requires_grad=True)"
     )
     var tx = param(x_np)
-    var w1 = param(_to_numpy(fc1.weight))
-    var b1 = param(_to_numpy(fc1.bias).reshape(-1))
-    var w2 = param(_to_numpy(fc2.weight))
-    var b2 = param(_to_numpy(fc2.bias).reshape(-1))
+    var w1 = param(_to_numpy(fc1.weight.value))
+    var b1 = param(_to_numpy(fc1.bias.value).reshape(-1))
+    var w2 = param(_to_numpy(fc2.weight.value))
+    var b2 = param(_to_numpy(fc2.bias.value).reshape(-1))
     var t_logits = F.linear(F.relu(F.linear(tx, w1, b1)), w2, b2)
     var t_loss = F.cross_entropy(t_logits, torch.from_numpy(labels_np))
     t_loss.backward()
 
-    _check(results, "logits", logits, t_logits)
+    # Ember on the tape. The input is a leaf, to check its gradient too.
+    var tape = Tape[F32]()
+    var x = tape.leaf(from_numpy[F32](x_np), name="x")
+    var logits = fc2(tape, ag.relu(tape, fc1(tape, x)))
+    var loss = ag.cross_entropy(tape, logits, labels)
+    tape.backward(loss)
+
+    _check(results, "logits", tape[logits], t_logits)
     results.assert_close(
-        loss_grad[0], Float64(py=t_loss.item()), "loss", rtol=1e-5
+        Float64(tape[loss].item()), Float64(py=t_loss.item()), "loss", rtol=1e-5
     )
-    _check(results, "grad fc2.weight", g2[1], w2.grad)
-    _check(results, "grad fc2.bias", g2[2], b2.grad)
-    _check(results, "grad fc1.weight", g1[1], w1.grad)
-    _check(results, "grad fc1.bias", g1[2], b1.grad)
-    _check(results, "grad input", g1[0], tx.grad)
+    _check(results, "grad fc2.weight", fc2.weight.grad, w2.grad)
+    _check(results, "grad fc2.bias", fc2.bias.grad, b2.grad.reshape(1, -1))
+    _check(results, "grad fc1.weight", fc1.weight.grad, w1.grad)
+    _check(results, "grad fc1.bias", fc1.bias.grad, b1.grad.reshape(1, -1))
+    _check(results, "grad input", tape.grad(x), tx.grad)
 
     # One SGD step: w <- w - lr * grad.
-    var lr: Float32 = 0.1
-    var opt = SGD[F32](fc1.parameters(), lr=lr)
-    opt.step(g1[1], g1[2])
+    var opt = SGD[F32](fc1.parameters(), lr=0.1)
+    opt.step()
     _check(
         results,
         "SGD step weight",
-        fc1.weight,
+        fc1.weight.value,
         (w1 - w1.grad * 0.1).detach(),
     )
-    _check(results, "SGD step bias", fc1.bias, (b1 - b1.grad * 0.1).detach())
+    _check(
+        results,
+        "SGD step bias",
+        fc1.bias.value,
+        (b1 - b1.grad * 0.1).detach().reshape(1, -1),
+    )
 
 
 def check_from_numpy(mut results: TensorTestResults) raises:
@@ -158,18 +163,88 @@ def check_transpose(mut results: TensorTestResults) raises:
     )
 
 
-def check_backward_params(mut results: TensorTestResults) raises:
-    """backward_params matches the weight/bias parts of backward."""
-    print("\nTest: Linear.backward_params")
-    var layer = Linear[F32](12, 7)
-    var x = Tensor[F32](5, 12)
-    var g = Tensor[F32](5, 7)
+def _linear_step(
+    mut tape: Tape[F32], layer: Linear[F32], x: Tensor[F32], *, twice: Bool
+) raises:
+    """Record sum(layer(x)), or sum(layer(layer(x))), and run backward."""
+    tape.reset()
+    var y = layer(tape, tape.input(x.view()))
+    if twice:
+        y = layer(tape, y)
+    tape.backward(ag.sum(tape, y))
+
+
+def check_grad_accumulation(mut results: TensorTestResults) raises:
+    """Gradients add up until zero_grad; a reused layer has one gradient."""
+    print("\nTest: Parameter gradients, zero_grad and reuse")
+    var np = Python.import_module("numpy")
+    var layer = Linear[F32](4, 4)
+    layer.bias.value.rand()
+    var x = Tensor[F32](3, 4)
     x.rand()
-    g.rand()
-    var full = layer.backward(x, g)
-    var params = layer.backward_params(x, g)
-    results.assert_close(Float64(params[0] == full[1]), 1, "weight grad")
-    results.assert_close(Float64(params[1] == full[2]), 1, "bias grad")
+    var opt = SGD[F32](layer.parameters(), lr=0.1)
+    var tape = Tape[F32]()
+
+    results.assert_close(
+        Float64(layer.weight.has_grad()), 0, "no grad at start"
+    )
+    _linear_step(tape, layer, x, twice=False)
+    results.assert_close(
+        Float64(layer.weight.has_grad()), 1, "grad after backward"
+    )
+    var once = _to_numpy(layer.weight.grad)
+    # dW of sum(x Wᵀ + b) is the column sums of x, for every output row.
+    _check(
+        results,
+        "dW = column sums of x",
+        layer.weight.grad,
+        np.tile(_to_numpy(x).sum(0), Python.tuple(4, 1)),
+    )
+    _linear_step(tape, layer, x, twice=False)
+    _check(results, "second backward adds", layer.weight.grad, once * 2)
+    opt.zero_grad()
+    results.assert_close(
+        Float64(layer.weight.has_grad()), 0, "zero_grad clears"
+    )
+    _linear_step(tape, layer, x, twice=False)
+    _check(results, "after zero_grad: overwritten", layer.weight.grad, once)
+
+    # The same layer twice in one step: both uses add to one gradient.
+    var torch = Python.import_module("torch")
+    var param = Python.evaluate(
+        "lambda a: __import__('torch').tensor(a, requires_grad=True)"
+    )
+    var w = param(_to_numpy(layer.weight.value))
+    var b = param(_to_numpy(layer.bias.value).reshape(-1))
+    var F = Python.import_module("torch.nn.functional")
+    var tx = torch.from_numpy(_to_numpy(x))
+    F.linear(F.linear(tx, w, b), w, b).sum().backward()
+    opt.zero_grad()
+    _linear_step(tape, layer, x, twice=True)
+    _check(results, "layer used twice: weight grad", layer.weight.grad, w.grad)
+    _check(
+        results,
+        "layer used twice: bias grad",
+        layer.bias.grad,
+        b.grad.reshape(1, -1),
+    )
+    # x, weight, bias, two outputs and the sum: no second weight or bias.
+    results.assert_close(Float64(len(tape)), 6, "a reused layer adds no values")
+
+    # A parameter without a gradient keeps its value.
+    var other = Linear[F32](4, 2)
+    var params = layer.parameters()
+    params.extend(other.parameters())
+    var opt2 = SGD[F32](params^, lr=0.1)
+    opt2.zero_grad()
+    var before = _to_numpy(other.weight.value)
+    _linear_step(tape, layer, x, twice=False)
+    opt2.step()
+    _check(results, "no grad, no update", other.weight.value, before)
+    var no_bias = Linear[F32](3, 2, bias=False)
+    results.assert_close(
+        Float64(len(no_bias.parameters())), 1, "no bias, one parameter"
+    )
 
 
 def check_cross_entropy_errors(mut results: TensorTestResults) raises:
@@ -183,27 +258,10 @@ def check_cross_entropy_errors(mut results: TensorTestResults) raises:
     results.assert_close(Float64(raised), 1, "label out of range raises")
 
 
-def check_sgd_errors(mut results: TensorTestResults) raises:
-    """SGD.step raises on a wrong number or shape of gradients."""
-    print("\nTest: SGD.step rejects wrong gradients")
-    var layer = Linear[F32](3, 2)
-    var opt = SGD[F32](layer.parameters(), lr=0.1)
-    var raised = False
-    try:
-        opt.step(Tensor[F32](3, 2), Tensor[F32](1, 2))
-    except:
-        raised = True
-    results.assert_close(Float64(raised), 1, "shape mismatch raises")
-    raised = False
-    try:
-        opt.step(Tensor[F32](2, 3))
-    except:
-        raised = True
-    results.assert_close(Float64(raised), 1, "missing gradient raises")
-    var no_bias = Linear[F32](3, 2, bias=False)
-    results.assert_close(
-        Float64(len(no_bias.parameters())), 1, "no bias, one parameter"
-    )
+def _set_grad(p: ParamRef[F32], g: Tensor[F32]):
+    """Write a gradient into a parameter, as a backward pass would."""
+    unsafe_memcpy(dest=p.grad_ptr(), src=g.data, count=p.size())
+    p.set_has_grad(True)
 
 
 def check_adam_against_torch(mut results: TensorTestResults) raises:
@@ -214,12 +272,12 @@ def check_adam_against_torch(mut results: TensorTestResults) raises:
 
     # 37 inputs: not a multiple of the SIMD width, so the tail loop runs.
     var layer = Linear[F32](37, 5)
-    layer.bias.rand()
+    layer.bias.value.rand()
     var param = Python.evaluate(
         "lambda a: __import__('torch').tensor(a, requires_grad=True)"
     )
-    var w = param(_to_numpy(layer.weight))
-    var b = param(_to_numpy(layer.bias))
+    var w = param(_to_numpy(layer.weight.value))
+    var b = param(_to_numpy(layer.bias.value))
     var t_opt = torch.optim.Adam(
         Python.list(w, b), lr=0.01, betas=Python.tuple(0.8, 0.99), eps=1e-6
     )
@@ -231,24 +289,17 @@ def check_adam_against_torch(mut results: TensorTestResults) raises:
         var gw = np.random.standard_normal(Python.list(5, 37)).astype(
             np.float32
         )
-        var gb = np.random.standard_normal(Python.list(1, 5)).astype(
-            np.float32
-        )
+        var gb = np.random.standard_normal(Python.list(1, 5)).astype(np.float32)
         w.grad = torch.from_numpy(gw)
         b.grad = torch.from_numpy(gb)
         t_opt.step()
-        opt.step(from_numpy[F32](gw), from_numpy[F32](gb))
+        _set_grad(layer.parameters()[0], from_numpy[F32](gw))
+        _set_grad(layer.parameters()[1], from_numpy[F32](gb))
+        opt.step()
 
     results.assert_close(Float64(opt.steps), 5, "Adam step count")
-    _check(results, "Adam weight after 5 steps", layer.weight, w)
-    _check(results, "Adam bias after 5 steps", layer.bias, b)
-
-    var raised = False
-    try:
-        opt.step(from_numpy[F32](np.zeros(Python.list(5, 37), np.float32)))
-    except:
-        raised = True
-    results.assert_close(Float64(raised), 1, "Adam missing gradient raises")
+    _check(results, "Adam weight after 5 steps", layer.weight.value, w)
+    _check(results, "Adam bias after 5 steps", layer.bias.value, b)
 
 
 def nn_test() raises:
@@ -258,9 +309,8 @@ def nn_test() raises:
     check_elementwise(results)
     check_numpy_view(results)
     check_transpose(results)
-    check_backward_params(results)
+    check_grad_accumulation(results)
     check_cross_entropy_errors(results)
-    check_sgd_errors(results)
     check_adam_against_torch(results)
     results.print_summary()
     if results.failed > 0:

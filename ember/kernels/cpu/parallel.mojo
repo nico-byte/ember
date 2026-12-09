@@ -30,6 +30,10 @@ def parallel_vectorize[
         size: The number of elements.
         closure: The loop body.
     """
+    # Small loops, the common case, return before the core count is read.
+    if size <= PARALLEL_GRAIN:
+        vectorize[simd_width](size, closure)
+        return
     var tasks = min(
         num_logical_cores(), (size + PARALLEL_GRAIN - 1) // PARALLEL_GRAIN
     )

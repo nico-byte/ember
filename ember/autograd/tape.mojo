@@ -5,7 +5,10 @@ function and `Tape.accumulate` in its backward function. `Tape.backward` runs
 the nodes in the reverse order of their recording.
 """
 
+from std.memory import unsafe_memcpy
+
 from ember.kernels.cpu.elementwise import add, binary
+from ember.nn.param import ParamRef
 from ember.tensor import Tensor, TensorLayout
 
 
@@ -131,6 +134,8 @@ struct Tape[dtype: DType](Sized):
     var _has_grad: List[Bool]
     var _needs_grad: List[Bool]
     var _names: List[String]
+    var _param_of: List[Int]
+    var _params: List[ParamRef[Self.dtype]]
     var nodes: List[Node[Self.dtype]]
     """The recorded operations, in the order they ran."""
     var _backward_done: Bool
@@ -142,6 +147,8 @@ struct Tape[dtype: DType](Sized):
         self._has_grad = List[Bool]()
         self._needs_grad = List[Bool]()
         self._names = List[String]()
+        self._param_of = List[Int]()
+        self._params = List[ParamRef[Self.dtype]]()
         self.nodes = List[Node[Self.dtype]]()
         self._backward_done = False
 
@@ -157,6 +164,7 @@ struct Tape[dtype: DType](Sized):
         self._has_grad.append(False)
         self._needs_grad.append(needs_grad)
         self._names.append(name)
+        self._param_of.append(-1)
         return Value(len(self._values) - 1)
 
     def input(
@@ -189,6 +197,38 @@ struct Tape[dtype: DType](Sized):
             The handle of the value.
         """
         return self._add_value(tensor^, True, name)
+
+    def param(mut self, p: ParamRef[Self.dtype], *, name: String = "") -> Value:
+        """Add a parameter: a leaf that shares memory with a layer.
+
+        The value is a view of the parameter, and its gradient is the
+        parameter's gradient buffer. If the parameter holds no gradient, the
+        backward pass overwrites the buffer; otherwise it adds to it, so
+        gradients add up over steps until the optimizer's `zero_grad`.
+
+        A parameter that is already on the tape gets its existing value, so a
+        layer that is used twice in one step has one gradient.
+
+        Args:
+            p: The parameter, from a layer's `parameters()`.
+            name: A name for summaries.
+
+        Returns:
+            The handle of the value.
+        """
+        for i in range(len(self._params)):
+            if self._params[i].unsafe_ptr() == p.unsafe_ptr():
+                for v in range(len(self._param_of)):
+                    if self._param_of[v] == i:
+                        return Value(v)
+        self._values.append(p.tensor())
+        self._grads.append(p.grad_tensor())
+        self._has_grad.append(p.has_grad())
+        self._needs_grad.append(True)
+        self._names.append(name)
+        self._param_of.append(len(self._params))
+        self._params.append(p.copy())
+        return Value(len(self._values) - 1)
 
     def __getitem__(
         self, v: Value
@@ -242,6 +282,49 @@ struct Tape[dtype: DType](Sized):
         if not self._has_grad[v.id]:
             raise Error("Tape.grad: ", v, " has no gradient")
         return self._grads[v.id]
+
+    def grad_buffer(mut self, v: Value) raises -> Tensor[Self.dtype]:
+        """The memory for the gradient of a value, for a backward function.
+
+        A backward function can write a gradient here instead of passing a
+        new tensor to `accumulate`, e.g. with a matmul's `_into` form. That
+        saves an allocation and, for a parameter, a copy. If `has_grad(v)`
+        is False, overwrite the buffer; otherwise add to it. Then call
+        `set_has_grad(v)`.
+
+        Args:
+            v: The value. It must need a gradient.
+
+        Returns:
+            A view of the buffer, with the shape of the value. Its contents
+            are undefined while `has_grad(v)` is False.
+
+        Raises:
+            An error if the value needs no gradient.
+        """
+        if not self._needs_grad[v.id]:
+            raise Error(
+                "Tape.grad_buffer: ", self.name(v), " needs no gradient"
+            )
+        if not self._has_grad[v.id] and self._param_of[v.id] < 0:
+            if self._grads[v.id].size != self._values[v.id].size:
+                self._grads[v.id] = Tensor[Self.dtype].uninitialized(
+                    self._values[v.id].layout.shape
+                )
+        ref buf = self._grads[v.id]
+        return Tensor[Self.dtype](buf.data, buf.layout.copy())
+
+    def set_has_grad(mut self, v: Value):
+        """Record that the gradient buffer of a value holds its gradient.
+
+        Call this after writing into `grad_buffer(v)`.
+
+        Args:
+            v: The value.
+        """
+        self._has_grad[v.id] = True
+        if self._param_of[v.id] >= 0:
+            self._params[self._param_of[v.id]].set_has_grad(True)
 
     def name(self, v: Value) -> String:
         """The name of a value for summaries: its own name or its handle.
@@ -315,8 +398,9 @@ struct Tape[dtype: DType](Sized):
     def accumulate(mut self, v: Value, var grad: Tensor[Self.dtype]) raises:
         """Add a gradient to a value.
 
-        The first gradient of a value becomes its gradient without a copy.
-        Later gradients add to it. A value that needs no gradient ignores
+        The first gradient of a value becomes its gradient without a copy,
+        except for a parameter, whose buffer gets a copy. Later gradients add
+        to it. A value that needs no gradient ignores
         the call.
 
         Args:
@@ -337,13 +421,20 @@ struct Tape[dtype: DType](Sized):
                 " with shape ",
                 self._values[v.id].layout,
             )
-        if not self._has_grad[v.id]:
+        if not self._has_grad[v.id] and self._param_of[v.id] < 0:
             self._grads[v.id] = grad^
             self._has_grad[v.id] = True
             return
         ref dst = self._grads[v.id]
-        binary[add[Self.dtype, ...]](dst.data, dst.data, grad.data, dst.size)
+        if self._has_grad[v.id]:
+            binary[add[Self.dtype, ...]](
+                dst.data, dst.data, grad.data, dst.size
+            )
+        else:
+            # A parameter's buffer is shared with its layer: copy into it.
+            unsafe_memcpy(dest=dst.data, src=grad.data, count=dst.size)
         _ = grad^  # `grad.data` is a raw pointer: keep `grad` alive until here
+        self.set_has_grad(v)
 
     def backward(mut self, loss: Value) raises:
         """Calculate the gradient of a one-element loss for every value.
@@ -399,6 +490,8 @@ struct Tape[dtype: DType](Sized):
         self._has_grad.clear()
         self._needs_grad.clear()
         self._names.clear()
+        self._param_of.clear()
+        self._params.clear()
         self.nodes.clear()
         self._backward_done = False
 

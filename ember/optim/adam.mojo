@@ -4,11 +4,7 @@ from std.math import sqrt
 
 from ember.kernels.cpu.optim import adam_update
 from ember.nn.param import ParamRef
-from ember.optim.optimizer import (
-    Optimizer,
-    _check_grad_count,
-    _check_grad_shape,
-)
+from ember.optim.optimizer import Optimizer
 from ember.tensor import Tensor
 
 
@@ -23,7 +19,9 @@ struct Adam[dtype_: DType](Optimizer):
     ```mojo
     var opt = Adam[DType.float32](model.parameters(), lr=1e-3)
     ...
-    opt.step(grad_w1, grad_b1, grad_w2, grad_b2)
+    opt.zero_grad()
+    tape.backward(loss)
+    opt.step()
     ```
 
     Parameters:
@@ -34,7 +32,7 @@ struct Adam[dtype_: DType](Optimizer):
     """The element type of the parameters."""
 
     var params: List[ParamRef[Self.dtype]]
-    """The parameters, in the order `step` expects the gradients."""
+    """The parameters to update."""
     var lr: Scalar[Self.dtype]
     """The learning rate. Change it between steps for a schedule."""
     var beta1: Scalar[Self.dtype]
@@ -80,20 +78,16 @@ struct Adam[dtype_: DType](Optimizer):
         self.eps = eps
         self.steps = 0
 
-    def step(mut self, *grads: Tensor[Self.dtype]) raises:
-        """Update every parameter with one Adam step.
+    def step(mut self) raises:
+        """Update every parameter that has a gradient with one Adam step.
 
-        Args:
-            grads: One gradient per parameter, in the order of `params`.
+        The step count, and with it the bias correction, is shared by all
+        parameters, as in `torch.optim.Adam` when every parameter has a
+        gradient in every step.
 
         Raises:
-            An error if the number or the shapes of the gradients do not
-            match the parameters.
+            Never; the trait allows optimizers that can fail.
         """
-        _check_grad_count("Adam", self.params, len(grads))
-        for i in range(len(grads)):
-            _check_grad_shape("Adam", self.params, i, grads[i])
-
         self.steps += 1
         # The bias corrections in Float64, as torch computes them in Python.
         var t = Float64(self.steps)
@@ -102,16 +96,24 @@ struct Adam[dtype_: DType](Optimizer):
         var step_size = Scalar[Self.dtype](Float64(self.lr) / correction1)
         var correction2_sqrt = Scalar[Self.dtype](sqrt(correction2))
 
-        for i in range(len(grads)):
+        for i in range(len(self.params)):
+            ref p = self.params[i]
+            if not p.has_grad():
+                continue
             adam_update(
-                self.params[i].unsafe_ptr(),
-                grads[i].data,
+                p.unsafe_ptr(),
+                p.grad_ptr(),
                 self._m[i].data,
                 self._v[i].data,
-                self.params[i].size(),
+                p.size(),
                 self.beta1,
                 self.beta2,
                 self.eps,
                 step_size,
                 correction2_sqrt,
             )
+
+    def zero_grad(mut self):
+        """Forget the gradients of all parameters."""
+        for p in self.params:
+            p.set_has_grad(False)

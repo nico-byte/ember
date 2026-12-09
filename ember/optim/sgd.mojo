@@ -2,11 +2,7 @@
 
 from ember.kernels.cpu.elementwise import axpy
 from ember.nn.param import ParamRef
-from ember.optim.optimizer import (
-    Optimizer,
-    _check_grad_count,
-    _check_grad_shape,
-)
+from ember.optim.optimizer import Optimizer
 from ember.tensor import Tensor
 
 
@@ -14,11 +10,11 @@ struct SGD[dtype_: DType](Optimizer):
     """Stochastic gradient descent: param -= lr * grad.
 
     ```mojo
-    var params = model.fc1.parameters()
-    params.extend(model.fc2.parameters())
-    var opt = SGD[DType.float32](params^, lr=0.1)
+    var opt = SGD[DType.float32](model.parameters(), lr=0.1)
     ...
-    opt.step(grad_w1, grad_b1, grad_w2, grad_b2)
+    opt.zero_grad()
+    tape.backward(loss)
+    opt.step()
     ```
 
     Parameters:
@@ -29,12 +25,15 @@ struct SGD[dtype_: DType](Optimizer):
     """The element type of the parameters."""
 
     var params: List[ParamRef[Self.dtype]]
-    """The parameters, in the order `step` expects the gradients."""
+    """The parameters to update."""
     var lr: Scalar[Self.dtype]
     """The learning rate. Change it between steps for a schedule."""
 
     def __init__(
-        out self, var params: List[ParamRef[Self.dtype]], *, lr: Scalar[Self.dtype]
+        out self,
+        var params: List[ParamRef[Self.dtype]],
+        *,
+        lr: Scalar[Self.dtype],
     ):
         """Create the optimizer.
 
@@ -45,23 +44,17 @@ struct SGD[dtype_: DType](Optimizer):
         self.params = params^
         self.lr = lr
 
-    def step(mut self, *grads: Tensor[Self.dtype]) raises:
-        """Update every parameter: param -= lr * grad.
-
-        Args:
-            grads: One gradient per parameter, in the order of `params`.
+    def step(mut self) raises:
+        """Update every parameter that has a gradient: param -= lr * grad.
 
         Raises:
-            An error if the number or the shapes of the gradients do not
-            match the parameters.
+            Never; the trait allows optimizers that can fail.
         """
-        _check_grad_count("SGD", self.params, len(grads))
-        for i in range(len(grads)):
-            _check_grad_shape("SGD", self.params, i, grads[i])
-        for i in range(len(grads)):
-            axpy(
-                self.params[i].unsafe_ptr(),
-                grads[i].data,
-                -self.lr,
-                self.params[i].size(),
-            )
+        for p in self.params:
+            if p.has_grad():
+                axpy(p.unsafe_ptr(), p.grad_ptr(), -self.lr, p.size())
+
+    def zero_grad(mut self):
+        """Forget the gradients of all parameters."""
+        for p in self.params:
+            p.set_has_grad(False)

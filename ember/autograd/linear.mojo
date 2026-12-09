@@ -4,7 +4,7 @@ from ember.autograd.add import _is_row_broadcast
 from ember.autograd.tape import Tape, Value
 from ember.kernels.cpu.elementwise import add, binary
 from ember.kernels.cpu.reduce import sum_rows
-from ember.ops.matmul import matmul, matmul_nt, matmul_tn
+from ember.ops.matmul import matmul, matmul_nt, matmul_tn_into
 from ember.tensor import Tensor
 
 
@@ -79,7 +79,12 @@ def _linear_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
     if tape.needs_grad(x):
         tape.accumulate(x, matmul(tape.grad(y), tape[weight]))
     if tape.needs_grad(weight):
-        tape.accumulate(weight, matmul_tn(tape.grad(y), tape[x]))
+        # Straight into the gradient buffer: for a parameter, that is the
+        # layer's own buffer, so the large weight gradient is not copied.
+        var add_to = tape.has_grad(weight)
+        var dw = tape.grad_buffer(weight)
+        matmul_tn_into(dw, tape.grad(y), tape[x], accumulate=add_to)
+        tape.set_has_grad(weight)
     if has_bias:
         var bias = tape.nodes[i].inputs[2]
         if tape.needs_grad(bias):

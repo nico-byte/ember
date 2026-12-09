@@ -1,10 +1,11 @@
 # Autograd: a tape of nodes, run in reverse
 
-!!! info "Status: stages 1 and 2 of 6"
+!!! info "Status: stages 1 to 4 of 6"
     `ember.autograd` has the tape core and the first operations: `linear`, `relu`, `sigmoid`,
     `tanh`, `add` (with a bias broadcast over rows), `mul`, `sum`, `mean`, `reshape`, `mse` and
     `cross_entropy`. A test compares the output and the gradients of each operation with
-    `torch.autograd`. Modules and the optimizer integration come in stage 4. The
+    `torch.autograd`. `Linear` and models with the `Module` trait record on the tape, and the
+    optimizers read the gradients from the parameters. MNIST and SD19 train this way. The
     [roadmap](roadmap.md) gives the stages.
 
 The forward pass records each operation as a small node on a flat tape. Each node holds a
@@ -240,13 +241,14 @@ feature never changes the core.
 1. A recorded value does not change until `tape.reset()`. The backward functions read the
    values again. After `backward()`, the tape refuses new records and a second backward
    pass until the reset.
-2. Parameters are leaf values that share memory with the module. Their gradients accumulate
-   directly in `param.grad` (stage 4).
+2. Parameters are leaf values that share memory with the module. Their gradients go
+   directly into `param.grad`. A parameter that is on the tape twice is one value.
 3. The `needs_grad` flag propagates from the leaves. If no input of an operation needs a
    gradient, `record` adds the output but no node. Thus `dx` for the input batch disappears
-   without a special case, and `backward_params` is no longer necessary.
+   without a special case.
 4. The first gradient that reaches a value becomes its gradient without a copy. Later
-   gradients add to it. Thus no gradient buffer needs zeros first.
+   gradients add to it. Thus no gradient buffer needs zeros first. A backward function can
+   also write into `tape.grad_buffer(v)` itself; `linear` does this for the weight gradient.
 5. Each operation has a test that compares its gradients with `torch.autograd`.
 
 ### The core types
@@ -306,32 +308,44 @@ def _relu_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
 The forward function uses the eager operation from `ember.ops`. Thus the autograd version
 and the eager version share their kernels.
 
-### Usage (stage 4)
+### Usage
 
 ```mojo
 struct MLP(Module):
+    comptime dtype = F32
     var fc1: Linear[F32]
     var fc2: Linear[F32]
 
-    def forward(self, mut tape: Tape[F32], x: Value) raises -> Value:
-        var h = relu(tape, self.fc1.forward(tape, x))
-        return self.fc2.forward(tape, h)
+    def __call__(self, mut tape: Tape[F32], x: Value) raises -> Value:
+        return self.fc2(tape, relu(tape, self.fc1(tape, x)))
+
+    def parameters(self) -> List[ParamRef[F32]]: ...
 
 var tape = Tape[F32]()
 var opt = Adam[F32](model.parameters(), lr=1e-3)
 for step in range(steps):
-    tape.reset()
-    var x = tape.input(batch_x)    # needs_grad = False
-    var loss = cross_entropy(tape, model.forward(tape, x), labels)
+    opt.zero_grad()
+    var x = tape.input(batch_x.view())    # needs_grad = False
+    var loss = cross_entropy(tape, model(tape, x), labels)
     tape.backward(loss)
     opt.step()                     # reads param.grad through each ParamRef
-    opt.zero_grad()
+    tape.reset()
 ```
 
-For this, stage 4 adds a `Parameter` type that holds a value and its gradient. `ParamRef`
-then also points to the gradient, and `tape.param(ref)` adds a leaf that shares both buffers.
-The optimizers get `step()` without arguments and `zero_grad()`. The hand-written
-`Linear.backward`, `backward_params` and `step(*grads)` are removed in the same stage.
+`Parameter` holds a value, a gradient buffer and a flag that says whether the buffer holds a
+gradient. The flag is in its own small allocation, so a `ParamRef` stays valid when the layer
+moves into a model. `ParamRef` points to all three. `tape.param(ref)` adds a leaf that
+shares the buffers.
+
+`zero_grad()` only clears the flags, as `set_to_none=True` does in PyTorch. The next backward
+pass then overwrites the buffer instead of adding to it, so no 67 MB buffer gets zeros in
+each SD19 step. `step()` skips a parameter without a gradient.
+
+A backward function gets the buffer with `tape.grad_buffer(v)` and writes into it, e.g.
+with `matmul_tn_into(..., accumulate=tape.has_grad(v))`. Then it calls
+`tape.set_has_grad(v)`. For the weight of the first SD19 layer, this saves a copy of 67 MB
+in each step. The other operations pass a new tensor to `accumulate`, which copies it into
+a parameter's buffer.
 
 ### Show the graph
 

@@ -75,6 +75,14 @@ note = "A Mojo trait. Python optimizers are plain classes."
 status = "skip"
 note = "Python optimizers get the NumPy arrays themselves."
 
+["ember.nn.Parameter"]
+status = "skip"
+note = "Python users can use torch.nn.Parameter. Parameters are for the Mojo tape."
+
+["ember.nn.Module"]
+status = "skip"
+note = "A Mojo trait for models on the tape. Python models are plain classes."
+
 ["ember.autograd.Tape"]
 status = "skip"
 note = "Python users can use torch.autograd. The tape is for Mojo code."

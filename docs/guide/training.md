@@ -12,50 +12,57 @@ The version that trains on real data is
 ```
 
 `Linear[F32](784, 128)` makes a weight of shape [128, 784] with Xavier-uniform values, and a
-bias of shape [1, 128] with zeros.
+bias of shape [1, 128] with zeros. Both are `Parameter`s: a value and a gradient buffer.
+
+A model implements the `Module` trait: `__call__` applies the layers on a tape, and
+`parameters()` collects their parameters. `fc1(tape, x)` records the layer on the tape. For
+evaluation without a tape, `fc1.forward(batch)` takes and returns tensors.
 
 ## One training step
 
-Ember has no automatic differentiation yet. You call each backward function yourself, in
-the reverse order of the forward pass:
+The tape records each operation of the forward pass. `tape.backward(loss)` then runs the
+backward functions in reverse order:
 
 ```mojo
 --8<-- "docs/snippets/training.mojo:step"
 ```
 
-The functions return these values:
+The steps of `train_step`:
 
-| Call                                  | Returns                                            |
-| ------------------------------------- | -------------------------------------------------- |
-| `cross_entropy(logits, labels)`       | (mean loss, d loss / d logits)                     |
-| `layer.backward(input, grad_out)`     | (d loss / d input, d loss / d weight, d loss / d bias) |
-| `layer.backward_params(input, grad_out)` | (d loss / d weight, d loss / d bias)            |
-| `relu_backward(output, grad_out)`     | d loss / d input of `relu`                         |
+| Call                          | Effect                                                              |
+| ----------------------------- | ------------------------------------------------------------------- |
+| `opt.zero_grad()`             | Forgets the gradients of the last step.                              |
+| `tape.input(x.view())`        | Adds the batch, which needs no gradient. `view()` avoids a copy.     |
+| `model(tape, ...)`            | Records the layers. Each `Linear` adds its parameters to the tape.  |
+| `tape.backward(loss)`         | Writes the gradients into the parameters' gradient buffers.          |
+| `opt.step()`                  | Updates each parameter that has a gradient.                          |
+| `tape.reset()`                | Removes the recorded values for the next step.                       |
 
-The optimizer then updates the parameters in place. Create it once, before the first step,
-from the parameters of the model:
+The optimizer gets the parameters once, before the first step:
 
 ```mojo
 var model = MLP()
 var opt = SGD[F32](model.parameters(), lr=0.1)
+var tape = Tape[F32]()
 ```
 
-`parameters()` returns references to the weight and the bias of each layer, not copies.
-`opt.step(...)` takes one gradient per parameter, in the same order: here
-`fc1.weight`, `fc1.bias`, `fc2.weight`, `fc2.bias`. It raises an error if the number of
-gradients or a shape does not match. The optimizer must not outlive the model.
+`parameters()` returns references to the parameters of each layer, not copies. The
+optimizer and the tape must not outlive the model. Change a parameter in place, e.g. with
+`layer.bias.value.rand()`. Do not assign a new tensor to `value` or `grad`: the references
+would then point to the old memory.
+
+Without `zero_grad()`, the gradients of the next backward pass add to the current ones, as
+in PyTorch. A layer that a model uses twice in one step gets one gradient, the sum of both
+uses.
 
 To train with Adam instead, create `Adam[F32](model.parameters(), lr=1e-3)` and change the
-type of `opt` in `train_step`. `step` is the same. The defaults of `lr`, `beta1`, `beta2`
-and `eps` are those of `torch.optim.Adam`. Adam keeps two running averages for each
-parameter, so it uses twice the memory of the parameters.
+type of `opt` in `train_step`. The defaults of `lr`, `beta1`, `beta2` and `eps` are those
+of `torch.optim.Adam`. Adam keeps two running averages for each parameter, so it uses twice
+the memory of the parameters.
 
-Each backward function needs a value from the forward pass. Thus `train_step` keeps `h`, the
-output of `relu`.
-
-!!! tip "Skip the input gradient of the first layer"
-    The loss gradient with respect to the images has no use. `backward_params` does not
-    calculate it, so it saves one matmul for each step.
+!!! tip "No gradient for the images"
+    The batch is an `input`, not a `leaf`. Thus no operation calculates its gradient: the
+    first layer skips the matmul for dx without a special case.
 
 ## The training loop
 

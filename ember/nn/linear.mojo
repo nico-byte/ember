@@ -5,21 +5,32 @@ from std.math import sqrt
 import std.random as random
 from std.sys import simd_width_of
 
+from ember.autograd import linear
+from ember.autograd.tape import Tape, Value
+from ember.nn.module import Module
+from ember.nn.param import Parameter, ParamRef
+from ember.ops.matmul import matmul_nt
 from ember.tensor import Tensor
-from ember.ops.matmul import matmul, matmul_nt, matmul_tn
-from ember.nn.param import ParamRef
 
 
-struct Linear[dtype: DType](Writable):
+struct Linear[dtype_: DType](Module, Writable):
     """Fully connected layer: y = x @ W^T + b.
 
     `weight` has shape [out_features, in_features] and `bias` has shape
     [1, out_features], matching `torch.nn.Linear`.
 
+    ```mojo
+    var fc = Linear[DType.float32](784, 128)
+    var y = fc(tape, x)             # on the tape, for training
+    var out = fc.forward(batch)     # without a tape, for inference
+    ```
+
     Parameters:
-        dtype: The element type.
+        dtype_: The element type.
     """
 
+    comptime dtype = Self.dtype_
+    """The element type."""
     comptime simd_width = simd_width_of[Self.dtype]()
     """SIMD width of `dtype` on this target, used by vectorized loops."""
 
@@ -29,9 +40,9 @@ struct Linear[dtype: DType](Writable):
     """The size of each output row."""
     var has_bias: Bool
     """True if the layer adds a bias."""
-    var weight: Tensor[Self.dtype]
+    var weight: Parameter[Self.dtype]
     """The weight, shape [out_features, in_features]."""
-    var bias: Tensor[Self.dtype]
+    var bias: Parameter[Self.dtype]
     """The bias, shape [1, out_features]."""
 
     def __init__(
@@ -50,12 +61,32 @@ struct Linear[dtype: DType](Writable):
 
         # Xavier/Glorot uniform initialization.
         var bound = sqrt(6.0 / Float64(in_features + out_features))
-        self.weight = Tensor[Self.dtype](out_features, in_features)
-        random.rand(self.weight.data, self.weight.size, min=-bound, max=bound)
-        self.bias = Tensor[Self.dtype](1, out_features)
+        var weight = Tensor[Self.dtype](out_features, in_features)
+        random.rand(weight.data, weight.size, min=-bound, max=bound)
+        self.weight = Parameter(weight^)
+        self.bias = Parameter(Tensor[Self.dtype](1, out_features))
+
+    def __call__(self, mut tape: Tape[Self.dtype], x: Value) raises -> Value:
+        """Apply the layer on a tape: [batch, in] -> [batch, out].
+
+        Args:
+            tape: The tape.
+            x: The input, shape [batch, in_features].
+
+        Returns:
+            The output, shape [batch, out_features].
+
+        Raises:
+            An error if the input shape does not match the weight.
+        """
+        var w = tape.param(ParamRef(self.weight), name="weight")
+        if not self.has_bias:
+            return linear(tape, x, w)
+        var b = tape.param(ParamRef(self.bias), name="bias")
+        return linear(tape, x, w, b)
 
     def forward(self, input: Tensor[Self.dtype]) raises -> Tensor[Self.dtype]:
-        """Forward pass: [batch, in] -> [batch, out].
+        """Apply the layer without a tape, e.g. for evaluation.
 
         Args:
             input: The input batch, shape [batch, in_features].
@@ -66,97 +97,25 @@ struct Linear[dtype: DType](Writable):
         Raises:
             An error if the input shape does not match the weight.
         """
-        var output = matmul_nt(input, self.weight)
+        var output = matmul_nt(input, self.weight.value)
         if self.has_bias:
             var cols = self.out_features
+            var bias = self.bias.value.data
             for i in range(output.layout.shape[0]):
                 var row = output.data.unsafe_offset(i * cols)
 
-                def add_bias[w: Int](j: Int) {imm self, imm row}:
+                def add_bias[w: Int](j: Int) {imm bias, imm row}:
                     row.unsafe_store(
                         j,
                         row.unsafe_load[width=w](j)
-                        + self.bias.data.unsafe_load[width=w](j),
+                        + bias.unsafe_load[width=w](j),
                     )
 
                 vectorize[Self.simd_width](cols, add_bias)
         return output^
 
-    def backward(
-        self, input: Tensor[Self.dtype], grad_output: Tensor[Self.dtype]
-    ) raises -> Tuple[
-        Tensor[Self.dtype], Tensor[Self.dtype], Tensor[Self.dtype]
-    ]:
-        """Gradients w.r.t. (input, weight, bias) for upstream `grad_output`.
-
-        Args:
-            input: The input of the forward pass.
-            grad_output: The gradient with respect to the output.
-
-        Returns:
-            The gradients with respect to the input, the weight and the bias.
-
-        Raises:
-            An error if the shapes do not match.
-        """
-        # [batch, out] @ [out, in] -> [batch, in]
-        var grad_input = matmul(grad_output, self.weight)
-        return (
-            grad_input^,
-            self._grad_weight(input, grad_output),
-            self._grad_bias(grad_output),
-        )
-
-    def backward_params(
-        self, input: Tensor[Self.dtype], grad_output: Tensor[Self.dtype]
-    ) raises -> Tuple[Tensor[Self.dtype], Tensor[Self.dtype]]:
-        """Gradients w.r.t. (weight, bias) only.
-
-        Use this for the first layer of a network, where the gradient w.r.t.
-        the input data is not needed; it saves one matmul.
-
-        Args:
-            input: The input of the forward pass.
-            grad_output: The gradient with respect to the output.
-
-        Returns:
-            The gradients with respect to the weight and the bias.
-
-        Raises:
-            An error if the shapes do not match.
-        """
-        return self._grad_weight(input, grad_output), self._grad_bias(
-            grad_output
-        )
-
-    def _grad_weight(
-        self, input: Tensor[Self.dtype], grad_output: Tensor[Self.dtype]
-    ) raises -> Tensor[Self.dtype]:
-        # [out, batch] @ [batch, in] -> [out, in]
-        return matmul_tn(grad_output, input)
-
-    def _grad_bias(self, grad_output: Tensor[Self.dtype]) -> Tensor[Self.dtype]:
-        # Sum over the batch dimension -> [1, out]
-        var grad_bias = Tensor[Self.dtype](1, self.out_features)
-        var cols = self.out_features
-        for i in range(grad_output.layout.shape[0]):
-            var row = grad_output.data.unsafe_offset(i * cols)
-
-            def sum_rows[w: Int](j: Int) {mut grad_bias, imm row}:
-                grad_bias.data.unsafe_store(
-                    j,
-                    grad_bias.data.unsafe_load[width=w](j)
-                    + row.unsafe_load[width=w](j),
-                )
-
-            vectorize[Self.simd_width](cols, sum_rows)
-        return grad_bias^
-
     def parameters(self) -> List[ParamRef[Self.dtype]]:
-        """References to the trainable tensors, for an optimizer.
-
-        The order is the weight, then the bias if the layer has one. This is
-        the order in which `backward_params` returns the gradients.
+        """References to the trainable parameters, for an optimizer.
 
         Returns:
             The weight and, if `has_bias`, the bias.

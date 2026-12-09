@@ -9,7 +9,7 @@ complete.
 | 1. Tape core                | `Tape`, `Value`, `Node`, record, accumulate, the backward pass, needs_grad, reset, summary.                     | The gradients of a chain of operations match torch.autograd.                  | Complete    |
 | 2. First operations         | linear, relu, add (with bias broadcasting), mul, sigmoid, tanh, cross_entropy, mse, sum, mean, reshape. One file each; `sum` and `mean` share one. | Each operation passes a gradient test against torch.                   | Complete    |
 | 3. Kernels                  | `matmul_tn` for weight gradients. A matmul that adds into C. Elementwise operations, SGD and Adam on all cores. A row sum for bias gradients. | The SD19 step is faster with the current hand-written backward functions. | Complete, see below |
-| 4. Modules and optimizers   | `Parameter` (value and gradient), Module trait, Linear on the tape, `opt.step()` and `zero_grad()`. MNIST and SD19 use the tape. Then the hand-written backward functions and `step(*grads)` are removed. | Accuracy is the same as now. Epoch time does not increase. | Not started |
+| 4. Modules and optimizers   | `Parameter` (value and gradient), Module trait, Linear on the tape, `opt.step()` and `zero_grad()`. MNIST and SD19 use the tape. Then the hand-written backward functions and `step(*grads)` are removed. | Accuracy is the same as now. Epoch time does not increase. | Complete, see below |
 | 5. Speed                    | `reset()` reuses the buffers of the last step. Fused bias and activation. Gradient accumulation in matmul. | An SD19 epoch is faster than with the hand-written version.                   | Not started |
 | 6. Visualization            | Kept tensors and totals in `summary()`. `write_dot` output, and a page that draws a recorded tape.             | The graph of any model shows correctly.                                       | Not started |
 
@@ -32,6 +32,21 @@ one accumulating GEMM, does not write the gradient. In a benchmark it decreases 
 gradient and the update from 6.2 ms to 3.6 ms. It only works for plain SGD, and the optimizer
 would no longer see the gradient. Thus Ember does not use it: see below and the
 [SD19 page](../experiments/sd19.md#where-the-time-goes).
+
+## What stage 4 showed
+
+MNIST and SD19 train on the tape. The hand-written `Linear.backward`, `backward_params` and
+`step(*grads)` are removed. In an A/B test against the hand-written version, loss and test
+accuracy were the same in every epoch of both experiments. The epoch times:
+
+| Experiment | Hand-written      | Tape              |
+| ---------- | ----------------: | ----------------: |
+| MNIST      | 0.15 to 0.17 s    | 0.15 to 0.16 s    |
+| SD19       | 4.7 to 5.7 s      | 4.9 to 5.3 s      |
+
+At first, the MNIST epoch took 0.19 s on the tape. A step takes about 160 µs, so fixed costs
+count. `linear` adds the bias row by row with `binary`, and `parallel_vectorize` asked for
+the number of cores before it checked the size. Small loops now return before that call.
 
 ## Not planned
 

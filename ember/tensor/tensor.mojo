@@ -23,6 +23,7 @@ from ember.kernels.cpu.elementwise import (
 )
 from ember.kernels.cpu.transpose import copy_strided, transpose_2d
 
+
 struct Tensor[dtype: DType](Copyable):
     """N-dimensional row-major tensor.
 
@@ -204,6 +205,18 @@ struct Tensor[dtype: DType](Copyable):
             A reference to the shape list.
         """
         return self.layout.shape
+
+    @always_inline
+    def view(self) -> Self:
+        """Non-owning view of the whole tensor, with the same layout.
+
+        Use it to pass a tensor to `Tape.input` without a copy. The view must
+        not outlive `self`.
+
+        Returns:
+            A view into the memory of `self`.
+        """
+        return Self(self.data, self.layout.copy())
 
     @always_inline
     def slice(self, i: Int, j: Int, rows: Int, cols: Int) -> Self:

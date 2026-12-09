@@ -9,7 +9,7 @@ To change a page, change the docstring.
 | [`ember.tensor`](tensor.md)  | `Tensor`, `TensorLayout`.                                      |
 | [`ember.interop`](interop.md) | `from_numpy`, `numpy_view`: tensors from NumPy arrays.        |
 | [`ember.ops`](ops.md)        | `matmul`, `matmul_nt`, `matmul_tn`, the `_into` forms, `relu`, `relu_backward`, `sigmoid`, `tanh`. |
-| [`ember.nn`](nn.md)          | `Linear`, `ParamRef`, `cross_entropy`.                         |
+| [`ember.nn`](nn.md)          | `Linear`, `Module`, `Parameter`, `ParamRef`, `cross_entropy`.  |
 | [`ember.optim`](optim.md)    | `Optimizer`, `SGD`, `Adam`.                                    |
 | [`ember.autograd`](autograd.md) | `Tape` and the operations on it: `linear`, `relu`, `sigmoid`, `tanh`, `add`, `mul`, `sum`, `mean`, `reshape`, `mse`, `cross_entropy`. In progress. |
 
