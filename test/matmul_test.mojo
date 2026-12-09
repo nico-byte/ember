@@ -1,7 +1,7 @@
 from std.python import Python, PythonObject
 from std.utils.numerics import nan
 
-from ember import Tensor, matmul
+from ember import Tensor, matmul, matmul_nt
 from ember.ops.matmul import _matmul
 from test.utils.test_results import TensorTestResults
 
@@ -105,6 +105,29 @@ def check_overwrites_output(mut results: TensorTestResults) raises:
     results.assert_close(Float64(nonzero), 0, "K = 0 values")
 
 
+def check_matmul_nt(
+    mut results: TensorTestResults, m: Int, n: Int, k: Int
+) raises:
+    """`matmul_nt(a, b)` must equal `matmul(a, b.T())` exactly.
+
+    Both run the same kernel on the same packed values, so they match
+    bit for bit.
+    """
+    print("\nTest: matmul_nt", m, "x", k, "@ (", n, "x", k, ").T")
+    var a = Tensor[F32](m, k)
+    var b = Tensor[F32](n, k)
+    a.rand()
+    b.rand()
+    var want = matmul(a, b.T())
+    var got = matmul_nt(a, b)
+    results.assert_shape_equal(got.layout.shape, [m, n], "matmul_nt shape")
+    var bad = 0
+    for i in range(min(got.size, want.size)):
+        if got.data.unsafe_load(i) != want.data.unsafe_load(i):
+            bad += 1
+    results.assert_close(Float64(bad), 0, "matmul_nt values")
+
+
 def matmul_test() raises:
     var results = TensorTestResults()
 
@@ -125,6 +148,18 @@ def matmul_test() raises:
     check_matmul(results, "2D x 2D short-wide", [3, 500], [500, 900])
     check_mismatch_raises(results)
     check_overwrites_output(results)
+    # Partial tiles, several K-blocks, and a size that runs in parallel.
+    check_matmul_nt(results, 1, 1, 1)
+    check_matmul_nt(results, 67, 129, 300)
+    check_matmul_nt(results, 256, 530, 700)
+    check_matmul_nt(results, 128, 1024, 2048)
+    print("\nTest: matmul_nt shape mismatch raises")
+    var nt_raised = False
+    try:
+        _ = matmul_nt(Tensor[F32](2, 3), Tensor[F32](4, 5))
+    except:
+        nt_raised = True
+    results.assert_close(Float64(nt_raised), 1, "matmul_nt mismatch raises")
 
     # Transpose against torch.
     print("\nTest: 2D x 2D^T")

@@ -58,6 +58,37 @@ def matmul[
     return _batched_matmul(input, other)
 
 
+def matmul_nt[
+    dtype: DType
+](a: Tensor[dtype], b: Tensor[dtype]) raises -> Tensor[dtype]:
+    """`a @ b.T` for 2D `a` [m, k] and `b` [n, k], without copying `b.T`.
+
+    The kernel packs B's columns straight from the rows of `b`, so this is
+    the fast way to apply a weight stored as [out, in] (as in `nn.Linear`):
+    materializing `b.T()` first costs a full single-threaded copy of `b`.
+    """
+    if a.rank() != 2 or b.rank() != 2:
+        raise Error("matmul_nt: both arguments must be 2D")
+    var m = a.layout.shape[0]
+    var k = a.layout.shape[1]
+    var n = b.layout.shape[0]
+    if k != b.layout.shape[1]:
+        raise Error(
+            "matmul_nt: shapes [",
+            m,
+            ", ",
+            k,
+            "] and [",
+            n,
+            ", ",
+            b.layout.shape[1],
+            "].T are not aligned",
+        )
+    var c = Tensor[dtype].uninitialized([m, n])
+    _matmul[_SIZE_HINT, _SIZE_HINT, _SIZE_HINT, transpose_b=True](c, a, b)
+    return c^
+
+
 def _dot[
     dtype: DType
 ](a: Tensor[dtype], b: Tensor[dtype]) raises -> Tensor[dtype]:
@@ -329,6 +360,34 @@ def pack_B[
     )
 
 
+@always_inline
+def pack_B_transposed[
+    dtype: DType, //, nr: Int
+](Bc_buffer: DataPointer[dtype], Bt: Tensor[dtype]) -> Tensor[dtype]:
+    """Pack a block of B into `nr`-column panels, reading it from B^T.
+
+    `Bt` is the (cols x rows) block of B^T, so each column of B is a
+    contiguous row of `Bt`. The output layout is the same as `pack_B`'s.
+    """
+    var cols = Bt.layout.shape[0]
+    var rows = Bt.layout.shape[1]
+    var row_stride = Bt.layout.strides[0]
+    for j in range(0, cols, nr):
+        var dst_ptr = Bc_buffer.unsafe_offset(j * rows)
+        var panel_cols = min(cols - j, nr)
+        for l in range(panel_cols):
+            var src_ptr = Bt.data.unsafe_offset((j + l) * row_stride)
+            for kk in range(rows):
+                dst_ptr.unsafe_store(kk * nr + l, src_ptr.unsafe_load(kk))
+        for l in range(panel_cols, nr):
+            for kk in range(rows):
+                dst_ptr.unsafe_store(kk * nr + l, Scalar[dtype](0))
+
+    return Tensor[dtype](
+        Bc_buffer, LayoutTensor((rows, roundup(cols, nr)), (nr, 1))
+    )
+
+
 comptime _FLOPS_PER_US_PER_CORE = 200_000
 """Approximate single-core GEMM throughput (200 GFLOP/s), used to estimate
 how long a matmul takes. Measured on Zen 5; only the order of magnitude matters.
@@ -419,8 +478,12 @@ def matmul_impl[
     //,
     mr: Int,
     nr: Int,
+    transpose_b: Bool = False,
 ](mut C: Tensor[dtype], A: Tensor[dtype], B: Tensor[dtype], mc: Int, kc: Int,):
     """Parallel blocked GEMM with a single parallel region.
+
+    With `transpose_b`, `B` holds B^T ([N, K]) and is read transposed while
+    packing.
 
     C is split into one 2D block per worker. Each worker runs the BLIS loop
     nest (pc -> ic -> macro kernel) on its block with private packing buffers,
@@ -465,7 +528,11 @@ def matmul_impl[
         )
         for pc in range(0, K, kc):
             var k = min(K - pc, kc)
-            var Bc = pack_B[nr](Bc_buffer, B.slice(pc, j0, k, n))
+            var Bc: Tensor[dtype]
+            comptime if transpose_b:
+                Bc = pack_B_transposed[nr](Bc_buffer, B.slice(j0, pc, n, k))
+            else:
+                Bc = pack_B[nr](Bc_buffer, B.slice(pc, j0, k, n))
             for ic in range(i0, i0 + m, mc):
                 var mcur = min(i0 + m - ic, mc)
                 var Ac = pack_A[mr](Ac_buffer, A.slice(ic, pc, mcur, k))
@@ -717,10 +784,12 @@ def _matmul[
     m: Int,
     n: Int,
     k: Int,
+    transpose_b: Bool = False,
 ](mut C: Tensor[dtype], A: Tensor[dtype], B: Tensor[dtype]):
     """Blocked GEMM: C = A @ B, with block sizes tuned for an m x n x k problem.
 
-    C is overwritten without being read, so it may be uninitialized.
+    C is overwritten without being read, so it may be uninitialized. With
+    `transpose_b`, `B` is given as B^T ([N, K]) and C = A @ B^T.
     """
     comptime params = matmul_params[dtype]()
     comptime mr = params[0]
@@ -731,4 +800,4 @@ def _matmul[
     comptime forced_kc = get_defined_int["EMBER_KC", 0]()
     var mc = forced_mc if forced_mc > 0 else blocks[0]
     var kc = forced_kc if forced_kc > 0 else blocks[1]
-    matmul_impl[mr, nr](C, A, B, roundup(min(mc, m), mr), kc)
+    matmul_impl[mr, nr, transpose_b](C, A, B, roundup(min(mc, m), mr), kc)

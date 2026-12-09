@@ -1,2 +1,2 @@
 from ember.tensor import DataPointer, LayoutTensor, Tensor
-from ember.ops import matmul, relu, relu_backward
+from ember.ops import matmul, matmul_nt, relu, relu_backward

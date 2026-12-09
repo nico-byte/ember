@@ -4,7 +4,7 @@ import std.random as random
 from std.sys import simd_width_of
 
 from ember.tensor import Tensor
-from ember.ops.matmul import matmul
+from ember.ops.matmul import matmul, matmul_nt
 
 
 struct Linear[dtype: DType](Writable):
@@ -37,7 +37,7 @@ struct Linear[dtype: DType](Writable):
 
     def forward(self, input: Tensor[Self.dtype]) raises -> Tensor[Self.dtype]:
         """Forward pass: [batch, in] -> [batch, out]."""
-        var output = matmul(input, self.weight.T())
+        var output = matmul_nt(input, self.weight)
         if self.has_bias:
             var cols = self.out_features
             for i in range(output.layout.shape[0]):
