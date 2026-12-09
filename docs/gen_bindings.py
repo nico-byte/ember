@@ -65,6 +65,8 @@ def mojo_api(doc: dict) -> dict[str, str]:
         if package["name"] in INTERNAL_PACKAGES:
             continue
         for module in package.get("modules") or []:
+            if module["name"].startswith("_") and module["name"] != "__init__":
+                continue
             for key, kind in kinds.items():
                 for item in module.get(key) or []:
                     if not item["name"].startswith("_"):

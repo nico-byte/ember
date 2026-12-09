@@ -18,10 +18,8 @@ from std.sys import (
 )
 from std.sys.defines import get_defined_int
 from max.algorithm import parallelize
-from ember.tensor import (
-    DataPointer,
-    Tensor,
-)
+from ember.tensor import Tensor
+from ember.tensor._pointer import DataPointer
 from ember.kernels.cpu.intmath import _roundup
 from ember.kernels.cpu.pack import (
     _pack_A,

@@ -1,7 +1,7 @@
 """The `Tensor` type: storage, element access, arithmetic and shapes.
 
 The loops that do the work are in `ember.kernels.cpu`; the shape and
-strides are a `LayoutTensor` from `ember.tensor.layout`.
+strides are a `TensorLayout` from `ember.tensor.layout`.
 """
 
 from std.memory import unsafe_memcpy, unsafe_memset_zero
@@ -9,7 +9,8 @@ from std.memory.alloc import unsafe_alloc
 from std.sys import simd_width_of
 import std.random as random
 
-from ember.tensor.layout import LayoutTensor
+from ember.tensor._pointer import DataPointer
+from ember.tensor.layout import TensorLayout
 from ember.kernels.cpu.elementwise import (
     BinaryFn,
     add,
@@ -21,16 +22,6 @@ from ember.kernels.cpu.elementwise import (
     sub,
 )
 from ember.kernels.cpu.transpose import copy_strided, transpose_2d
-
-comptime DataPointer[dtype: DType] = MutPointer[
-    Scalar[dtype], MutUntrackedOrigin
-]
-"""Raw storage pointer used by `Tensor`.
-
-Parameters:
-    dtype: The element type.
-"""
-
 
 struct Tensor[dtype: DType](Copyable):
     """N-dimensional row-major tensor.
@@ -50,7 +41,7 @@ struct Tensor[dtype: DType](Copyable):
     """Pointer to the first element."""
     var size: Int
     """Number of elements."""
-    var layout: LayoutTensor
+    var layout: TensorLayout
     """Shape and strides."""
     var _owns_data: Bool
 
@@ -58,7 +49,7 @@ struct Tensor[dtype: DType](Copyable):
     # Construction and lifecycle
     # ===------------------------------------------------------------------=== #
 
-    def __init__(out self, var layout: LayoutTensor):
+    def __init__(out self, var layout: TensorLayout):
         """Allocate a zero-initialized tensor with the given layout.
 
         Args:
@@ -77,7 +68,7 @@ struct Tensor[dtype: DType](Copyable):
         Args:
             shape: The size of each dimension.
         """
-        self = Self(LayoutTensor(shape))
+        self = Self(TensorLayout(shape))
 
     def __init__(out self, *dims: Int):
         """Allocate a zero-initialized row-major tensor, e.g. `Tensor[F32](2, 3)`.
@@ -88,7 +79,7 @@ struct Tensor[dtype: DType](Copyable):
         var shape = List[Int]()
         for dim in dims:
             shape.append(dim)
-        self = Self(LayoutTensor(shape))
+        self = Self(TensorLayout(shape))
 
     def __init__(out self, shape: List[Int], fill: Scalar[Self.dtype]):
         """Allocate a row-major tensor with every element set to one value.
@@ -103,7 +94,7 @@ struct Tensor[dtype: DType](Copyable):
     def __init__(
         out self,
         data: DataPointer[Self.dtype],
-        var layout: LayoutTensor,
+        var layout: TensorLayout,
         *,
         owned: Bool = False,
     ):
@@ -129,7 +120,7 @@ struct Tensor[dtype: DType](Copyable):
             data: Pointer to the first element.
             shape: The rows and columns.
         """
-        self = Self(data, LayoutTensor(shape))
+        self = Self(data, TensorLayout(shape))
 
     def __init__(out self, *, copy: Self):
         """Deep copy: the result always owns a contiguous copy of the data.
@@ -159,7 +150,7 @@ struct Tensor[dtype: DType](Copyable):
         Returns:
             A new row-major tensor with undefined contents.
         """
-        var layout = LayoutTensor(shape)
+        var layout = TensorLayout(shape)
         var size = layout.size()
         return Self(
             unsafe_alloc[Scalar[Self.dtype]](max(size, 1)), layout^, owned=True
@@ -232,7 +223,7 @@ struct Tensor[dtype: DType](Copyable):
         var offset = self.layout([i, j])
         return Self(
             self.data.unsafe_offset(offset),
-            LayoutTensor(
+            TensorLayout(
                 (rows, cols), (self.layout.strides[0], self.layout.strides[1])
             ),
         )

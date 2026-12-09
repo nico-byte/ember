@@ -6,7 +6,7 @@ To change a page, change the docstring.
 
 | Package                      | Contents                                                       |
 | ---------------------------- | -------------------------------------------------------------- |
-| [`ember.tensor`](tensor.md)  | `Tensor`, `LayoutTensor`, `DataPointer`.                       |
+| [`ember.tensor`](tensor.md)  | `Tensor`, `TensorLayout`.                                      |
 | [`ember.interop`](interop.md) | `from_numpy`, `numpy_view`: tensors from NumPy arrays.        |
 | [`ember.ops`](ops.md)        | `matmul`, `matmul_nt`, `matmul_into`, `matmul_nt_into`, `relu`, `relu_backward`. |
 | [`ember.nn`](nn.md)          | `Linear`, `cross_entropy`.                                     |

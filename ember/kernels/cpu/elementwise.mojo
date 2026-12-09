@@ -9,7 +9,7 @@ later, GPU kernels.
 from std.algorithm import vectorize
 from std.sys import simd_width_of
 
-from ember.tensor import DataPointer
+from ember.tensor._pointer import DataPointer
 
 
 comptime UnaryFn[dtype: DType] = def[w: Int](SIMD[dtype, w]) thin -> SIMD[

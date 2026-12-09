@@ -12,11 +12,8 @@ from std.sys import (
     simd_width_of,
     size_of,
 )
-from ember.tensor import (
-    DataPointer,
-    LayoutTensor,
-    Tensor,
-)
+from ember.tensor import Tensor, TensorLayout
+from ember.tensor._pointer import DataPointer
 from ember.kernels.cpu.intmath import (
     _log2,
     _roundup,
@@ -57,7 +54,7 @@ def _pack_A[
     # Panels of mr rows are stored one after another, each row-major, so the
     # row-major layout below is exact; the macro kernel only reads `.data` and
     # the column count.
-    return Tensor[dtype](Ac_buffer, LayoutTensor((_roundup(rows, mr), cols)))
+    return Tensor[dtype](Ac_buffer, TensorLayout((_roundup(rows, mr), cols)))
 
 
 @always_inline
@@ -97,7 +94,7 @@ def _pack_B[
 
     # NOTE: The strides are a lie and only used for slicing.
     return Tensor[dtype](
-        Bc_buffer, LayoutTensor((rows, _roundup(cols, nr)), (nr, 1))
+        Bc_buffer, TensorLayout((rows, _roundup(cols, nr)), (nr, 1))
     )
 
 
@@ -164,5 +161,5 @@ def _pack_B_transposed[
                 dst_ptr.unsafe_store(kk * nr + l, Scalar[dtype](0))
 
     return Tensor[dtype](
-        Bc_buffer, LayoutTensor((rows, _roundup(cols, nr)), (nr, 1))
+        Bc_buffer, TensorLayout((rows, _roundup(cols, nr)), (nr, 1))
     )

@@ -1,7 +1,7 @@
 """Copies that reorder memory: a tiled 2D transpose, and a gather of any
 strided view into contiguous memory."""
 
-from ember.tensor import DataPointer
+from ember.tensor._pointer import DataPointer
 
 comptime _TRANSPOSE_TILE = 32
 

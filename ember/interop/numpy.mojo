@@ -3,7 +3,7 @@
 from std.memory import unsafe_memcpy
 from std.python import Python, PythonObject
 
-from ember.tensor import LayoutTensor, Tensor
+from ember.tensor import TensorLayout, Tensor
 
 
 def from_numpy[dtype: DType](array: PythonObject) raises -> Tensor[dtype]:
@@ -81,5 +81,5 @@ def numpy_view[dtype: DType](array: PythonObject) raises -> Tensor[dtype]:
     var ptr = array.ctypes.data.unsafe_get_as_pointer[dtype]()
     return Tensor[dtype](
         ptr.unsafe_origin_cast[MutUntrackedOrigin](),
-        LayoutTensor(shape, strides),
+        TensorLayout(shape, strides),
     )

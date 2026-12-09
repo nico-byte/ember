@@ -1,4 +1,4 @@
-"""`LayoutTensor`: the shape and strides of a tensor."""
+"""`TensorLayout`: the shape and strides of a tensor."""
 
 
 def _row_major_strides(shape: List[Int]) -> List[Int]:
@@ -11,7 +11,7 @@ def _row_major_strides(shape: List[Int]) -> List[Int]:
     return strides^
 
 
-struct LayoutTensor(Copyable, Writable):
+struct TensorLayout(Copyable, Writable):
     """Shape and strides of a tensor."""
 
     var shape: List[Int]

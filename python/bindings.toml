@@ -55,10 +55,6 @@ note = "Used inside the bindings (`_ext.mojo`) to wrap NumPy arrays without a co
 status = "skip"
 note = "Python uses NumPy arrays; the bindings wrap them as tensors without a copy."
 
-["ember.tensor.LayoutTensor"]
+["ember.tensor.TensorLayout"]
 status = "skip"
-note = "A Mojo view type for kernels."
-
-["ember.tensor.DataPointer"]
-status = "skip"
-note = "A Mojo pointer type."
+note = "The shape and strides of a Mojo tensor."
