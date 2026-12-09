@@ -2,8 +2,12 @@
 
 All changes to Ember, by version. `scripts/release.py` writes this file from the git history. Do not edit it by hand.
 
-## Unreleased
+## [0.1.0](https://github.com/nico-byte/ember/releases/tag/v0.1.0) - 2026-12-09
 
+- Keep LF line endings in the working tree on every system ([c0a6729](https://github.com/nico-byte/ember/commit/c0a6729948c50feade1bf300a744af26004f5f42))
+- Add ./version.sh for release commits and tags, and a generated changelog ([e6790b0](https://github.com/nico-byte/ember/commit/e6790b07e101299c918f8b8aa5d914dfa446ed2d))
+- Add the ember-mojo Python package (import ember) with a test and publish workflow ([03acfbf](https://github.com/nico-byte/ember/commit/03acfbf336edf14fd76eb449c44601fc3c7722c4))
+- Add matmul_into and matmul_nt_into, which write into an existing tensor ([b5a376d](https://github.com/nico-byte/ember/commit/b5a376d5113ea7502bb39e513e68f5c05a85f99c))
 - Docs: use the new repository name (nico-byte/ember) ([7085c73](https://github.com/nico-byte/ember/commit/7085c735c2453f1d0557ee1a432985467c01634c))
 - Add documentation site on GitHub Pages ([2a6365e](https://github.com/nico-byte/ember/commit/2a6365e9c7add9175703ce66829edd133e960f3a))
 - Vectorize transposed B packing with in-register tile transposes ([4c07afa](https://github.com/nico-byte/ember/commit/4c07afa3cdb5c3674632fcefe0ef67411c4dfaf3))
