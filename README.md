@@ -7,6 +7,21 @@ blocked, SIMD-vectorized and parallel matmul kernel.
 
 Requires **Mojo 1.2.0** (pinned in `pyproject.toml`) and Linux or macOS. On Windows, use WSL.
 
+## From Python
+
+```sh
+pip install ember-mojo
+```
+
+```python
+import numpy as np, ember
+c = ember.matmul(a, b)      # a @ b for float32/float64 arrays
+y = ember.matmul_nt(a, w)   # a @ w.T without copying w.T
+```
+
+The first import compiles the kernel for your CPU (about 4 s). See
+[Use Ember from Python](https://nico-byte.github.io/ember/getting-started/python/).
+
 ## What's in it
 
 - `Tensor[dtype]`: an N-D row-major tensor with elementwise arithmetic, transposes, reshapes,
@@ -39,6 +54,7 @@ make run          # matmul timings vs numpy/torch, plus a Linear demo
 make bench        # GFLOP/s sweep, written to benchmark_results.svg
 make mnist-data && make mnist
 make sd19-data && make sd19
+make test-python  # build the ember-mojo wheel and test it in a clean environment
 make docs-serve   # this documentation at http://127.0.0.1:8000
 ```
 

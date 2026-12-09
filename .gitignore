@@ -19,3 +19,7 @@ data/
 docs/reference/*.md
 !docs/reference/index.md
 site/
+
+# Mojo extension build cache
+__mojocache__/
+.pytest_cache/

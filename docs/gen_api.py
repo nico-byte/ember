@@ -14,7 +14,13 @@ import json
 import sys
 from pathlib import Path
 
-COMMON_TRAITS = {"AnyType", "Copyable", "Deinitable", "Movable", "ImplicitlyDestructible"}
+COMMON_TRAITS = {
+    "AnyType",
+    "Copyable",
+    "Deinitable",
+    "Movable",
+    "ImplicitlyDestructible",
+}
 
 
 def public(name: str) -> bool:
@@ -79,14 +85,18 @@ def struct_md(s: dict, level: int) -> list[str]:
         if text(s.get(k)):
             out += [text(s[k]), ""]
     out += param_table("Parameters", s.get("parameters") or [])
-    traits = [t["name"] for t in s.get("parentTraits") or [] if t["name"] not in COMMON_TRAITS]
+    traits = [
+        t["name"] for t in s.get("parentTraits") or [] if t["name"] not in COMMON_TRAITS
+    ]
     if traits:
         out += ["**Implements:** " + ", ".join(f"`{t}`" for t in traits), ""]
     fields = [f for f in s.get("fields") or [] if public(f["name"])]
     if fields:
         out += ["**Fields**", ""]
         for f in fields:
-            out.append(f"- **`{f['name']}`** (`{f['type']}`): {text(f.get('summary')) or '&nbsp;'}")
+            out.append(
+                f"- **`{f['name']}`** (`{f['type']}`): {text(f.get('summary')) or '&nbsp;'}"
+            )
         out.append("")
     for a in s.get("aliases") or []:
         if public(a["name"]):

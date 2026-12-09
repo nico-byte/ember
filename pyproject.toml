@@ -1,22 +1,65 @@
 [project]
-name = "ember"
-version = "0.2.0"
-description = "A small PyTorch-style tensor library written in Mojo"
-readme = "README.md"
-requires-python = ">=3.12"
+name = "ember-mojo"
+version = "0.3.0"
+description = "Fast matrix products for NumPy, written in Mojo"
+readme = "python/README.md"
+requires-python = ">=3.10,<3.15"
 dependencies = [
+    # The Mojo compiler: the first import compiles the kernel for this CPU.
     "mojo==1.2.0",
     # `max.algorithm.parallelize` (moved out of the Mojo stdlib in 1.x).
     "max==26.7.0",
-    "numpy>=2.3.4",
+    "numpy>=1.26",
+]
+keywords = ["mojo", "matmul", "gemm", "numpy", "tensor"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
+
+[project.urls]
+Documentation = "https://nico-byte.github.io/ember/"
+Source = "https://github.com/nico-byte/ember"
+
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["python/ember"]
+exclude = ["__mojocache__"]
+
+# The wheel merges the Mojo library (ember/) and the Python files
+# (python/ember/) into one `ember` package, so Python code uses `import ember`.
+# `_ext.mojo` sits inside the library: the compiler finds `from ember import ...`
+# without an import path, and the importer's change check (a hash of all .mojo
+# files next to `_ext.mojo`) covers the library too.
+[tool.hatch.build.targets.wheel.force-include]
+"ember" = "ember"
+
+[tool.hatch.build.targets.sdist]
+include = ["/ember", "/python", "/README.md"]
+exclude = ["__mojocache__"]
+
+[tool.uv]
+# `uv sync` sets up the development environment only. The package is tested
+# from a built wheel (`make test-python`), because the wheel layout puts the
+# Mojo library next to the bindings.
+package = false
+
+[dependency-groups]
+dev = [
+    "ruff>=0.14.1",
+    "pytest>=8",
     "torch>=2.9.0",
     "matplotlib>=3.10.7",
     # Controls numpy's BLAS thread count in benchmark_matmul.mojo.
     "threadpoolctl>=3.5.0",
 ]
-
-[dependency-groups]
-dev = ["ruff>=0.14.1"]
 # Documentation site (MkDocs). Includes Mojo and max to build the snippets, but not torch,
 # so CI can build the docs with `uv sync --only-group docs`.
 docs = ["mojo==1.2.0", "max==26.7.0", "mkdocs-material>=9.6,<10"]
