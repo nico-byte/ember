@@ -11,3 +11,6 @@ main
 
 # Virtual environments
 .venv
+
+# Downloaded datasets
+data/

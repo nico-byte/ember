@@ -148,15 +148,25 @@ struct Tensor[dtype: DType](Copyable):
 
     @staticmethod
     def from_numpy(array: PythonObject) raises -> Self:
-        """Create a tensor from a NumPy ndarray (copies the data)."""
+        """Create a tensor from a NumPy ndarray (copies the data).
+
+        The array is converted to this tensor's dtype and C order first if
+        needed, then copied in one block.
+        """
+        var np = Python.import_module("numpy")
+        var src = np.ascontiguousarray(
+            array, dtype=np.dtype(String(Self.dtype))
+        )
         var shape = List[Int]()
-        for i in range(Int(py=array.ndim)):
-            shape.append(Int(py=array.shape[i]))
+        for i in range(Int(py=src.ndim)):
+            shape.append(Int(py=src.shape[i]))
 
         var tensor = Self(shape)
-        var flat = array.flatten()
-        for i in range(tensor.size):
-            tensor.data.unsafe_store(i, Scalar[Self.dtype](py=flat[i]))
+        unsafe_memcpy(
+            dest=tensor.data,
+            src=src.ctypes.data.unsafe_get_as_pointer[Self.dtype](),
+            count=tensor.size,
+        )
         return tensor^
 
     def fill(mut self, value: Scalar[Self.dtype]):
@@ -340,14 +350,66 @@ struct Tensor[dtype: DType](Copyable):
         src_strides[axis2] = self.layout.strides[axis1]
 
         var result = Self(new_shape)
+        if result.size == 0:
+            return result^
+        if rank == 2:
+            _transpose_2d(
+                result.data,
+                self.data,
+                new_shape[0],
+                new_shape[1],
+                src_strides[0],
+                src_strides[1],
+            )
+            return result^
+
+        # Walk the output in order, stepping the source offset like an
+        # odometer instead of recomputing it from the flat index.
+        var index = List[Int](length=rank, fill=0)
+        var src = 0
         for flat in range(result.size):
-            var rem = flat
-            var src = 0
-            for d in reversed(range(rank)):
-                src += (rem % new_shape[d]) * src_strides[d]
-                rem //= new_shape[d]
             result.data.unsafe_store(flat, self.data.unsafe_load(src))
+            var d = rank - 1
+            while d >= 0:
+                index[d] += 1
+                src += src_strides[d]
+                if index[d] < new_shape[d]:
+                    break
+                src -= index[d] * src_strides[d]
+                index[d] = 0
+                d -= 1
         return result^
+
+
+comptime _TRANSPOSE_TILE = 32
+
+
+def _transpose_2d[
+    dtype: DType
+](
+    dst: DataPointer[dtype],
+    src: DataPointer[dtype],
+    rows: Int,
+    cols: Int,
+    src_row_stride: Int,
+    src_col_stride: Int,
+):
+    """Write dst[i, j] = src[i * src_row_stride + j * src_col_stride].
+
+    `dst` is a contiguous rows x cols block. Works in square tiles so both the
+    reads and the writes stay within a few cache lines.
+    """
+    for i0 in range(0, rows, _TRANSPOSE_TILE):
+        var i_end = min(i0 + _TRANSPOSE_TILE, rows)
+        for j0 in range(0, cols, _TRANSPOSE_TILE):
+            var j_end = min(j0 + _TRANSPOSE_TILE, cols)
+            for i in range(i0, i_end):
+                var out_row = dst.unsafe_offset(i * cols)
+                var base = i * src_row_stride
+                for j in range(j0, j_end):
+                    out_row.unsafe_store(
+                        j, src.unsafe_load(base + j * src_col_stride)
+                    )
 
 
 # ===----------------------------------------------------------------------=== #

@@ -1,9 +1,9 @@
 # Ember Makefile
 
 MOJO := uv run mojo
-SOURCES := ember test main.mojo benchmark_matmul.mojo
+SOURCES := ember test examples main.mojo benchmark_matmul.mojo
 
-.PHONY: help test list-tests run bench format clean
+.PHONY: help test list-tests run bench mnist-data mnist format clean
 
 help:
 	@echo "Ember Build System"
@@ -13,6 +13,8 @@ help:
 	@echo "  list-tests  - List available test files"
 	@echo "  run         - Run main.mojo (matmul timings + Linear demo)"
 	@echo "  bench       - Run the GFLOP/s benchmark and plot it"
+	@echo "  mnist-data  - Download MNIST into data/mnist/"
+	@echo "  mnist       - Train the MNIST MLP example"
 	@echo "  format      - Format Mojo and Python sources"
 	@echo "  clean       - Clean build artifacts"
 
@@ -28,6 +30,12 @@ run:
 
 bench:
 	@$(MOJO) run -I . benchmark_matmul.mojo
+
+mnist-data:
+	@uv run python examples/mnist/download.py
+
+mnist:
+	@$(MOJO) run -I . examples/mnist/train.mojo
 
 format:
 	@$(MOJO) format $(SOURCES)

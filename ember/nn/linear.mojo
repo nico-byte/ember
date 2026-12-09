@@ -1,5 +1,7 @@
+from std.algorithm import vectorize
 from std.math import sqrt
 import std.random as random
+from std.sys import simd_width_of
 
 from ember.tensor import Tensor
 from ember.ops.matmul import matmul
@@ -11,6 +13,8 @@ struct Linear[dtype: DType](Writable):
     `weight` has shape [out_features, in_features] and `bias` has shape
     [1, out_features], matching `torch.nn.Linear`.
     """
+
+    comptime simd_width = simd_width_of[Self.dtype]()
 
     var in_features: Int
     var out_features: Int
@@ -35,9 +39,18 @@ struct Linear[dtype: DType](Writable):
         """Forward pass: [batch, in] -> [batch, out]."""
         var output = matmul(input, self.weight.T())
         if self.has_bias:
+            var cols = self.out_features
             for i in range(output.layout.shape[0]):
-                for j in range(self.out_features):
-                    output[i, j] = output[i, j] + self.bias[0, j]
+                var row = output.data.unsafe_offset(i * cols)
+
+                def add_bias[w: Int](j: Int) {imm self, imm row}:
+                    row.unsafe_store(
+                        j,
+                        row.unsafe_load[width=w](j)
+                        + self.bias.data.unsafe_load[width=w](j),
+                    )
+
+                vectorize[Self.simd_width](cols, add_bias)
         return output^
 
     def backward(
@@ -48,14 +61,72 @@ struct Linear[dtype: DType](Writable):
         """Gradients w.r.t. (input, weight, bias) for upstream `grad_output`."""
         # [batch, out] @ [out, in] -> [batch, in]
         var grad_input = matmul(grad_output, self.weight)
+        return (
+            grad_input^,
+            self._grad_weight(input, grad_output),
+            self._grad_bias(grad_output),
+        )
+
+    def backward_params(
+        self, input: Tensor[Self.dtype], grad_output: Tensor[Self.dtype]
+    ) raises -> Tuple[Tensor[Self.dtype], Tensor[Self.dtype]]:
+        """Gradients w.r.t. (weight, bias) only.
+
+        Use this for the first layer of a network, where the gradient w.r.t.
+        the input data is not needed; it saves one matmul.
+        """
+        return self._grad_weight(input, grad_output), self._grad_bias(
+            grad_output
+        )
+
+    def _grad_weight(
+        self, input: Tensor[Self.dtype], grad_output: Tensor[Self.dtype]
+    ) raises -> Tensor[Self.dtype]:
         # [out, batch] @ [batch, in] -> [out, in]
-        var grad_weight = matmul(grad_output.T(), input)
+        return matmul(grad_output.T(), input)
+
+    def _grad_bias(self, grad_output: Tensor[Self.dtype]) -> Tensor[Self.dtype]:
         # Sum over the batch dimension -> [1, out]
         var grad_bias = Tensor[Self.dtype](1, self.out_features)
+        var cols = self.out_features
         for i in range(grad_output.layout.shape[0]):
-            for j in range(self.out_features):
-                grad_bias[0, j] = grad_bias[0, j] + grad_output[i, j]
-        return grad_input^, grad_weight^, grad_bias^
+            var row = grad_output.data.unsafe_offset(i * cols)
+
+            def sum_rows[w: Int](j: Int) {mut grad_bias, imm row}:
+                grad_bias.data.unsafe_store(
+                    j,
+                    grad_bias.data.unsafe_load[width=w](j)
+                    + row.unsafe_load[width=w](j),
+                )
+
+            vectorize[Self.simd_width](cols, sum_rows)
+        return grad_bias^
+
+    def sgd_step(
+        mut self,
+        grad_weight: Tensor[Self.dtype],
+        grad_bias: Tensor[Self.dtype],
+        lr: Scalar[Self.dtype],
+    ):
+        """Plain gradient descent update: param -= lr * grad."""
+        _axpy(self.weight, grad_weight, -lr)
+        if self.has_bias:
+            _axpy(self.bias, grad_bias, -lr)
 
     def write_to(self, mut writer: Some[Writer]):
         writer.write("Linear(", self.in_features, ", ", self.out_features, ")")
+
+
+def _axpy[
+    dtype: DType
+](mut y: Tensor[dtype], x: Tensor[dtype], alpha: Scalar[dtype]):
+    """In place: y += alpha * x (same number of elements)."""
+    var yp = y.data
+    var xp = x.data
+
+    def body[w: Int](i: Int) {imm yp, imm xp, imm alpha}:
+        yp.unsafe_store(
+            i, xp.unsafe_load[width=w](i).fma(alpha, yp.unsafe_load[width=w](i))
+        )
+
+    vectorize[simd_width_of[dtype]()](y.size, body)
