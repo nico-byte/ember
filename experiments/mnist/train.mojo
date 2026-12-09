@@ -15,6 +15,7 @@ from std.time import perf_counter
 from ember import Tensor, relu, relu_backward
 from ember.interop import from_numpy
 from ember.nn import Linear, cross_entropy
+from ember.optim import sgd_step
 
 comptime F32 = DType.float32
 comptime DATA_DIR = "data/mnist/"
@@ -66,8 +67,10 @@ struct MLP:
         var g2 = self.fc2.backward(h, loss_grad[1])
         # The first layer needs no gradient w.r.t. the images.
         var g1 = self.fc1.backward_params(x, relu_backward(h, g2[0]))
-        self.fc2.sgd_step(g2[1], g2[2], LR)
-        self.fc1.sgd_step(g1[0], g1[1], LR)
+        sgd_step(self.fc2.weight, g2[1], LR)
+        sgd_step(self.fc2.bias, g2[2], LR)
+        sgd_step(self.fc1.weight, g1[0], LR)
+        sgd_step(self.fc1.bias, g1[1], LR)
         return loss_grad[0]
 
 

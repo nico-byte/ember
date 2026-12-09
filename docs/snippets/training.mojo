@@ -2,6 +2,7 @@
 # is experiments/mnist/train.mojo.
 from ember import Tensor, relu, relu_backward
 from ember.nn import Linear, cross_entropy
+from ember.optim import sgd_step
 
 comptime F32 = DType.float32
 comptime LR: Float32 = 0.1
@@ -34,8 +35,10 @@ struct MLP(Movable):
         var g2 = self.fc2.backward(h, loss_grad[1])
         var g1 = self.fc1.backward_params(x, relu_backward(h, g2[0]))
         # Update the parameters.
-        self.fc2.sgd_step(g2[1], g2[2], LR)
-        self.fc1.sgd_step(g1[0], g1[1], LR)
+        sgd_step(self.fc2.weight, g2[1], LR)
+        sgd_step(self.fc2.bias, g2[2], LR)
+        sgd_step(self.fc1.weight, g1[0], LR)
+        sgd_step(self.fc1.bias, g1[1], LR)
         return loss_grad[0]
 
     # --8<-- [end:step]

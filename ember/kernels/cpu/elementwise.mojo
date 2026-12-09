@@ -106,6 +106,30 @@ def binary_scalar[
     vectorize[simd_width_of[dtype]()](size, body)
 
 
+@always_inline
+def axpy[
+    dtype: DType, //
+](y: DataPointer[dtype], x: DataPointer[dtype], alpha: Scalar[dtype], size: Int):
+    """In place: y[i] += alpha * x[i] for `size` contiguous elements.
+
+    Parameters:
+        dtype: The element type.
+
+    Args:
+        y: The values to update.
+        x: The values to add, scaled by `alpha`.
+        alpha: The scale factor.
+        size: The number of elements.
+    """
+
+    def body[w: Int](i: Int) {imm y, imm x, imm alpha}:
+        y.unsafe_store(
+            i, x.unsafe_load[width=w](i).fma(alpha, y.unsafe_load[width=w](i))
+        )
+
+    vectorize[simd_width_of[dtype]()](size, body)
+
+
 # ===----------------------------------------------------------------------=== #
 # Arithmetic
 # ===----------------------------------------------------------------------=== #

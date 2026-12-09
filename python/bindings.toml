@@ -43,6 +43,10 @@ note = "A Python class that keeps its weights as NumPy arrays."
 status = "planned"
 note = "`ember.cross_entropy(logits, labels)` on NumPy arrays."
 
+["ember.optim.sgd_step"]
+status = "planned"
+note = "`ember.sgd_step(param, grad, lr)` that updates a NumPy array in place."
+
 ["ember.interop.from_numpy"]
 status = "skip"
 note = "Python has NumPy arrays already; the bindings take them directly."

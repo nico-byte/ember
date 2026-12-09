@@ -32,6 +32,9 @@ The functions return these values:
 | `layer.backward_params(input, grad_out)` | (d loss / d weight, d loss / d bias)            |
 | `relu_backward(output, grad_out)`     | d loss / d input of `relu`                         |
 
+`sgd_step(param, grad, lr)` from `ember.optim` then updates each parameter in place:
+`param -= lr * grad`. It raises an error if the two shapes differ.
+
 Each backward function needs a value from the forward pass. Thus `train_step` keeps `h`, the
 output of `relu`.
 

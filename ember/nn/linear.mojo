@@ -151,23 +151,6 @@ struct Linear[dtype: DType](Writable):
             vectorize[Self.simd_width](cols, sum_rows)
         return grad_bias^
 
-    def sgd_step(
-        mut self,
-        grad_weight: Tensor[Self.dtype],
-        grad_bias: Tensor[Self.dtype],
-        lr: Scalar[Self.dtype],
-    ):
-        """Plain gradient descent update: param -= lr * grad.
-
-        Args:
-            grad_weight: The gradient of the weight.
-            grad_bias: The gradient of the bias.
-            lr: The learning rate.
-        """
-        _axpy(self.weight, grad_weight, -lr)
-        if self.has_bias:
-            _axpy(self.bias, grad_bias, -lr)
-
     def write_to(self, mut writer: Some[Writer]):
         """Write the layer as text, e.g. `Linear(784, 128)`.
 
@@ -176,17 +159,3 @@ struct Linear[dtype: DType](Writable):
         """
         writer.write("Linear(", self.in_features, ", ", self.out_features, ")")
 
-
-def _axpy[
-    dtype: DType
-](mut y: Tensor[dtype], x: Tensor[dtype], alpha: Scalar[dtype]):
-    """In place: y += alpha * x (same number of elements)."""
-    var yp = y.data
-    var xp = x.data
-
-    def body[w: Int](i: Int) {imm yp, imm xp, imm alpha}:
-        yp.unsafe_store(
-            i, xp.unsafe_load[width=w](i).fma(alpha, yp.unsafe_load[width=w](i))
-        )
-
-    vectorize[simd_width_of[dtype]()](y.size, body)

@@ -4,6 +4,7 @@ from std.python import Python, PythonObject
 from ember import Tensor, relu, relu_backward
 from ember.interop import from_numpy, numpy_view
 from ember.nn import Linear, cross_entropy
+from ember.optim import sgd_step
 from test.utils.test_results import TensorTestResults
 
 comptime F32 = DType.float32
@@ -103,7 +104,8 @@ def check_mlp_against_autograd(mut results: TensorTestResults) raises:
 
     # One SGD step: w <- w - lr * grad.
     var lr: Float32 = 0.1
-    fc1.sgd_step(g1[1], g1[2], lr)
+    sgd_step(fc1.weight, g1[1], lr)
+    sgd_step(fc1.bias, g1[2], lr)
     _check(
         results,
         "sgd_step weight",
@@ -217,6 +219,18 @@ def check_cross_entropy_errors(mut results: TensorTestResults) raises:
     results.assert_close(Float64(raised), 1, "label out of range raises")
 
 
+def check_sgd_shape_error(mut results: TensorTestResults) raises:
+    """sgd_step raises when the gradient has another shape."""
+    print("\nTest: sgd_step rejects a wrong gradient shape")
+    var param = Tensor[F32](2, 3)
+    var raised = False
+    try:
+        sgd_step(param, Tensor[F32](3, 2), 0.1)
+    except:
+        raised = True
+    results.assert_close(Float64(raised), 1, "shape mismatch raises")
+
+
 def nn_test() raises:
     var results = TensorTestResults()
     check_mlp_against_autograd(results)
@@ -226,6 +240,7 @@ def nn_test() raises:
     check_transpose(results)
     check_backward_params(results)
     check_cross_entropy_errors(results)
+    check_sgd_shape_error(results)
     results.print_summary()
     if results.failed > 0:
         raise Error(String(results.failed) + " nn checks failed")

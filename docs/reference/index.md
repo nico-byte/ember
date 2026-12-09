@@ -10,10 +10,11 @@ To change a page, change the docstring.
 | [`ember.interop`](interop.md) | `from_numpy`, `numpy_view`: tensors from NumPy arrays.        |
 | [`ember.ops`](ops.md)        | `matmul`, `matmul_nt`, `matmul_into`, `matmul_nt_into`, `relu`, `relu_backward`. |
 | [`ember.nn`](nn.md)          | `Linear`, `cross_entropy`.                                     |
+| [`ember.optim`](optim.md)    | `sgd_step`: the plain gradient-descent update.                 |
 
 The package `ember` exports the most used names. You can write
 `from ember import Tensor, matmul, matmul_nt, relu, relu_backward`. Layers and losses
-come from `ember.nn`.
+come from `ember.nn`, the optimizer from `ember.optim`.
 
 Names that start with an underscore are internal. They are not on these pages, and they can
 change at any time. The same holds for the package `ember.kernels`, which has the compute
