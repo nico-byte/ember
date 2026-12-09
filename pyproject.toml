@@ -17,3 +17,6 @@ dependencies = [
 
 [dependency-groups]
 dev = ["ruff>=0.14.1"]
+# Documentation site (MkDocs). Includes Mojo and max to build the snippets, but not torch,
+# so CI can build the docs with `uv sync --only-group docs`.
+docs = ["mojo==1.2.0", "max==26.7.0", "mkdocs-material>=9.6,<10"]

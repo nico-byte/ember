@@ -1,0 +1,86 @@
+# How the matmul works
+
+The 2D kernel in
+[`ember/ops/matmul.mojo`](https://github.com/nico-byte/mojo-torch/blob/master/ember/ops/matmul.mojo)
+follows the BLIS design [^blis] [^goto]. It started from
+[YichengDWu/matmul.mojo](https://github.com/YichengDWu/matmul.mojo). Batched and 1D products
+call the same 2D kernel for each matrix.
+
+## The loops
+
+C = A B, with A of shape [M, K] and B of shape [K, N]. The kernel divides the work in five
+loops:
+
+```text
+for each column block of C, width nc          (one block for each worker)
+  for each K block, depth kc
+    pack B[kc, nc] into nr-column panels      (B panels stay in L1)
+    for each row block of C, height mc
+      pack A[mc, kc] into mr-row panels       (A block stays in L2)
+      for each nr-column panel of B           (macro kernel)
+        for each mr-row panel of A
+          C[mr, nr] += A_panel @ B_panel      (micro kernel, in registers)
+```
+
+## The micro kernel
+
+The micro kernel calculates one tile of C with `mr x nr` elements. It keeps the full tile in
+vector registers while it goes through K. For each step of K, it:
+
+1. loads `nr / w` vectors from the B panel (`w` is the SIMD width),
+2. broadcasts one value of A for each of the `mr` rows,
+3. does `mr * nr / w` fused multiply-adds.
+
+`matmul_params` calculates the tile from the SIMD width and the number of vector registers. On
+AVX-512 (32 registers of 16 float32 values), the tile is 5 x 80. The 25 accumulators use 25
+registers, and the B vectors and the A value use the rest.
+
+## Packing
+
+The kernel copies blocks of A and B into buffers before it uses them. This is "packing".
+
+- **A** goes into row-major panels of `mr` rows. Each panel row is a plain copy of a row of A.
+- **B** goes into panels of `nr` columns. Within a panel, the `nr` values of one row of B are
+  next to each other.
+
+After packing, the micro kernel reads both operands in order, with no stride, from memory
+that is in the cache.
+
+For `matmul_nt`, the stored matrix is B transposed. The packing reads `w x w` tiles from it,
+transposes each tile in registers with `log2(w)` rounds of interleave operations, and writes
+the rows of the panel. Thus `a @ b.T` costs the same as `a @ b`.
+
+## Block sizes from the cache
+
+The block depth `kc` and the row block `mc` come from the analytical model of Low et al.
+[^low]. The model uses the size and the associativity of the L1d and L2 caches:
+
+- **kc**: one packed B panel (`kc x nr`) stays in L1 while the A panels go through it. It
+  uses all ways of L1 but the ways that the streaming A panel needs.
+- **mc**: the packed A block (`mc x kc`) stays in L2. It uses the ways that the B panel and
+  the C tile do not need.
+
+`cache_block_sizes` reads the cache sizes from Linux `sysconf` when the program starts. When
+they are not known, for example on macOS, it uses a 32 KiB 8-way L1d and a 512 KiB 8-way L2.
+
+## Threads
+
+- **One parallel region for each matmul.** The kernel divides C into a grid of blocks, one for
+  each worker. Each worker has its own packing buffers. There is no synchronization during
+  the product.
+- **The grid shape.** The grid first makes as many workers busy as possible. Then it makes
+  the blocks as near to square as possible, counted in whole `mr` and `nr` panels. Square
+  blocks pack the smallest total area of A and B.
+- **The worker count depends on the size.** It costs time to wake the threads: about 40 us for
+  2 workers and 75 us for 8 workers. A 64 x 64 product takes about 3 us on the calling
+  thread. The kernel estimates the time for 1, 2, 4, ... workers and uses the fastest. Large
+  products use one worker for each logical CPU.
+
+## No zero-fill
+
+The first K block writes C, and the next K blocks add to it. Thus the output does not need
+zeros first, and `matmul` allocates it with `Tensor.uninitialized`.
+
+[^blis]: F. G. Van Zee and R. A. van de Geijn, "BLIS: A Framework for Rapidly Instantiating BLAS Functionality", ACM TOMS 41(3), 2015.
+[^goto]: K. Goto and R. A. van de Geijn, "Anatomy of High-Performance Matrix Multiplication", ACM TOMS 34(3), 2008.
+[^low]: T. M. Low, F. D. Igual, T. M. Smith and E. S. Quintana-Orti, "Analytical Modeling Is Enough for High-Performance BLIS", ACM TOMS 43(2), 2016.

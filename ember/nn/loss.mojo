@@ -1,3 +1,6 @@
+"""Loss functions that return the loss and its gradient.
+"""
+
 from std.math import exp, log
 
 from ember.tensor import Tensor
@@ -16,8 +19,15 @@ def cross_entropy[
         logits: Unnormalized scores, shape [batch, classes].
         labels: Class index per row, each in [0, classes).
 
+    Parameters:
+        dtype: The element type.
+
     Returns:
         The mean loss and d(loss)/d(logits), shape [batch, classes].
+
+    Raises:
+        An error if `logits` is not 2D, the label count does not match the
+        rows, or a label is out of range.
     """
     if logits.rank() != 2:
         raise Error("cross_entropy: logits must be 2D [batch, classes]")

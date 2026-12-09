@@ -1,0 +1,373 @@
+# Autograd: a tape of nodes, run in reverse
+
+!!! info "Status: design proposal"
+    A small Mojo 1.2 program showed that a node can store and call a function pointer. Ember
+    does not contain any other part of this design yet. The [roadmap](roadmap.md) gives the
+    stages.
+
+The forward pass records each operation as a small node on a flat tape. Each node holds a
+pointer to its own backward function. The `backward()` function runs the nodes in reverse
+order. Each node uses the gradient of its output to calculate the gradients of its inputs.
+
+The core does not know any specific operation. Thus you can add new layers, activations and
+losses in their own files.
+
+## The backward pass on the SD19 network
+
+The network is the 16384-1024-10 MLP of the [SD19 experiment](../experiments/sd19.md). Each
+batch has 128 images. Black arrows show the forward pass. Teal arrows show gradients. Click
+**Next node** to see what each backward function calculates.
+
+<div class="ember-figure" id="ember-graph">
+<div class="ember-scroll">
+<svg viewBox="0 0 1180 330" role="img" aria-label="Computation graph of the two-layer network. The input x goes through linear, relu, linear and cross-entropy to the loss. Gradients go back from the loss to the weights and biases, but not to the input.">
+<defs>
+<marker id="af" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="ah-ink"/></marker>
+<marker id="ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="ah-teal"/></marker>
+</defs>
+<rect class="par" id="pW1" x="150" y="28" width="80" height="54"/>
+<text class="t1" x="190" y="52" text-anchor="middle">fc1.W</text><text class="t2" x="190" y="71" text-anchor="middle">1024×16384</text>
+<rect class="par" id="pb1" x="244" y="28" width="68" height="54"/>
+<text class="t1" x="278" y="52" text-anchor="middle">fc1.b</text><text class="t2" x="278" y="71" text-anchor="middle">1024</text>
+<rect class="par" id="pW2" x="676" y="28" width="80" height="54"/>
+<text class="t1" x="716" y="52" text-anchor="middle">fc2.W</text><text class="t2" x="716" y="71" text-anchor="middle">10×1024</text>
+<rect class="par" id="pb2" x="770" y="28" width="68" height="54"/>
+<text class="t1" x="804" y="52" text-anchor="middle">fc2.b</text><text class="t2" x="804" y="71" text-anchor="middle">10</text>
+<text class="t1" x="985" y="52" text-anchor="middle">labels</text><text class="t2" x="985" y="71" text-anchor="middle">128 ints</text>
+<path class="fw" d="M186 82V148" marker-end="url(#af)"/><path class="fw" d="M274 82V148" marker-end="url(#af)"/>
+<path class="fw" d="M712 82V148" marker-end="url(#af)"/><path class="fw" d="M800 82V148" marker-end="url(#af)"/>
+<path class="fw" d="M985 80V148" marker-end="url(#af)"/>
+<g data-s="5"><path class="bw" d="M198 148V86" marker-end="url(#ab)"/><path class="bw" d="M286 148V86" marker-end="url(#ab)"/><text class="gl" x="206" y="122">dW</text><text class="gl" x="294" y="122">db</text></g>
+<g data-s="3"><path class="bw" d="M724 148V86" marker-end="url(#ab)"/><path class="bw" d="M812 148V86" marker-end="url(#ab)"/><text class="gl" x="732" y="122">dW</text><text class="gl" x="820" y="122">db</text></g>
+<rect class="box" id="vx" x="16" y="150" width="104" height="60"/>
+<text class="t1" x="68" y="176" text-anchor="middle">x</text><text class="t2" x="68" y="196" text-anchor="middle">128×16384</text>
+<rect class="op" id="n0" x="150" y="150" width="170" height="60"/>
+<text class="t1" x="235" y="176" text-anchor="middle">#0 linear</text><text class="t2" x="235" y="196" text-anchor="middle">matmul_nt + bias</text>
+<rect class="box" id="va1" x="350" y="150" width="84" height="60"/>
+<text class="t1" x="392" y="176" text-anchor="middle">a1</text><text class="t2" x="392" y="196" text-anchor="middle">128×1024</text>
+<rect class="op" id="n1" x="464" y="150" width="88" height="60"/>
+<text class="t1" x="508" y="176" text-anchor="middle">#1 relu</text><text class="t2" x="508" y="196" text-anchor="middle">max(0, a)</text>
+<rect class="box" id="vh" x="582" y="150" width="84" height="60"/>
+<text class="t1" x="624" y="176" text-anchor="middle">h</text><text class="t2" x="624" y="196" text-anchor="middle">128×1024</text>
+<rect class="op" id="n2" x="676" y="150" width="170" height="60"/>
+<text class="t1" x="761" y="176" text-anchor="middle">#2 linear</text><text class="t2" x="761" y="196" text-anchor="middle">matmul_nt + bias</text>
+<rect class="box" id="vz" x="868" y="150" width="70" height="60"/>
+<text class="t1" x="903" y="176" text-anchor="middle">z</text><text class="t2" x="903" y="196" text-anchor="middle">128×10</text>
+<rect class="op" id="n3" x="958" y="150" width="120" height="60"/>
+<text class="t1" x="1018" y="176" text-anchor="middle">#3 cross</text><text class="t2" x="1018" y="196" text-anchor="middle">entropy</text>
+<rect class="box" id="vl" x="1098" y="150" width="70" height="60"/>
+<text class="t1" x="1133" y="176" text-anchor="middle">loss</text><text class="t2" x="1133" y="196" text-anchor="middle">scalar</text>
+<path class="fw" d="M120 166H148" marker-end="url(#af)"/><path class="fw" d="M320 166H348" marker-end="url(#af)"/>
+<path class="fw" d="M434 166H462" marker-end="url(#af)"/><path class="fw" d="M552 166H580" marker-end="url(#af)"/>
+<path class="fw" d="M666 166H674" marker-end="url(#af)"/><path class="fw" d="M846 166H866" marker-end="url(#af)"/>
+<path class="fw" d="M938 166H956" marker-end="url(#af)"/><path class="fw" d="M1078 166H1096" marker-end="url(#af)"/>
+<g data-s="1"><text class="gl" x="1133" y="246" text-anchor="middle">dL/dL = 1</text></g>
+<g data-s="2"><path class="bw" d="M1096 198H1080"/><path class="bw" d="M958 230V260H903V214" marker-end="url(#ab)"/><text class="gl" x="930" y="280" text-anchor="middle">dz</text></g>
+<g data-s="3"><path class="bw" d="M761 212V260H624V214" marker-end="url(#ab)"/><text class="gl" x="692" y="280" text-anchor="middle">dh</text></g>
+<g data-s="4"><path class="bw" d="M508 212V260H392V214" marker-end="url(#ab)"/><text class="gl" x="450" y="280" text-anchor="middle">da1</text></g>
+<g data-s="5"><path class="bw" d="M235 212V260H90" stroke-dasharray="2 5"/><text class="gl" x="150" y="282" text-anchor="middle">no dx</text><text class="t2" x="150" y="300" text-anchor="middle">x needs no gradient</text></g>
+<g data-s="6"><text class="gl" x="494" y="20" text-anchor="middle">optimizer: W ← W − lr · dW for each parameter</text></g>
+</svg>
+</div>
+<div class="ember-controls">
+<button id="ember-prev" type="button">Back</button>
+<button id="ember-next" type="button">Next node</button>
+<button id="ember-reset" type="button">Reset</button>
+<span class="ember-step-label" id="ember-count"></span>
+</div>
+<div class="ember-say" id="ember-say" aria-live="polite"></div>
+<table class="ember-tape" id="ember-tape">
+<thead><tr><th>Node</th><th>Operation</th><th>Keeps for backward</th><th>Calculates</th></tr></thead>
+<tbody>
+<tr><td>#0</td><td>linear</td><td>x, fc1.W</td><td>dW1, db1</td></tr>
+<tr><td>#1</td><td>relu</td><td>mask a1 &gt; 0</td><td>da1</td></tr>
+<tr><td>#2</td><td>linear</td><td>h, fc2.W</td><td>dh, dW2, db2</td></tr>
+<tr><td>#3</td><td>cross_entropy</td><td>softmax(z), labels</td><td>dz</td></tr>
+</tbody>
+</table>
+</div>
+
+The forward pass runs nodes #0 to #3. The backward pass runs #3 to #0. The recording order
+is already a correct topological order. Thus the backward pass does not need to search the
+graph.
+
+## Theory
+
+Backpropagation applies the chain rule in reverse over a recorded program.
+
+### The computation graph
+
+A model is a composition of simple operations. Write down the operations in the order that
+they ran. The result is a directed acyclic graph. In this graph, the operations are nodes and
+the values are edges. This list form has the name Wengert list
+([Wengert, 1964](../bibliography.md#wengert-1964)). A tape stores this list.
+
+### Forward mode and reverse mode
+
+You can apply the chain rule in two directions. Forward mode calculates a derivative together
+with each value. One forward-mode pass gives the derivative with respect to one input.
+
+Reverse mode first runs the program. Then one backward pass moves the derivative of one output
+back to all inputs ([Linnainmaa, 1976](../bibliography.md#linnainmaa-1976)).
+[Rumelhart, Hinton and Williams (1986)](../bibliography.md#rumelhart-1986) made this method
+popular for neural networks.
+
+Training needs the gradient of one scalar loss with respect to all parameters. The SD19
+network has 16,788,490 parameters. Thus forward mode would need 16.8 million passes for each
+step. Reverse mode needs one pass.
+
+The backward pass costs a small constant multiple of the forward pass. Sources usually give a
+limit of 3 to 5 times. This is the cheap-gradient principle
+([Baur and Strassen, 1983](../bibliography.md#baur-1983);
+[Griewank and Walther, 2008](../bibliography.md#griewank-2008)).
+
+### Vector-Jacobian products, not Jacobians
+
+Each operation must answer one question. Given the gradient *v* of the loss with respect to
+its output, what is the gradient with respect to its inputs? The answer is *v*ᵀ*J*, a
+vector-Jacobian product (VJP).
+
+The backward pass never makes the full Jacobian *J*. For the first linear layer, *J* would
+have 128·1024 × 1024·16384 ≈ 2.2·10¹² entries. Its VJP is only two matmuls.
+
+### Three rules make the method correct for all graphs
+
+1. **Order.** A node must run after all nodes that use its output. The inputs of an operation
+   exist before the operation. Thus the recording order is a topological order, and the
+   reverse of the tape is a correct order.
+2. **Accumulation.** If two operations use one value, the gradients of that value add
+   together (the multivariate chain rule). Thus the backward pass adds to gradient buffers and
+   does not overwrite them. Shared weights and residual connections need this rule.
+3. **Broadcasting.** The forward pass can broadcast a value, for example a bias that it adds
+   to each row. Then the backward pass sums the gradient of that value over the broadcast
+   dimensions.
+
+### Memory is the cost
+
+The backward pass needs some intermediate values from the forward pass. A matmul needs its
+inputs, ReLU needs a mask, and softmax needs its output. These values are the activation
+memory, which increases with network depth.
+
+Checkpointing uses recalculation to decrease this memory. It keeps about √n checkpoints and
+calculates the other values again. The cost is about one extra forward pass
+([Chen et al., 2016](../bibliography.md#chen-2016)). The revolve algorithm gives the optimal
+schedule ([Griewank and Walther, 2000](../bibliography.md#griewank-2000)).
+
+For this network the activations are small. For each batch, x is 8.4 MB and h is 0.5 MB. The
+67 MB weight gradient is the largest buffer.
+
+### Backward rules for the first operations
+
+| Operation               | Forward                         | Backward (VJP)                                      | Keeps      | Ember kernel                       |
+| ----------------------- | ------------------------------- | --------------------------------------------------- | ---------- | ---------------------------------- |
+| linear                  | `y = x Wᵀ + b`                  | `dx = dy W`, `dW = dyᵀ x`, `db = Σrows dy`          | x, W       | matmul_nt, matmul, matmul_tn (new) |
+| relu                    | `y = max(0, x)`                 | `dx = dy ⊙ [x > 0]`                                 | mask or y  | elementwise                        |
+| sigmoid                 | `s = 1 / (1 + e⁻ˣ)`             | `dx = dy ⊙ s(1 − s)`                                | s          | elementwise                        |
+| tanh                    | `t = tanh x`                    | `dx = dy ⊙ (1 − t²)`                                | t          | elementwise                        |
+| add (broadcast)         | `y = a + b`                     | `da = dy`, `db = Σbroadcast dy`                     | shapes     | reduction                          |
+| mul                     | `y = a ⊙ b`                     | `da = dy ⊙ b`, `db = dy ⊙ a`                        | a, b       | elementwise                        |
+| softmax + cross-entropy | `L = −mean log softmax(z)[y]`   | `dz = (softmax(z) − onehot(y)) / B`                 | softmax(z) | fused, exists now                  |
+| mse                     | `L = mean (ŷ − y)²`             | `dŷ = 2(ŷ − y) / N`                                 | ŷ − y      | elementwise                        |
+
+## How PyTorch does it
+
+PyTorch makes a linked graph while the code runs
+([Paszke et al., 2017](../bibliography.md#paszke-2017);
+[PyTorch source](../bibliography.md#pytorch-src)).
+
+- **Recording.** Each operation on a tensor that requires gradients makes a C++ `Node`, for
+  example `AddmmBackward0` for a linear layer. The output tensor points to this node through
+  `grad_fn`. The node points to the nodes of its inputs through `next_functions`. Each
+  parameter has an `AccumulateGrad` node, which writes into `.grad`.
+- **Saved tensors.** PyTorch keeps the inputs that the backward pass needs as
+  `SavedVariable` objects. Each tensor has a version counter. If code changes a saved tensor
+  in place, PyTorch raises an error. Without this check, the gradient could be wrong without a
+  warning.
+- **The engine.** `backward()` first counts the dependencies of each node, starting from the
+  loss. Then it runs the nodes from a ready queue, in the order of their creation sequence
+  numbers. CPU work runs on the thread that calls `backward()`. Each accelerator has its own
+  worker thread.
+- **Lifetime.** PyTorch frees the graph after the backward pass, unless you set
+  `retain_graph=True`. With `create_graph=True`, PyTorch also records the backward pass. This
+  gives higher-order derivatives.
+- **No recording.** `torch.no_grad()` and `inference_mode()` stop the recording. Hooks can
+  read or change gradients on tensors and modules.
+- **Compilation.** `torch.compile` uses AOTAutograd to trace the forward pass and the backward
+  pass together into one static graph. AOTAutograd decides which activations to keep and which
+  to calculate again. Then Inductor fuses operations in both graphs.
+
+<figure class="ember-figure">
+<div class="ember-scroll">
+<svg viewBox="0 0 560 330" role="img" aria-label="PyTorch stores the graph as heap nodes that pointers connect, starting from each tensor. Ember stores the graph as a flat array of nodes that identify values by integer id." style="min-width:480px">
+<defs><marker id="ak" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="ah-ink"/></marker></defs>
+<text class="t1" x="10" y="22">PyTorch: linked nodes on the heap</text>
+<rect class="box" x="10" y="40" width="96" height="40"/><text class="t2" x="58" y="65" text-anchor="middle">loss tensor</text>
+<rect class="op" x="140" y="40" width="130" height="40"/><text class="t2" x="205" y="65" text-anchor="middle">NllLossBackward0</text>
+<rect class="op" x="140" y="110" width="130" height="40"/><text class="t2" x="205" y="135" text-anchor="middle">AddmmBackward0</text>
+<rect class="op" x="140" y="180" width="130" height="40"/><text class="t2" x="205" y="205" text-anchor="middle">ReluBackward0</text>
+<rect class="op" x="300" y="110" width="120" height="40"/><text class="t2" x="360" y="135" text-anchor="middle">AccumulateGrad</text>
+<path class="fw" d="M106 60H138" marker-end="url(#ak)"/><path class="fw" d="M205 80V108" marker-end="url(#ak)"/>
+<path class="fw" d="M205 150V178" marker-end="url(#ak)"/><path class="fw" d="M270 130H298" marker-end="url(#ak)"/>
+<text class="t2" x="112" y="52">grad_fn</text><text class="t2" x="212" y="98">next_functions</text>
+<text class="t1" x="10" y="262">Ember: one array, values by id</text>
+<rect class="op" x="10" y="276" width="120" height="40"/><text class="t2" x="70" y="301" text-anchor="middle">#0 linear</text>
+<rect class="op" x="140" y="276" width="120" height="40"/><text class="t2" x="200" y="301" text-anchor="middle">#1 relu</text>
+<rect class="op" x="270" y="276" width="120" height="40"/><text class="t2" x="330" y="301" text-anchor="middle">#2 linear</text>
+<rect class="op" x="400" y="276" width="150" height="40"/><text class="t2" x="475" y="301" text-anchor="middle">#3 cross_entropy</text>
+</svg>
+</div>
+<figcaption>This is the important difference for Mojo. PyTorch stores its graph as objects with virtual <code>apply()</code> methods, and pointers connect the objects. Ember stores one contiguous list. Each entry identifies its inputs by integer id and holds a plain function pointer. This design needs no reference counting and no trait objects.</figcaption>
+</figure>
+
+## Ember design
+
+A small core that knows no operations. All code above the core uses two calls. The forward
+function calls `tape.record(...)`. The backward function calls `tape.accumulate(...)`. A new
+feature never changes the core.
+
+<div class="ember-layers" markdown>
+<div><b>Training tools</b> Optimizers (SGD, momentum, Adam) that update the parameter list of a model. Learning-rate schedules. Gradient tests against torch.autograd.</div>
+<div><b>Modules</b> Linear, Sequential, activations as modules, and later Conv2d and LayerNorm. Modules contain only operations. Each module gives a list of its parameters.</div>
+<div><b>Operations</b> One file for each operation. Its forward function calculates and records. Its backward function accumulates. First set: linear, relu, add, mul, sigmoid, tanh, softmax_cross_entropy, mse, sum, mean, reshape.</div>
+<div class="core"><b>Tape core</b> Value storage by id, parameter leaves, gradient buffers, needs_grad flags, the node list, the backward pass, buffer reuse between steps, summary and Graphviz output.</div>
+<div><b>Kernels</b> Tensor, matmul (NN, NT, TN, and addition into C), elementwise operations and reductions on all cores. Kernels contain no autograd logic.</div>
+</div>
+
+### Rules that the core enforces
+
+1. A recorded value does not change until the step ends. The optimizer runs after
+   `backward()`.
+2. Parameters are leaf values that share memory with the module. Their gradients accumulate
+   directly in `param.grad`.
+3. The `needs_grad` flag propagates from the parameters. If the output of a node needs no
+   gradient, the node keeps no tensors and the backward pass skips it. Thus `dx` for the
+   input disappears without a special case.
+4. Each operation has a test that compares its gradients with `torch.autograd`.
+
+### The core types
+
+```mojo
+comptime BackwardFn = def(mut Tape, Int) raises thin -> None
+
+struct Node(Copyable, Movable):
+    var name: String          # "linear", for summaries and graphs
+    var inputs: List[Int]     # value ids
+    var output: Int
+    var saved: List[Int]      # value ids that backward needs
+    var attrs: List[Float64]  # scalars, e.g. a leaky-ReLU slope
+    var backward: BackwardFn  # plain function pointer
+
+struct Tape:
+    var values: List[Tensor[F32]]  # storage; a value is an index
+    var grads: List[Tensor[F32]]   # made on first use
+    var needs_grad: List[Bool]
+    var nodes: List[Node]
+
+    def backward(mut self, loss: Int) raises:
+        self.seed(loss)            # dL/dL = 1
+        for i in reversed(range(len(self.nodes))):
+            if self.has_grad(self.nodes[i].output):
+                var f = self.nodes[i].backward
+                f(self, i)
+```
+
+### To add an activation, write one file
+
+```mojo
+# ember/autograd/ops/gelu.mojo
+def gelu(mut tape: Tape, x: Int) raises -> Int:
+    var y = tape.value(gelu_kernel(tape[x]), needs_grad=tape.needs(x))
+    tape.record("gelu", inputs=[x], output=y, saved=[x],
+                backward=gelu_backward)
+    return y
+
+def gelu_backward(mut tape: Tape, i: Int) raises:
+    ref n = tape.nodes[i]
+    tape.accumulate(n.inputs[0],
+        gelu_grad_kernel(tape[n.saved[0]], tape.grad(n.output)))
+```
+
+### Usage
+
+```mojo
+struct MLP(Module):
+    var fc1: Linear
+    var fc2: Linear
+
+    def forward(self, mut tape: Tape, x: Int) raises -> Int:
+        var h = relu(tape, self.fc1.forward(tape, x))
+        return self.fc2.forward(tape, h)
+
+var tape = Tape()
+var opt = SGD(model.parameters(), lr=0.01)
+for step in range(steps):
+    tape.reset()                   # keeps buffers for the next step
+    var x = tape.input(batch_x)    # needs_grad = False
+    var loss = cross_entropy(tape, model.forward(tape, x), labels)
+    tape.backward(loss)
+    opt.step()
+    opt.zero_grad()
+```
+
+### Show the graph
+
+`tape.summary()` prints one row for each node, with shapes and kept tensors. This is the
+planned output for the SD19 network:
+
+```text
+#  op             inputs              output          keeps
+0  linear         x, fc1.W, fc1.b     a1 [128,1024]   x, fc1.W
+1  relu           a1                  h  [128,1024]   a1 > 0
+2  linear         h, fc2.W, fc2.b     z  [128,10]     h, fc2.W
+3  cross_entropy  z, labels           loss []         softmax(z)
+parameters 16,788,490 · kept 9.1 MB · grads 67.2 MB
+```
+
+`tape.write_dot(path)` writes a Graphviz file. Graphviz draws it like the figure at the top of
+this page, for any model.
+
+### How Mojo affects the design
+
+- Mojo 1.2 can store and call `thin` function pointers. A test program confirmed this. Mojo
+  has no trait objects. Thus Ember uses function pointers, not an `Op` interface.
+- Module and Optimizer are traits with static dispatch. Without trait objects, a Sequential
+  of different layer types is difficult. Thus models start as plain structs with a `forward`
+  function, as in the example.
+- Values use integer ids, not references. Thus the graph needs no lifetimes and no reference
+  counting.
+
+### Extension points
+
+| To add             | Write                                                                                          |
+| ------------------ | ---------------------------------------------------------------------------------------------- |
+| A new operation    | One file: a forward function that records, a backward function that accumulates, and a gradient test. |
+| A new layer        | A Module struct that uses operations and gives a list of its parameters.                       |
+| A new loss         | An operation with a scalar output. Use a fused form where it is faster.                        |
+| A new optimizer    | A struct with `step()`. It updates the parameters and keeps its own state, for example the Adam moments. |
+
+## Ember tape and PyTorch eager autograd
+
+| Item                       | PyTorch                                                        | Ember tape                                                            |
+| -------------------------- | -------------------------------------------------------------- | --------------------------------------------------------------------- |
+| When the graph is made     | While the code runs (define-by-run)                            | The same. Normal control flow works.                                  |
+| Graph storage              | Heap nodes, connected by pointers, with reference counts       | One array of nodes. Nodes identify values by id.                      |
+| Backward dispatch          | A virtual `apply()` for each node class                        | A function pointer in each node                                       |
+| Execution order            | Dependency counts and a ready queue                            | Reverse recording order                                               |
+| Memory between steps       | An allocator cache. PyTorch makes and frees the graph at each step. | A tape reset keeps value and gradient buffers for the next step. |
+| Skipped gradients          | requires_grad propagation                                      | needs_grad propagation, the same method                               |
+| In-place safety            | Version counters raise an error                                | Rule: a recorded value does not change until the step ends            |
+| Higher-order derivatives   | Yes, with `create_graph`                                       | Not planned                                                           |
+| Hooks                      | Tensor hooks and module hooks                                  | Later, as an optional callback for each node                          |
+| Fusion and memory planning | Through `torch.compile` and AOTAutograd                        | Fused operations, written by hand. Buffer reuse works because the shapes do not change. |
+| Devices                    | CPU and accelerators, one thread for each device               | CPU                                                                   |
+
+The two systems use the same algorithm. The tape does not support higher-order derivatives or
+in-place changes. In exchange, it does no allocation for each operation, and its backward pass
+needs no scheduling.
+
+## Sources
+
+This design combines the sources in the [bibliography](../bibliography.md#automatic-differentiation).
+It does not copy one of them. The tape as an array of nodes that identify their parents by
+index is also in [Rufflewind's tutorial](../bibliography.md#rufflewind-2016). The Mojo-specific
+choices (stored `thin` function pointers, the five layers) are Ember's own.

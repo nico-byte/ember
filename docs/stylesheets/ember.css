@@ -1,0 +1,149 @@
+/* Ember colours: the teal of the autograd design page. */
+:root,
+[data-md-color-scheme="default"] {
+  --md-primary-fg-color: #0b5d63;
+  --md-primary-fg-color--light: #2b7a80;
+  --md-primary-fg-color--dark: #08454a;
+  --md-accent-fg-color: #b4532a;
+}
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #0e6b72;
+  --md-accent-fg-color: #e08a5f;
+  --md-typeset-a-color: #5fb3b9;
+}
+
+/* Numbers in tables line up. */
+.md-typeset table:not([class]) td {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Interactive figures (autograd stepper). */
+.ember-figure {
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 6px;
+  padding: 0.8rem;
+  margin: 1.2em 0;
+}
+.ember-figure svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+.ember-figure figcaption {
+  font-size: 0.7rem;
+  color: var(--md-default-fg-color--light);
+  margin-top: 0.4rem;
+}
+.ember-controls {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 0.6rem 0;
+}
+.ember-controls button {
+  font: inherit;
+  font-size: 0.7rem;
+  padding: 0.25rem 0.7rem;
+  border: 1px solid var(--md-primary-fg-color);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--md-primary-fg-color);
+  cursor: pointer;
+}
+.ember-controls button:hover:not(:disabled) {
+  background: var(--md-primary-fg-color);
+  color: var(--md-primary-bg-color);
+}
+.ember-controls button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.ember-controls .ember-step-label {
+  font-size: 0.7rem;
+  color: var(--md-default-fg-color--light);
+}
+.ember-tape tr.ember-active td {
+  background: color-mix(in srgb, var(--md-primary-fg-color) 14%, transparent);
+}
+.ember-tape tr.ember-done td {
+  color: var(--md-default-fg-color--light);
+}
+
+/* SVG figures: the classes of the autograd design page. */
+.ember-figure {
+  --ink: var(--md-default-fg-color);
+  --mute: var(--md-default-fg-color--light);
+  --teal: var(--md-primary-fg-color);
+  --bg: var(--md-default-bg-color);
+  --panel: var(--md-code-bg-color);
+  --wash: color-mix(in srgb, var(--md-primary-fg-color) 14%, var(--md-default-bg-color));
+}
+[data-md-color-scheme="slate"] .ember-figure {
+  --teal: #5cc0b8;
+}
+.ember-scroll {
+  overflow-x: auto;
+}
+.ember-scroll > svg {
+  min-width: 760px;
+}
+.ember-figure text {
+  font-family: var(--md-text-font-family), system-ui, sans-serif;
+}
+.ember-figure .box { fill: var(--bg); stroke: var(--ink); stroke-width: 1.4; }
+.ember-figure .op { fill: var(--panel); stroke: var(--ink); stroke-width: 1.4; }
+.ember-figure .par { fill: var(--bg); stroke: var(--mute); stroke-width: 1.2; stroke-dasharray: 4 3; }
+.ember-figure .t1 { font-size: 15px; font-weight: 600; fill: var(--ink); }
+.ember-figure .t2 { font-size: 12.5px; fill: var(--mute); }
+.ember-figure .fw { stroke: var(--ink); stroke-width: 1.5; fill: none; }
+.ember-figure .bw { stroke: var(--teal); stroke-width: 2.2; fill: none; stroke-dasharray: 6 4; }
+.ember-figure .gl { font-size: 13.5px; fill: var(--teal); font-weight: 600; }
+.ember-figure .ah-ink { fill: var(--ink); }
+.ember-figure .ah-teal { fill: var(--teal); }
+.ember-figure [data-s] { transition: opacity 0.25s; }
+.ember-figure .pend { opacity: 0.1; }
+.ember-figure .cur.op,
+.ember-figure .cur.box,
+.ember-figure .cur.par { stroke: var(--teal); stroke-width: 3; fill: var(--wash); }
+.ember-figure .done.op,
+.ember-figure .done.box,
+.ember-figure .done.par { stroke: var(--teal); }
+@media (prefers-reduced-motion: reduce) {
+  .ember-figure [data-s] { transition: none; }
+}
+.ember-say h4 { margin-top: 0.2em; }
+.ember-eq {
+  font-family: var(--md-code-font-family), monospace;
+  font-size: 0.75rem;
+  border-left: 3px solid var(--md-primary-fg-color);
+  background: var(--md-code-bg-color);
+  padding: 0.3rem 0.6rem;
+  margin: 0.3rem 0;
+  white-space: pre-wrap;
+}
+.ember-layers > div {
+  border: 1px solid var(--md-default-fg-color--lightest);
+  padding: 0.5rem 0.8rem;
+  margin: 0.3rem 0;
+}
+.ember-layers > div.core {
+  border: 2px solid var(--md-primary-fg-color);
+}
+.ember-layers b { display: inline-block; min-width: 9em; }
+.md-typeset table.ember-tape {
+  border-collapse: collapse;
+  font-size: 0.7rem;
+  margin-top: 0.6rem;
+  width: 100%;
+}
+.md-typeset table.ember-tape th,
+.md-typeset table.ember-tape td {
+  padding: 0.35rem 0.6rem;
+  border-bottom: 1px solid var(--md-default-fg-color--lightest);
+  text-align: left;
+}
+.md-typeset table.ember-tape th {
+  font-weight: 700;
+  border-bottom: 2px solid var(--md-default-fg-color--light);
+}

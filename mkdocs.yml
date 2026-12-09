@@ -1,0 +1,89 @@
+site_name: Ember
+site_description: A small PyTorch-style tensor library in Mojo, built around a fast matmul.
+site_url: https://nico-byte.github.io/mojo-torch/
+repo_url: https://github.com/nico-byte/mojo-torch
+repo_name: nico-byte/mojo-torch
+edit_uri: edit/master/docs/
+
+theme:
+  name: material
+  font:
+    text: Inter
+    code: JetBrains Mono
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Light mode
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - navigation.indexes
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+
+extra_css:
+  - stylesheets/ember.css
+extra_javascript:
+  - assets/autograd-stepper.js
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - footnotes
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.inlinehilite
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.superfences
+  - pymdownx.snippets:
+      base_path: ["."]
+      check_paths: true
+      dedent_subsections: true
+
+not_in_nav: |
+  /snippets/
+
+nav:
+  - Home: index.md
+  - Getting started:
+      - Install: getting-started/install.md
+      - Quickstart: getting-started/quickstart.md
+  - Guide:
+      - Tensors: guide/tensors.md
+      - Matmul: guide/matmul.md
+      - Training a network: guide/training.md
+      - Testing: guide/testing.md
+  - Experiments:
+      - MNIST: experiments/mnist.md
+      - NIST SD19 digits: experiments/sd19.md
+  - Performance:
+      - How the matmul works: performance/matmul-design.md
+      - Benchmarks: performance/benchmarks.md
+      - Tuning: performance/tuning.md
+  - Design:
+      - Autograd (proposal): design/autograd.md
+      - Roadmap: design/roadmap.md
+  - API reference:
+      - reference/index.md
+      - ember.tensor: reference/tensor.md
+      - ember.ops: reference/ops.md
+      - ember.nn: reference/nn.md
+  - Contributing: contributing.md
+  - Bibliography: bibliography.md

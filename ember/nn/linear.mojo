@@ -1,3 +1,5 @@
+"""The fully connected `Linear` layer."""
+
 from std.algorithm import vectorize
 from std.math import sqrt
 import std.random as random
@@ -12,19 +14,35 @@ struct Linear[dtype: DType](Writable):
 
     `weight` has shape [out_features, in_features] and `bias` has shape
     [1, out_features], matching `torch.nn.Linear`.
+
+    Parameters:
+        dtype: The element type.
     """
 
     comptime simd_width = simd_width_of[Self.dtype]()
+    """SIMD width of `dtype` on this target, used by vectorized loops."""
 
     var in_features: Int
+    """The size of each input row."""
     var out_features: Int
+    """The size of each output row."""
     var has_bias: Bool
+    """True if the layer adds a bias."""
     var weight: Tensor[Self.dtype]
+    """The weight, shape [out_features, in_features]."""
     var bias: Tensor[Self.dtype]
+    """The bias, shape [1, out_features]."""
 
     def __init__(
         out self, in_features: Int, out_features: Int, bias: Bool = True
     ):
+        """Create a layer with Xavier-uniform weights and a zero bias.
+
+        Args:
+            in_features: The size of each input row.
+            out_features: The size of each output row.
+            bias: If True, the layer adds a learned bias.
+        """
         self.in_features = in_features
         self.out_features = out_features
         self.has_bias = bias
@@ -36,7 +54,17 @@ struct Linear[dtype: DType](Writable):
         self.bias = Tensor[Self.dtype](1, out_features)
 
     def forward(self, input: Tensor[Self.dtype]) raises -> Tensor[Self.dtype]:
-        """Forward pass: [batch, in] -> [batch, out]."""
+        """Forward pass: [batch, in] -> [batch, out].
+
+        Args:
+            input: The input batch, shape [batch, in_features].
+
+        Returns:
+            The output batch, shape [batch, out_features].
+
+        Raises:
+            An error if the input shape does not match the weight.
+        """
         var output = matmul_nt(input, self.weight)
         if self.has_bias:
             var cols = self.out_features
@@ -58,7 +86,18 @@ struct Linear[dtype: DType](Writable):
     ) raises -> Tuple[
         Tensor[Self.dtype], Tensor[Self.dtype], Tensor[Self.dtype]
     ]:
-        """Gradients w.r.t. (input, weight, bias) for upstream `grad_output`."""
+        """Gradients w.r.t. (input, weight, bias) for upstream `grad_output`.
+
+        Args:
+            input: The input of the forward pass.
+            grad_output: The gradient with respect to the output.
+
+        Returns:
+            The gradients with respect to the input, the weight and the bias.
+
+        Raises:
+            An error if the shapes do not match.
+        """
         # [batch, out] @ [out, in] -> [batch, in]
         var grad_input = matmul(grad_output, self.weight)
         return (
@@ -74,6 +113,16 @@ struct Linear[dtype: DType](Writable):
 
         Use this for the first layer of a network, where the gradient w.r.t.
         the input data is not needed; it saves one matmul.
+
+        Args:
+            input: The input of the forward pass.
+            grad_output: The gradient with respect to the output.
+
+        Returns:
+            The gradients with respect to the weight and the bias.
+
+        Raises:
+            An error if the shapes do not match.
         """
         return self._grad_weight(input, grad_output), self._grad_bias(
             grad_output
@@ -108,12 +157,23 @@ struct Linear[dtype: DType](Writable):
         grad_bias: Tensor[Self.dtype],
         lr: Scalar[Self.dtype],
     ):
-        """Plain gradient descent update: param -= lr * grad."""
+        """Plain gradient descent update: param -= lr * grad.
+
+        Args:
+            grad_weight: The gradient of the weight.
+            grad_bias: The gradient of the bias.
+            lr: The learning rate.
+        """
         _axpy(self.weight, grad_weight, -lr)
         if self.has_bias:
             _axpy(self.bias, grad_bias, -lr)
 
     def write_to(self, mut writer: Some[Writer]):
+        """Write the layer as text, e.g. `Linear(784, 128)`.
+
+        Args:
+            writer: The destination.
+        """
         writer.write("Linear(", self.in_features, ", ", self.out_features, ")")
 
 

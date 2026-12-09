@@ -1,6 +1,14 @@
 # The blocked GEMM kernel (`_matmul` and helpers) is adapted from
 # https://github.com/YichengDWu/matmul.mojo
 
+"""Matrix products: `matmul`, `matmul_nt`, and the blocked GEMM kernel.
+
+The kernel follows the BLIS design. A register-blocked micro kernel
+calculates C in `mr x nr` tiles over packed blocks of A and B. Block sizes
+come from the cache sizes that the OS reports. One parallel region
+calculates each product.
+"""
+
 from std.algorithm import vectorize
 from std.memory import (
     unsafe_memcpy,
@@ -39,6 +47,20 @@ def matmul[
       then removed from the result.
     - 2D x 1D: matrix-vector product.
     - N-D (N > 2): batched matrix multiply with broadcasting of batch dims.
+
+    Args:
+        input: The left operand, with at least 1 dimension.
+        other: The right operand, with at least 1 dimension.
+
+    Parameters:
+        dtype: The element type.
+
+    Returns:
+        A new tensor with the product.
+
+    Raises:
+        An error if an operand has 0 dimensions, the inner dimensions do not
+        match, or the batch dimensions cannot broadcast.
     """
     var a_rank = input.rank()
     var b_rank = other.rank()
@@ -66,6 +88,19 @@ def matmul_nt[
     The kernel packs B's columns straight from the rows of `b`, so this is
     the fast way to apply a weight stored as [out, in] (as in `nn.Linear`):
     materializing `b.T()` first costs a full single-threaded copy of `b`.
+
+    Args:
+        a: The left operand, shape [m, k].
+        b: The right operand before the transpose, shape [n, k].
+
+    Parameters:
+        dtype: The element type.
+
+    Returns:
+        A new tensor with shape [m, n].
+
+    Raises:
+        An error if an operand is not 2D or the `k` dimensions do not match.
     """
     if a.rank() != 2 or b.rank() != 2:
         raise Error("matmul_nt: both arguments must be 2D")
@@ -261,16 +296,16 @@ def _batched_matmul[
 
 
 @always_inline
-def roundup(a: Int, b: Int) -> Int:
+def _roundup(a: Int, b: Int) -> Int:
     return ((a + b - 1) // b) * b
 
 
 @always_inline
-def rounddown(a: Int, b: Int) -> Int:
+def _rounddown(a: Int, b: Int) -> Int:
     return (a // b) * b
 
 
-def intsqrt[n: Int]() -> Int:
+def _intsqrt[n: Int]() -> Int:
     """Integer square root, usable at compile time."""
     comptime if n == 0:
         return 0
@@ -283,7 +318,7 @@ def intsqrt[n: Int]() -> Int:
 
 
 @always_inline
-def pack_A[
+def _pack_A[
     dtype: DType, //, mr: Int
 ](Ac_buffer: DataPointer[dtype], Ac: Tensor[dtype]) -> Tensor[dtype]:
     """Pack a block of A into row-major `mr`-row panels (`mr x cols` each)."""
@@ -316,11 +351,11 @@ def pack_A[
     # Panels of mr rows are stored one after another, each row-major, so the
     # row-major layout below is exact; the macro kernel only reads `.data` and
     # the column count.
-    return Tensor[dtype](Ac_buffer, LayoutTensor((roundup(rows, mr), cols)))
+    return Tensor[dtype](Ac_buffer, LayoutTensor((_roundup(rows, mr), cols)))
 
 
 @always_inline
-def pack_B[
+def _pack_B[
     dtype: DType, //, nr: Int
 ](Bc_buffer: DataPointer[dtype], Bc: Tensor[dtype]) -> Tensor[dtype]:
     """Pack a block of B into row-major `nr`-column panels."""
@@ -356,7 +391,7 @@ def pack_B[
 
     # NOTE: The strides are a lie and only used for slicing.
     return Tensor[dtype](
-        Bc_buffer, LayoutTensor((rows, roundup(cols, nr)), (nr, 1))
+        Bc_buffer, LayoutTensor((rows, _roundup(cols, nr)), (nr, 1))
     )
 
 
@@ -388,13 +423,13 @@ def _transpose_tile[dtype: DType, w: Int](mut rows: Array[SIMD[dtype, w], w]):
 
 
 @always_inline
-def pack_B_transposed[
+def _pack_B_transposed[
     dtype: DType, //, nr: Int
 ](Bc_buffer: DataPointer[dtype], Bt: Tensor[dtype]) -> Tensor[dtype]:
     """Pack a block of B into `nr`-column panels, reading it from B^T.
 
     `Bt` is the (cols x rows) block of B^T, so each column of B is a
-    contiguous row of `Bt`. The output layout is the same as `pack_B`'s.
+    contiguous row of `Bt`. The output layout is the same as `_pack_B`'s.
 
     Works in w x w tiles (w = SIMD width): load w rows of `Bt`, transpose
     them in registers, and store w contiguous panel rows. Edges that do not
@@ -433,7 +468,7 @@ def pack_B_transposed[
                 dst_ptr.unsafe_store(kk * nr + l, Scalar[dtype](0))
 
     return Tensor[dtype](
-        Bc_buffer, LayoutTensor((rows, roundup(cols, nr)), (nr, 1))
+        Bc_buffer, LayoutTensor((rows, _roundup(cols, nr)), (nr, 1))
     )
 
 
@@ -522,7 +557,7 @@ def _split_grid(
 
 
 @always_inline
-def matmul_impl[
+def _matmul_impl[
     dtype: DType,
     //,
     mr: Int,
@@ -573,21 +608,21 @@ def matmul_impl[
 
         var Ac_buffer = unsafe_alloc[Scalar[dtype]](mc * kc, alignment=64)
         var Bc_buffer = unsafe_alloc[Scalar[dtype]](
-            kc * roundup(n, nr), alignment=64
+            kc * _roundup(n, nr), alignment=64
         )
         for pc in range(0, K, kc):
             var k = min(K - pc, kc)
             var Bc: Tensor[dtype]
             comptime if transpose_b:
-                Bc = pack_B_transposed[nr](Bc_buffer, B.slice(j0, pc, n, k))
+                Bc = _pack_B_transposed[nr](Bc_buffer, B.slice(j0, pc, n, k))
             else:
-                Bc = pack_B[nr](Bc_buffer, B.slice(pc, j0, k, n))
+                Bc = _pack_B[nr](Bc_buffer, B.slice(pc, j0, k, n))
             for ic in range(i0, i0 + m, mc):
                 var mcur = min(i0 + m - ic, mc)
-                var Ac = pack_A[mr](Ac_buffer, A.slice(ic, pc, mcur, k))
+                var Ac = _pack_A[mr](Ac_buffer, A.slice(ic, pc, mcur, k))
                 var Cc = C.slice(ic, j0, mcur, n)
                 # The first K-block overwrites C; later ones add to it.
-                macro_kernel[mr, nr](Cc, Ac, Bc, pc != 0)
+                _macro_kernel[mr, nr](Cc, Ac, Bc, pc != 0)
         Ac_buffer.unsafe_free()
         Bc_buffer.unsafe_free()
 
@@ -598,7 +633,7 @@ def matmul_impl[
 
 
 @always_inline
-def macro_kernel[
+def _macro_kernel[
     dtype: DType,
     //,
     mr: Int,
@@ -631,19 +666,19 @@ def macro_kernel[
         var b_panel = Bc.data.unsafe_offset(jr * kc)
         var full = c_rows == mr and c_cols == nr
         if full and accumulate:
-            micro_kernel[mr, nr, False, True](
+            _micro_kernel[mr, nr, False, True](
                 c_ptr, c_stride, c_rows, c_cols, a_panel, b_panel, kc
             )
         elif full:
-            micro_kernel[mr, nr, False, False](
+            _micro_kernel[mr, nr, False, False](
                 c_ptr, c_stride, c_rows, c_cols, a_panel, b_panel, kc
             )
         elif accumulate:
-            micro_kernel[mr, nr, True, True](
+            _micro_kernel[mr, nr, True, True](
                 c_ptr, c_stride, c_rows, c_cols, a_panel, b_panel, kc
             )
         else:
-            micro_kernel[mr, nr, True, False](
+            _micro_kernel[mr, nr, True, False](
                 c_ptr, c_stride, c_rows, c_cols, a_panel, b_panel, kc
             )
 
@@ -652,7 +687,7 @@ def macro_kernel[
 
 
 @always_inline
-def micro_kernel[
+def _micro_kernel[
     dtype: DType, //, mr: Int, nr: Int, padding: Bool, accumulate: Bool
 ](
     Cr_ptr: DataPointer[dtype],
@@ -755,6 +790,12 @@ def matmul_params[dtype: DType]() -> IndexList[2]:
     `nr` is a multiple of the SIMD width; the tile uses nearly all vector
     registers (32 with AVX-512 or NEON, else 16) for accumulators, leaving
     room for the B vectors and the A broadcast.
+
+    Parameters:
+        dtype: The element type.
+
+    Returns:
+        The tile shape as (mr, nr).
     """
     comptime N = simd_width_of[dtype]()
     comptime Vectors = 32 if (
@@ -762,7 +803,7 @@ def matmul_params[dtype: DType]() -> IndexList[2]:
     ) else 16
 
     def compute_params[C: Int]() -> IndexList[2]:
-        comptime p = C // (intsqrt[C]() + 1)
+        comptime p = C // (_intsqrt[C]() + 1)
         comptime mr = C // p - 1
         comptime nr = p * N
         return IndexList[2](mr, nr)
@@ -802,6 +843,14 @@ def cache_block_sizes[dtype: DType, mr: Int, nr: Int]() -> Tuple[Int, Int]:
       tiles, using all but the ways needed for the streaming A micro-panel.
     - mc: the packed A block (mc x kc) stays in L2, using the ways not needed
       for the B micro-panel and the C tile.
+
+    Parameters:
+        dtype: The element type.
+        mr: Rows of the micro-kernel tile.
+        nr: Columns of the micro-kernel tile.
+
+    Returns:
+        The block sizes as (mc, kc).
     """
     var l1 = _sysconf(_SC_LEVEL1_DCACHE_SIZE)
     var l1_ways = _sysconf(_SC_LEVEL1_DCACHE_ASSOC)
@@ -823,7 +872,7 @@ def cache_block_sizes[dtype: DType, mr: Int, nr: Int]() -> Tuple[Int, Int]:
     var l2_way = l2 // l2_ways
     var b_panel_ways = (kc * nr * S + l2_way - 1) // l2_way
     var a_ways = max(l2_ways - 1 - b_panel_ways, 1)
-    var mc = max(rounddown(a_ways * l2_way // (kc * S), mr), mr)
+    var mc = max(_rounddown(a_ways * l2_way // (kc * S), mr), mr)
     return mc, kc
 
 
@@ -849,4 +898,4 @@ def _matmul[
     comptime forced_kc = get_defined_int["EMBER_KC", 0]()
     var mc = forced_mc if forced_mc > 0 else blocks[0]
     var kc = forced_kc if forced_kc > 0 else blocks[1]
-    matmul_impl[mr, nr, transpose_b](C, A, B, roundup(min(mc, m), mr), kc)
+    _matmul_impl[mr, nr, transpose_b](C, A, B, _roundup(min(mc, m), mr), kc)

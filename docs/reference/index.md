@@ -1,0 +1,18 @@
+# API reference
+
+These pages come from the docstrings in the source. The documentation build runs
+`mojo doc` and then [`docs/gen_api.py`](https://github.com/nico-byte/mojo-torch/blob/master/docs/gen_api.py).
+To change a page, change the docstring.
+
+| Package                      | Contents                                                       |
+| ---------------------------- | -------------------------------------------------------------- |
+| [`ember.tensor`](tensor.md)  | `Tensor`, `LayoutTensor`, `DataPointer`.                       |
+| [`ember.ops`](ops.md)        | `matmul`, `matmul_nt`, `relu`, `relu_backward`, kernel parameters. |
+| [`ember.nn`](nn.md)          | `Linear`, `cross_entropy`.                                     |
+
+The package `ember` exports the most used names. You can write
+`from ember import Tensor, matmul, matmul_nt, relu, relu_backward`. Layers and losses
+come from `ember.nn`.
+
+Names that start with an underscore are internal. They are not on these pages, and they can
+change at any time.

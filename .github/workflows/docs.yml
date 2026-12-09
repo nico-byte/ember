@@ -1,0 +1,61 @@
+name: docs
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install Mojo and MkDocs
+        run: uv sync --only-group docs
+
+      - name: Check docstrings and generate the API reference
+        run: |
+          mkdir -p build
+          uv run --no-sync mojo doc --diagnose-missing-doc-strings -Werror -o build/ember.json ember
+          uv run --no-sync python docs/gen_api.py build/ember.json docs/reference
+
+      - name: Compile and run the code snippets
+        run: |
+          for f in docs/snippets/*.mojo; do
+            echo "== $f"
+            uv run --no-sync mojo run -I . "$f"
+          done
+
+      - name: Build the site
+        run: uv run --no-sync mkdocs build --strict
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

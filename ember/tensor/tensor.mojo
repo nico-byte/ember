@@ -1,3 +1,6 @@
+"""The `Tensor` type and its `LayoutTensor` shape and stride description.
+"""
+
 from std.memory import unsafe_memcpy, unsafe_memset_zero
 from std.memory.alloc import unsafe_alloc
 from std.sys import simd_width_of
@@ -8,7 +11,11 @@ import std.random as random
 comptime DataPointer[dtype: DType] = MutPointer[
     Scalar[dtype], MutUntrackedOrigin
 ]
-"""Raw storage pointer used by `Tensor`."""
+"""Raw storage pointer used by `Tensor`.
+
+Parameters:
+    dtype: The element type.
+"""
 
 
 def _row_major_strides(shape: List[Int]) -> List[Int]:
@@ -25,27 +32,58 @@ struct LayoutTensor(Copyable, Writable):
     """Shape and strides of a tensor."""
 
     var shape: List[Int]
+    """The size of each dimension."""
     var strides: List[Int]
+    """The element step between neighbours in each dimension."""
 
     def __init__(out self, shape: List[Int]):
+        """Create a row-major (C-contiguous) layout.
+
+        Args:
+            shape: The size of each dimension.
+        """
         self.shape = shape.copy()
         self.strides = _row_major_strides(shape)
 
     def __init__(out self, shape: List[Int], strides: List[Int]):
+        """Create a layout with explicit strides.
+
+        Args:
+            shape: The size of each dimension.
+            strides: The element step in each dimension.
+        """
         self.shape = shape.copy()
         self.strides = strides.copy()
 
     def __init__(out self, shape: Tuple[Int, Int], strides: Tuple[Int, Int]):
+        """Create a 2D layout with explicit strides.
+
+        Args:
+            shape: The rows and columns.
+            strides: The row stride and the column stride.
+        """
         self.shape = [shape[0], shape[1]]
         self.strides = [strides[0], strides[1]]
 
     def __init__(out self, shape: Tuple[Int, Int]):
+        """Create a 2D row-major layout.
+
+        Args:
+            shape: The rows and columns.
+        """
         self.shape = [shape[0], shape[1]]
         self.strides = [shape[1], 1]
 
     @always_inline
     def __call__(self, indices: List[Int]) -> Int:
-        """Flat offset of a multi-dimensional index."""
+        """Flat offset of a multi-dimensional index.
+
+        Args:
+            indices: One index for each dimension.
+
+        Returns:
+            The offset of the element from the first element.
+        """
         var offset = 0
         for d in range(len(indices)):
             offset += indices[d] * self.strides[d]
@@ -53,16 +91,31 @@ struct LayoutTensor(Copyable, Writable):
 
     @always_inline
     def rank(self) -> Int:
+        """Number of dimensions.
+
+        Returns:
+            The length of `shape`.
+        """
         return len(self.shape)
 
     @always_inline
     def size(self) -> Int:
+        """Number of elements.
+
+        Returns:
+            The product of all dimensions.
+        """
         var total = 1
         for dim in self.shape:
             total *= dim
         return total
 
     def write_to(self, mut writer: Some[Writer]):
+        """Write the shape and the strides as text.
+
+        Args:
+            writer: The destination.
+        """
         writer.write("Shape: ")
         for dim in self.shape:
             writer.write(dim, " ")
@@ -77,13 +130,20 @@ struct Tensor[dtype: DType](Copyable):
     A tensor either owns its storage (freed on destruction, deep-copied on
     `.copy()`) or is a non-owning view created from a raw pointer, e.g. by
     `slice()`. Views must not outlive the tensor they point into.
+
+    Parameters:
+        dtype: The element type.
     """
 
     comptime simd_width = simd_width_of[Self.dtype]()
+    """SIMD width of `dtype` on this target, used by vectorized loops."""
 
     var data: DataPointer[Self.dtype]
+    """Pointer to the first element."""
     var size: Int
+    """Number of elements."""
     var layout: LayoutTensor
+    """Shape and strides."""
     var _owns_data: Bool
 
     # ===------------------------------------------------------------------=== #
@@ -91,7 +151,11 @@ struct Tensor[dtype: DType](Copyable):
     # ===------------------------------------------------------------------=== #
 
     def __init__(out self, var layout: LayoutTensor):
-        """Allocate a zero-initialized tensor with the given layout."""
+        """Allocate a zero-initialized tensor with the given layout.
+
+        Args:
+            layout: The shape and strides.
+        """
         self.size = layout.size()
         self.layout = layout^
         # Always allocate at least one element so scalar tensors work.
@@ -100,15 +164,31 @@ struct Tensor[dtype: DType](Copyable):
         self._owns_data = True
 
     def __init__(out self, shape: List[Int]):
+        """Allocate a zero-initialized row-major tensor.
+
+        Args:
+            shape: The size of each dimension.
+        """
         self = Self(LayoutTensor(shape))
 
     def __init__(out self, *dims: Int):
+        """Allocate a zero-initialized row-major tensor, e.g. `Tensor[F32](2, 3)`.
+
+        Args:
+            dims: The size of each dimension.
+        """
         var shape = List[Int]()
         for dim in dims:
             shape.append(dim)
         self = Self(LayoutTensor(shape))
 
     def __init__(out self, shape: List[Int], fill: Scalar[Self.dtype]):
+        """Allocate a row-major tensor with every element set to one value.
+
+        Args:
+            shape: The size of each dimension.
+            fill: The value of each element.
+        """
         self = Self(shape)
         self.fill(fill)
 
@@ -120,7 +200,13 @@ struct Tensor[dtype: DType](Copyable):
         owned: Bool = False,
     ):
         """Wrap existing memory: a non-owning view by default, or take
-        ownership of an `unsafe_alloc` allocation with `owned=True`."""
+        ownership of an `unsafe_alloc` allocation with `owned=True`.
+
+        Args:
+            data: Pointer to the first element.
+            layout: The shape and strides.
+            owned: If True, the tensor frees `data` on destruction.
+        """
         self.data = data
         self.size = layout.size()
         self.layout = layout^
@@ -129,11 +215,20 @@ struct Tensor[dtype: DType](Copyable):
     def __init__(
         out self, data: DataPointer[Self.dtype], shape: Tuple[Int, Int]
     ):
-        """Create a non-owning 2D row-major view over existing memory."""
+        """Create a non-owning 2D row-major view over existing memory.
+
+        Args:
+            data: Pointer to the first element.
+            shape: The rows and columns.
+        """
         self = Self(data, LayoutTensor(shape))
 
     def __init__(out self, *, copy: Self):
-        """Deep copy: the result always owns a contiguous copy of the data."""
+        """Deep copy: the result always owns a contiguous copy of the data.
+
+        Args:
+            copy: The tensor to copy.
+        """
         self.layout = copy.layout.copy()
         self.size = copy.size
         self.data = unsafe_alloc[Scalar[Self.dtype]](max(self.size, 1))
@@ -141,6 +236,7 @@ struct Tensor[dtype: DType](Copyable):
         self._owns_data = True
 
     def __deinit__(deinit self):
+        """Free the storage if this tensor owns it."""
         if self._owns_data:
             self.data.unsafe_free()
 
@@ -148,6 +244,12 @@ struct Tensor[dtype: DType](Copyable):
     def uninitialized(shape: List[Int]) -> Self:
         """Allocate a tensor without zeroing it; every element must be written
         before it is read. Used for outputs that a kernel fully overwrites.
+
+        Args:
+            shape: The size of each dimension.
+
+        Returns:
+            A new row-major tensor with undefined contents.
         """
         var layout = LayoutTensor(shape)
         var size = layout.size()
@@ -157,7 +259,14 @@ struct Tensor[dtype: DType](Copyable):
 
     @staticmethod
     def scalar(value: Scalar[Self.dtype]) -> Self:
-        """Create a 0-dimensional (scalar) tensor."""
+        """Create a 0-dimensional (scalar) tensor.
+
+        Args:
+            value: The value of the single element.
+
+        Returns:
+            A new tensor with shape [].
+        """
         var tensor = Self(List[Int]())
         tensor.data.unsafe_store(0, value)
         return tensor^
@@ -168,6 +277,15 @@ struct Tensor[dtype: DType](Copyable):
 
         The array is converted to this tensor's dtype and C order first if
         needed, then copied in one block.
+
+        Args:
+            array: A NumPy array of any dtype and memory order.
+
+        Returns:
+            A new tensor that owns a copy of the data.
+
+        Raises:
+            An error if NumPy cannot convert the array.
         """
         var np = Python.import_module("numpy")
         var src = np.ascontiguousarray(
@@ -186,6 +304,11 @@ struct Tensor[dtype: DType](Copyable):
         return tensor^
 
     def fill(mut self, value: Scalar[Self.dtype]):
+        """Set every element to one value.
+
+        Args:
+            value: The new value of each element.
+        """
         for i in range(self.size):
             self.data.unsafe_store(i, value)
 
@@ -199,15 +322,37 @@ struct Tensor[dtype: DType](Copyable):
 
     @always_inline
     def rank(self) -> Int:
+        """Number of dimensions.
+
+        Returns:
+            The length of the shape.
+        """
         return self.layout.rank()
 
     @always_inline
     def shape(self) -> ref[self.layout.shape] List[Int]:
+        """The size of each dimension.
+
+        Returns:
+            A reference to the shape list.
+        """
         return self.layout.shape
 
     @always_inline
     def slice(self, i: Int, j: Int, rows: Int, cols: Int) -> Self:
-        """Non-owning 2D view of `rows x cols` elements starting at (i, j)."""
+        """Non-owning 2D view of `rows x cols` elements starting at (i, j).
+
+        The view keeps the strides of `self`. It must not outlive `self`.
+
+        Args:
+            i: The first row.
+            j: The first column.
+            rows: The number of rows.
+            cols: The number of columns.
+
+        Returns:
+            A view into the memory of `self`.
+        """
         var offset = self.layout([i, j])
         return Self(
             self.data.unsafe_offset(offset),
@@ -217,22 +362,47 @@ struct Tensor[dtype: DType](Copyable):
         )
 
     def __getitem__(self, *indices: Int) -> Scalar[Self.dtype]:
+        """Read one element, e.g. `t[i, j]`.
+
+        Args:
+            indices: One index for each dimension.
+
+        Returns:
+            The element value.
+        """
         var offset = 0
         for i in range(len(indices)):
             offset += indices[i] * self.layout.strides[i]
         return self.data.unsafe_load(offset)
 
     def __setitem__(mut self, *indices: Int, val: Scalar[Self.dtype]):
+        """Write one element, e.g. `t[i, j] = v`.
+
+        Args:
+            indices: One index for each dimension.
+            val: The new value.
+        """
         var offset = 0
         for i in range(len(indices)):
             offset += indices[i] * self.layout.strides[i]
         self.data.unsafe_store(offset, val)
 
     def __len__(self) -> Int:
+        """Number of elements.
+
+        Returns:
+            The total element count, as `size`.
+        """
         return self.size
 
     def item(self) -> Scalar[Self.dtype]:
-        """Value of a single-element tensor."""
+        """Value of a single-element tensor.
+
+        Prints a warning if the tensor has more than one element.
+
+        Returns:
+            The first element.
+        """
         if self.size != 1:
             print(
                 "Warning: item() called on a tensor with", self.size, "elements"
@@ -244,6 +414,14 @@ struct Tensor[dtype: DType](Copyable):
     # ===------------------------------------------------------------------=== #
 
     def __eq__(self, rhs: Self) -> Bool:
+        """Compare shapes and all elements exactly.
+
+        Args:
+            rhs: The other tensor.
+
+        Returns:
+            True if the shapes and all elements are equal.
+        """
         if self.layout.shape != rhs.layout.shape:
             return False
         for i in range(self.size):
@@ -252,6 +430,14 @@ struct Tensor[dtype: DType](Copyable):
         return True
 
     def __ne__(self, rhs: Self) -> Bool:
+        """Negation of `__eq__`.
+
+        Args:
+            rhs: The other tensor.
+
+        Returns:
+            True if the shapes or any elements differ.
+        """
         return not self == rhs
 
     # ===------------------------------------------------------------------=== #
@@ -298,33 +484,118 @@ struct Tensor[dtype: DType](Copyable):
         return out^
 
     def __add__(self, rhs: Self) -> Self:
+        """Add elementwise. Both tensors must have the same number of
+        elements; there is no broadcasting.
+
+        Args:
+            rhs: The right operand.
+
+        Returns:
+            A new tensor with the shape of `self`.
+        """
         return self._binary[_add[Self.dtype, ...]](rhs)
 
     def __sub__(self, rhs: Self) -> Self:
+        """Subtract elementwise. Both tensors must have the same number of
+        elements; there is no broadcasting.
+
+        Args:
+            rhs: The right operand.
+
+        Returns:
+            A new tensor with the shape of `self`.
+        """
         return self._binary[_sub[Self.dtype, ...]](rhs)
 
     def __mul__(self, rhs: Self) -> Self:
+        """Multiply elementwise. Both tensors must have the same number of
+        elements; there is no broadcasting.
+
+        Args:
+            rhs: The right operand.
+
+        Returns:
+            A new tensor with the shape of `self`.
+        """
         return self._binary[_mul[Self.dtype, ...]](rhs)
 
     def __truediv__(self, rhs: Self) -> Self:
+        """Divide elementwise. Both tensors must have the same number of
+        elements; there is no broadcasting.
+
+        Args:
+            rhs: The right operand.
+
+        Returns:
+            A new tensor with the shape of `self`.
+        """
         return self._binary[_div[Self.dtype, ...]](rhs)
 
     def __pow__(self, rhs: Self) -> Self:
+        """Raise to the power of elementwise. Both tensors must have the same number of
+        elements; there is no broadcasting.
+
+        Args:
+            rhs: The right operand.
+
+        Returns:
+            A new tensor with the shape of `self`.
+        """
         return self._binary[_pow[Self.dtype, ...]](rhs)
 
     def __add__(self, rhs: Scalar[Self.dtype]) -> Self:
+        """Add each element and one scalar.
+
+        Args:
+            rhs: The scalar right operand.
+
+        Returns:
+            A new tensor with the shape of `self`.
+        """
         return self._binary_scalar[_add[Self.dtype, ...]](rhs)
 
     def __sub__(self, rhs: Scalar[Self.dtype]) -> Self:
+        """Subtract each element and one scalar.
+
+        Args:
+            rhs: The scalar right operand.
+
+        Returns:
+            A new tensor with the shape of `self`.
+        """
         return self._binary_scalar[_sub[Self.dtype, ...]](rhs)
 
     def __mul__(self, rhs: Scalar[Self.dtype]) -> Self:
+        """Multiply each element and one scalar.
+
+        Args:
+            rhs: The scalar right operand.
+
+        Returns:
+            A new tensor with the shape of `self`.
+        """
         return self._binary_scalar[_mul[Self.dtype, ...]](rhs)
 
     def __truediv__(self, rhs: Scalar[Self.dtype]) -> Self:
+        """Divide each element and one scalar.
+
+        Args:
+            rhs: The scalar right operand.
+
+        Returns:
+            A new tensor with the shape of `self`.
+        """
         return self._binary_scalar[_div[Self.dtype, ...]](rhs)
 
     def __pow__(self, rhs: Scalar[Self.dtype]) -> Self:
+        """Raise to the power of each element and one scalar.
+
+        Args:
+            rhs: The scalar right operand.
+
+        Returns:
+            A new tensor with the shape of `self`.
+        """
         return self._binary_scalar[_pow[Self.dtype, ...]](rhs)
 
     # ===------------------------------------------------------------------=== #
@@ -332,7 +603,17 @@ struct Tensor[dtype: DType](Copyable):
     # ===------------------------------------------------------------------=== #
 
     def reshape(self, shape: List[Int]) raises -> Self:
-        """Return a contiguous copy with a new shape of the same size."""
+        """Return a contiguous copy with a new shape of the same size.
+
+        Args:
+            shape: The new size of each dimension.
+
+        Returns:
+            A new tensor that owns a copy of the data.
+
+        Raises:
+            An error if the new shape has a different number of elements.
+        """
         var result = Self(shape)
         if result.size != self.size:
             raise Error(
@@ -345,13 +626,31 @@ struct Tensor[dtype: DType](Copyable):
         return result^
 
     def T(self) raises -> Self:
-        """Transpose of a 2D tensor, returned as a contiguous tensor."""
+        """Transpose of a 2D tensor, returned as a contiguous tensor.
+
+        Returns:
+            A new tensor that owns the transposed data.
+
+        Raises:
+            An error if the tensor is not 2D.
+        """
         if self.rank() != 2:
             raise Error("T() is only defined for 2D tensors")
         return self.transpose(0, 1)
 
     def transpose(self, axis1: Int, axis2: Int) raises -> Self:
-        """Swap two axes, returning a contiguous (row-major) tensor."""
+        """Swap two axes, returning a contiguous (row-major) tensor.
+
+        Args:
+            axis1: The first axis.
+            axis2: The second axis.
+
+        Returns:
+            A new tensor that owns the data in the new order.
+
+        Raises:
+            An error if an axis is out of range.
+        """
         var rank = self.rank()
         if axis1 < 0 or axis1 >= rank or axis2 < 0 or axis2 >= rank:
             raise Error("transpose: axes out of range for rank ", rank)
