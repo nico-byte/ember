@@ -6,7 +6,8 @@ from std.memory import unsafe_stack_allocation
 from std.memory.alloc import unsafe_alloc
 from std.sys import (
     CompilationTarget,
-    num_performance_cores,
+    num_logical_cores,
+    num_physical_cores,
     simd_width_of,
     size_of,
 )
@@ -337,10 +338,14 @@ how long a matmul takes. Measured on Zen 5; only the order of magnitude matters.
 def _parallel_overhead_us(workers: Int) -> Int:
     """Fixed cost of one `parallelize` call with `workers` busy workers.
 
-    Measured on the `max` CPU runtime: about 38/50/70 us for 2/4/8 workers
-    (waking sleeping threads dominates); zero for running inline.
+    Measured on the `max` CPU runtime: about 40/50/75 us for 2/4/8 workers
+    (waking sleeping threads dominates) and ~370 us once there are more
+    workers than physical cores; zero for running inline.
     """
-    return 0 if workers <= 1 else 30 + 5 * workers
+    if workers <= 1:
+        return 0
+    var smt_penalty = 300 if workers > num_physical_cores() else 0
+    return 30 + 5 * workers + smt_penalty
 
 
 def _choose_workers(M: Int, N: Int, K: Int, max_workers: Int) -> Int:
@@ -415,11 +420,16 @@ def matmul_impl[
     so there is one `parallelize` barrier per matmul. A few rows of A / columns
     of B are packed by more than one worker, which is cheap compared to the
     O(M*N*K) compute and far cheaper than per-K-block barriers.
+
+    Large products use one worker per logical CPU, not per physical core.
+    With one per core, the OS (or a hypervisor such as WSL2's) can place two
+    workers on the same core while another sits idle, and every worker then
+    waits for the slow pair; measured 25-80% faster at n >= 1024 on Zen 5.
     """
     var M = C.layout.shape[0]
     var N = C.layout.shape[1]
     var K = A.layout.shape[1]
-    var workers = _choose_workers(M, N, K, num_performance_cores())
+    var workers = _choose_workers(M, N, K, num_logical_cores())
 
     var grid = _split_grid(M, N, workers, mr, nr)
     var grid_rows = grid[0]
