@@ -1,5 +1,6 @@
 """`Parameter` and `ParamRef`: trainable tensors and references to them."""
 
+from std.memory import ArcPointer
 from std.memory.alloc import unsafe_alloc
 
 from ember.tensor import Tensor, TensorLayout
@@ -7,6 +8,32 @@ from ember.tensor._pointer import DataPointer
 
 comptime _Flag = Scalar[DType.bool]
 comptime _FlagPointer = MutPointer[_Flag, MutUntrackedOrigin]
+
+
+struct _ParamStorage[dtype: DType](Movable):
+    """The memory of a parameter: value, gradient and flag.
+
+    `Parameter` and every `ParamRef` share it through an `ArcPointer`, so it
+    is freed when the last of them is gone.
+    """
+
+    var value: Tensor[Self.dtype]
+    var grad: Tensor[Self.dtype]
+    var has_grad: _FlagPointer
+
+    def __init__(
+        out self,
+        var value: Tensor[Self.dtype],
+        var grad: Tensor[Self.dtype],
+        has_grad: Bool,
+    ):
+        self.value = value^
+        self.grad = grad^
+        self.has_grad = unsafe_alloc[_Flag](1)
+        self.has_grad.unsafe_store(0, has_grad)
+
+    def __deinit__(deinit self):
+        self.has_grad.unsafe_free()
 
 
 struct Parameter[dtype: DType](Copyable):
@@ -17,29 +44,33 @@ struct Parameter[dtype: DType](Copyable):
     like `set_to_none` in PyTorch. Then the next backward pass writes the
     gradient, and later passes add to it.
 
-    The flag is in its own small allocation, so a `ParamRef` stays valid when
-    the `Parameter` moves, for example when its layer moves into a model.
+    The memory is reference-counted and shared with every `ParamRef` to the
+    parameter. A tape or an optimizer that holds a `ParamRef` keeps the
+    memory alive, even after the layer is destroyed, and a `ParamRef` stays
+    valid when the `Parameter` moves.
 
     Parameters:
         dtype: The element type.
     """
 
     var value: Tensor[Self.dtype]
-    """The trainable values."""
+    """A view of the trainable values."""
     var grad: Tensor[Self.dtype]
-    """The gradient. Read it only if `has_grad()` is True."""
-    var _has_grad: _FlagPointer
+    """A view of the gradient. Read it only if `has_grad()` is True."""
+    var _storage: ArcPointer[_ParamStorage[Self.dtype]]
 
     def __init__(out self, var value: Tensor[Self.dtype]):
         """Wrap a tensor as a parameter, with no gradient yet.
 
         Args:
-            value: The initial values.
+            value: The initial values. The parameter takes it over.
         """
-        self.grad = Tensor[Self.dtype](value.layout.shape)
-        self.value = value^
-        self._has_grad = unsafe_alloc[_Flag](1)
-        self._has_grad.unsafe_store(0, False)
+        var grad = Tensor[Self.dtype](value.layout.shape)
+        self.value = value.view()
+        self.grad = grad.view()
+        self._storage = ArcPointer(
+            _ParamStorage[Self.dtype](value^, grad^, False)
+        )
 
     def __init__(out self, *, copy: Self):
         """Deep copy: the value, the gradient and the flag.
@@ -47,14 +78,13 @@ struct Parameter[dtype: DType](Copyable):
         Args:
             copy: The parameter to copy.
         """
-        self.value = copy.value.copy()
-        self.grad = copy.grad.copy()
-        self._has_grad = unsafe_alloc[_Flag](1)
-        self._has_grad.unsafe_store(0, copy._has_grad.unsafe_load(0))
-
-    def __deinit__(deinit self):
-        """Free the flag."""
-        self._has_grad.unsafe_free()
+        var value = copy.value.copy()
+        var grad = copy.grad.copy()
+        self.value = value.view()
+        self.grad = grad.view()
+        self._storage = ArcPointer(
+            _ParamStorage[Self.dtype](value^, grad^, copy.has_grad())
+        )
 
     def has_grad(self) -> Bool:
         """Whether `grad` holds a gradient.
@@ -63,20 +93,21 @@ struct Parameter[dtype: DType](Copyable):
             True after a backward pass reached the parameter, until
             `zero_grad`.
         """
-        return Bool(self._has_grad.unsafe_load(0))
+        return Bool(self._storage[].has_grad.unsafe_load(0))
 
     def zero_grad(mut self):
         """Forget the gradient. The next backward pass overwrites it."""
-        self._has_grad.unsafe_store(0, False)
+        self._storage[].has_grad.unsafe_store(0, False)
 
 
 struct ParamRef[dtype: DType](Copyable):
-    """A non-owning reference to a `Parameter`: its value, gradient and flag.
+    """A shared reference to a `Parameter`: its value, gradient and flag.
 
     Layers return these from `parameters()`. The tape uses them to make
     leaves that share memory with the layer, and optimizers use them to
     update the values in place. Copying a `ParamRef` copies the reference,
-    not the data. A `ParamRef` must not outlive its `Parameter`.
+    not the data. The parameter's memory lives as long as any `ParamRef` to
+    it, so the tape and the optimizers keep it alive.
 
     Parameters:
         dtype: The element type.
@@ -86,18 +117,19 @@ struct ParamRef[dtype: DType](Copyable):
     var _grad: DataPointer[Self.dtype]
     var _has_grad: _FlagPointer
     var _layout: TensorLayout
+    var _storage: ArcPointer[_ParamStorage[Self.dtype]]
 
     def __init__(out self, param: Parameter[Self.dtype]):
         """Refer to a parameter.
 
         Args:
-            param: The parameter. It must stay alive while the reference is
-                used.
+            param: The parameter.
         """
         self._data = param.value.data
         self._grad = param.grad.data
-        self._has_grad = param._has_grad
+        self._has_grad = param._storage[].has_grad
         self._layout = param.value.layout.copy()
+        self._storage = param._storage.copy()
 
     def tensor(self) -> Tensor[Self.dtype]:
         """A non-owning view of the value.

@@ -46,8 +46,9 @@ var opt = SGD[F32](model.parameters(), lr=0.1)
 var tape = Tape[F32]()
 ```
 
-`parameters()` returns references to the parameters of each layer, not copies. The
-optimizer and the tape must not outlive the model. Change a parameter in place, e.g. with
+`parameters()` returns references to the parameters of each layer, not copies. They are
+reference-counted: the memory of a parameter lives as long as the layer, an optimizer or a
+tape refers to it. Change a parameter in place, e.g. with
 `layer.bias.value.rand()`. Do not assign a new tensor to `value` or `grad`: the references
 would then point to the old memory.
 

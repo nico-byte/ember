@@ -53,5 +53,4 @@ def main() raises:
     # --8<-- [end:record]
     # The tape holds views of `batch` and of the parameters of `model`.
     # Mojo frees a value after its last use, so keep both alive until here.
-    _ = batch^
-    _ = model^
+    _ = batch^  # the tape holds a view of the batch

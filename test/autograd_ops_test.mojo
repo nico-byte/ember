@@ -399,12 +399,51 @@ def check_graph_output(mut results: TensorTestResults) raises:
         and String(builtins.open(dir + "/tape.dot").read()) == dot
     )
     results.assert_close(Float64(same), 1, "write_json and write_dot")
-    _ = layer^  # the tape holds views of its parameters
+
+
+def check_param_lifetime(mut results: TensorTestResults) raises:
+    """The tape keeps a layer's parameters alive after the layer is gone."""
+    print("\nTest: tape keeps parameters alive")
+    var tape = Tape[F32]()
+    var w: Value
+    var y: Value
+    var x = tape.input(Tensor[F32]([2, 3], 1.0), name="x")
+    var layer = Linear[F32](3, 4, name="fc")
+    layer.weight.value.fill(0.5)
+    var params = layer.parameters()
+    y = layer(tape, x)
+    w = Value(1)
+    # `layer` is not used after this point, so Mojo destroys it here.
+    # Fill the freed memory with other allocations before the backward pass.
+    var others = List[Tensor[F32]]()
+    for i in range(64):
+        others.append(Tensor[F32]([4 + i % 3, 3], 9.0))
+    var loss = sum(tape, y)
+    tape.backward(loss)
+    # Each output row is 0.5 * 3 + bias 0 = 1.5; 4 outputs per row, 2 rows.
+    results.assert_close(
+        Float64(tape[loss].data.unsafe_load(0)), 12, "loss after layer freed"
+    )
+    # d loss / d w[j, k] = sum over rows of x[r, k] = 2.
+    results.assert_close(
+        Float64(tape.grad(w).data.unsafe_load(5)), 2, "weight gradient"
+    )
+    results.assert_close(Float64(params[0].has_grad()), 1, "flag set")
+    results.assert_close(
+        Float64(params[0].grad_tensor().data.unsafe_load(0)), 2, "shared grad"
+    )
+    tape.reset()
+    # The optimizer's references alone still keep the memory valid.
+    results.assert_close(
+        Float64(params[0].tensor().data.unsafe_load(0)), 0.5, "value kept"
+    )
+    _ = params^  # a view from `tensor()` does not keep `params` alive
 
 
 def autograd_ops_test() raises:
     var results = TensorTestResults()
     check_graph_output(results)
+    check_param_lifetime(results)
     check_all_ops(results)
     check_mlp(results)
     check_shape_errors(results)
