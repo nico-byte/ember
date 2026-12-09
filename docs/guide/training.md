@@ -45,6 +45,11 @@ var opt = SGD[F32](model.parameters(), lr=0.1)
 `fc1.weight`, `fc1.bias`, `fc2.weight`, `fc2.bias`. It raises an error if the number of
 gradients or a shape does not match. The optimizer must not outlive the model.
 
+To train with Adam instead, create `Adam[F32](model.parameters(), lr=1e-3)` and change the
+type of `opt` in `train_step`. `step` is the same. The defaults of `lr`, `beta1`, `beta2`
+and `eps` are those of `torch.optim.Adam`. Adam keeps two running averages for each
+parameter, so it uses twice the memory of the parameters.
+
 Each backward function needs a value from the forward pass. Thus `train_step` keeps `h`, the
 output of `relu`.
 

@@ -47,6 +47,10 @@ note = "`ember.cross_entropy(logits, labels)` on NumPy arrays."
 status = "planned"
 note = "An `ember.SGD(params, lr)` class that updates NumPy arrays in place."
 
+["ember.optim.Adam"]
+status = "planned"
+note = "An `ember.Adam(params, lr)` class that updates NumPy arrays in place."
+
 ["ember.optim.Optimizer"]
 status = "skip"
 note = "A Mojo trait. Python optimizers are plain classes."

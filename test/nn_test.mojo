@@ -4,7 +4,7 @@ from std.python import Python, PythonObject
 from ember import Tensor, relu, relu_backward
 from ember.interop import from_numpy, numpy_view
 from ember.nn import Linear, cross_entropy
-from ember.optim import SGD
+from ember.optim import SGD, Adam
 from test.utils.test_results import TensorTestResults
 
 comptime F32 = DType.float32
@@ -242,6 +242,51 @@ def check_sgd_errors(mut results: TensorTestResults) raises:
     )
 
 
+def check_adam_against_torch(mut results: TensorTestResults) raises:
+    """Five Adam steps on a Linear layer vs torch.optim.Adam."""
+    print("\nTest: Adam vs torch.optim.Adam")
+    var np = Python.import_module("numpy")
+    var torch = Python.import_module("torch")
+
+    # 37 inputs: not a multiple of the SIMD width, so the tail loop runs.
+    var layer = Linear[F32](37, 5)
+    layer.bias.rand()
+    var param = Python.evaluate(
+        "lambda a: __import__('torch').tensor(a, requires_grad=True)"
+    )
+    var w = param(_to_numpy(layer.weight))
+    var b = param(_to_numpy(layer.bias))
+    var t_opt = torch.optim.Adam(
+        Python.list(w, b), lr=0.01, betas=Python.tuple(0.8, 0.99), eps=1e-6
+    )
+    var opt = Adam[F32](
+        layer.parameters(), lr=0.01, beta1=0.8, beta2=0.99, eps=1e-6
+    )
+
+    for _ in range(5):
+        var gw = np.random.standard_normal(Python.list(5, 37)).astype(
+            np.float32
+        )
+        var gb = np.random.standard_normal(Python.list(1, 5)).astype(
+            np.float32
+        )
+        w.grad = torch.from_numpy(gw)
+        b.grad = torch.from_numpy(gb)
+        t_opt.step()
+        opt.step(from_numpy[F32](gw), from_numpy[F32](gb))
+
+    results.assert_close(Float64(opt.steps), 5, "Adam step count")
+    _check(results, "Adam weight after 5 steps", layer.weight, w)
+    _check(results, "Adam bias after 5 steps", layer.bias, b)
+
+    var raised = False
+    try:
+        opt.step(from_numpy[F32](np.zeros(Python.list(5, 37), np.float32)))
+    except:
+        raised = True
+    results.assert_close(Float64(raised), 1, "Adam missing gradient raises")
+
+
 def nn_test() raises:
     var results = TensorTestResults()
     check_mlp_against_autograd(results)
@@ -252,6 +297,7 @@ def nn_test() raises:
     check_backward_params(results)
     check_cross_entropy_errors(results)
     check_sgd_errors(results)
+    check_adam_against_torch(results)
     results.print_summary()
     if results.failed > 0:
         raise Error(String(results.failed) + " nn checks failed")

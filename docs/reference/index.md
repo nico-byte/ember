@@ -10,7 +10,7 @@ To change a page, change the docstring.
 | [`ember.interop`](interop.md) | `from_numpy`, `numpy_view`: tensors from NumPy arrays.        |
 | [`ember.ops`](ops.md)        | `matmul`, `matmul_nt`, `matmul_into`, `matmul_nt_into`, `relu`, `relu_backward`. |
 | [`ember.nn`](nn.md)          | `Linear`, `ParamRef`, `cross_entropy`.                         |
-| [`ember.optim`](optim.md)    | `Optimizer`, `SGD`.                                            |
+| [`ember.optim`](optim.md)    | `Optimizer`, `SGD`, `Adam`.                                    |
 
 The package `ember` exports the most used names. You can write
 `from ember import Tensor, matmul, matmul_nt, relu, relu_backward`. Layers and losses

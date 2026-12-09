@@ -94,6 +94,14 @@ The pages of this site refer to these sources. A public record confirms each ent
     [github.com/pytorch/pytorch](https://github.com/pytorch/pytorch/tree/main/torch/csrc/autograd)
     The location of grad_fn nodes, saved variables, version counters and the engine.
 
+## Optimizers
+
+1. <span id="kingma-2015"></span>D. P. Kingma and J. Ba. Adam: a method for stochastic
+   optimization. ICLR 2015.
+   [arXiv:1412.6980](https://arxiv.org/abs/1412.6980)
+   The Adam update and its bias correction. `ember.optim.Adam` follows it, with the
+   order of operations of `torch.optim.Adam`.
+
 ## Data
 
 1. <span id="sd19"></span>P. J. Grother and K. K. Hanaoka. *NIST Special Database 19:
