@@ -59,6 +59,22 @@ note = "A Mojo trait. Python optimizers are plain classes."
 status = "skip"
 note = "Python optimizers get the NumPy arrays themselves."
 
+["ember.autograd.Tape"]
+status = "skip"
+note = "Python users can use torch.autograd. The tape is for Mojo code."
+
+["ember.autograd.Value"]
+status = "skip"
+note = "Part of the Mojo tape."
+
+["ember.autograd.Node"]
+status = "skip"
+note = "Part of the Mojo tape."
+
+["ember.autograd.BackwardFn"]
+status = "skip"
+note = "Part of the Mojo tape."
+
 ["ember.interop.from_numpy"]
 status = "skip"
 note = "Python has NumPy arrays already; the bindings take them directly."

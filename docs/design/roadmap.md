@@ -6,19 +6,28 @@ complete.
 
 | Stage                       | Contents                                                                                                       | Complete when                                                                 | State       |
 | --------------------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | ----------- |
-| 1. Kernels                  | `matmul_tn` for weight gradients. A matmul that adds into C. Elementwise operations and SGD on all cores.       | The SD19 step is faster with the current hand-written backward functions.     | Not started |
-| 2. Tape core                | Values, parameters, nodes, the backward pass, needs_grad, summary.                                             | The gradients of a chain of two operations match torch.autograd.              | Not started |
-| 3. First operations         | linear, relu, add, mul, sigmoid, tanh, cross_entropy, mse, sum, mean, reshape.                                 | Each operation passes a gradient test against torch.                          | Not started |
-| 4. Modules and optimizers   | Module trait, Linear, SGD and Adam. MNIST and SD19 use the tape.                                               | Accuracy is the same as now. Epoch time does not increase.                    | Not started |
-| 5. Speed                    | Buffer reuse between steps, fused bias and activation, gradient accumulation in matmul.                        | An SD19 epoch is faster than with the hand-written version.                   | Not started |
-| 6. Visualization            | `write_dot` output, and a page that draws a recorded tape.                                                     | The graph of any model shows correctly.                                       | Not started |
+| 1. Tape core                | `Tape`, `Value`, `Node`, record, accumulate, the backward pass, needs_grad, reset, summary.                     | The gradients of a chain of operations match torch.autograd.                  | Complete    |
+| 2. First operations         | linear, relu, add (with bias broadcasting), mul, sigmoid, tanh, cross_entropy, mse, sum, mean, reshape. One file each. | Each operation passes a gradient test against torch.                   | Not started |
+| 3. Kernels                  | `matmul_tn` for weight gradients. A matmul that adds into C. Elementwise operations, SGD and Adam on all cores. A row sum for bias gradients. | The SD19 step is faster with the current hand-written backward functions. | Not started |
+| 4. Modules and optimizers   | `Parameter` (value and gradient), Module trait, Linear on the tape, `opt.step()` and `zero_grad()`. MNIST and SD19 use the tape. Then the hand-written backward functions and `step(*grads)` are removed. | Accuracy is the same as now. Epoch time does not increase. | Not started |
+| 5. Speed                    | `reset()` reuses the buffers of the last step. Fused bias and activation. Gradient accumulation in matmul.     | An SD19 epoch is faster than with the hand-written version.                   | Not started |
+| 6. Visualization            | Kept tensors and totals in `summary()`. `write_dot` output, and a page that draws a recorded tape.             | The graph of any model shows correctly.                                       | Not started |
 
-## Why the kernels come first
+## Why the operations come before the kernels
+
+Stages 1 and 2 test the design: does each gradient match torch? The current kernels are
+correct, so they are sufficient for this. The kernels of stage 3 make the steps faster. Speed
+is a condition only from stage 4, when the experiments move to the tape.
 
 In the [SD19 experiment](../experiments/sd19.md), one step takes about 11 ms. The SGD update
 of the first layer takes 2.3 ms on one thread. The forward matmul takes 3.6 ms, and its
-lower limit is near 3.5 ms. Thus parallel elementwise operations give the largest gain now.
-The tape will use the same kernels.
+lower limit is near 3.5 ms. Thus parallel elementwise operations give the largest gain.
+
+## Not planned
+
+- Higher-order derivatives.
+- In-place changes to recorded values. This is a rule; there is no version counter.
+- Hooks, the GPU, and Python bindings for the tape.
 
 ## Known limits
 

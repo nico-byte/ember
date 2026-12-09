@@ -1,9 +1,9 @@
 # Autograd: a tape of nodes, run in reverse
 
-!!! info "Status: design proposal"
-    A small Mojo 1.2 program showed that a node can store and call a function pointer. Ember
-    does not contain any other part of this design yet. The [roadmap](roadmap.md) gives the
-    stages.
+!!! info "Status: stage 1 of 6"
+    The tape core is in `ember.autograd`: `Tape`, `Value`, `Node` and the backward pass. A
+    test compares its gradients with `torch.autograd`. There are no operations, modules or
+    optimizer integration yet. The [roadmap](roadmap.md) gives the stages.
 
 The forward pass records each operation as a small node on a flat tape. Each node holds a
 pointer to its own backward function. The `backward()` function runs the nodes in reverse
@@ -235,84 +235,104 @@ feature never changes the core.
 
 ### Rules that the core enforces
 
-1. A recorded value does not change until the step ends. The optimizer runs after
-   `backward()`.
+1. A recorded value does not change until `tape.reset()`. The backward functions read the
+   values again. After `backward()`, the tape refuses new records and a second backward
+   pass until the reset.
 2. Parameters are leaf values that share memory with the module. Their gradients accumulate
-   directly in `param.grad`.
-3. The `needs_grad` flag propagates from the parameters. If the output of a node needs no
-   gradient, the node keeps no tensors and the backward pass skips it. Thus `dx` for the
-   input disappears without a special case.
-4. Each operation has a test that compares its gradients with `torch.autograd`.
+   directly in `param.grad` (stage 4).
+3. The `needs_grad` flag propagates from the leaves. If no input of an operation needs a
+   gradient, `record` adds the output but no node. Thus `dx` for the input batch disappears
+   without a special case, and `backward_params` is no longer necessary.
+4. The first gradient that reaches a value becomes its gradient without a copy. Later
+   gradients add to it. Thus no gradient buffer needs zeros first.
+5. Each operation has a test that compares its gradients with `torch.autograd`.
 
 ### The core types
 
-```mojo
-comptime BackwardFn = def(mut Tape, Int) raises thin -> None
-
-struct Node(Copyable, Movable):
-    var name: String          # "linear", for summaries and graphs
-    var inputs: List[Int]     # value ids
-    var output: Int
-    var saved: List[Int]      # value ids that backward needs
-    var attrs: List[Float64]  # scalars, e.g. a leaky-ReLU slope
-    var backward: BackwardFn  # plain function pointer
-
-struct Tape:
-    var values: List[Tensor[F32]]  # storage; a value is an index
-    var grads: List[Tensor[F32]]   # made on first use
-    var needs_grad: List[Bool]
-    var nodes: List[Node]
-
-    def backward(mut self, loss: Int) raises:
-        self.seed(loss)            # dL/dL = 1
-        for i in reversed(range(len(self.nodes))):
-            if self.has_grad(self.nodes[i].output):
-                var f = self.nodes[i].backward
-                f(self, i)
-```
-
-### To add an activation, write one file
+These are in `ember/autograd/tape.mojo`. A value is a `Value` handle, not a bare `Int`, so a
+value cannot be mixed up with a shape or an index.
 
 ```mojo
-# ember/autograd/ops/gelu.mojo
-def gelu(mut tape: Tape, x: Int) raises -> Int:
-    var y = tape.value(gelu_kernel(tape[x]), needs_grad=tape.needs(x))
-    tape.record("gelu", inputs=[x], output=y, saved=[x],
-                backward=gelu_backward)
-    return y
+comptime BackwardFn[dtype: DType] = def(mut Tape[dtype], Int) raises thin -> None
 
-def gelu_backward(mut tape: Tape, i: Int) raises:
-    ref n = tape.nodes[i]
-    tape.accumulate(n.inputs[0],
-        gelu_grad_kernel(tape[n.saved[0]], tape.grad(n.output)))
+struct Value(Equatable, ImplicitlyCopyable, Writable):
+    var id: Int                     # index into the storage of its tape
+
+struct Node[dtype: DType](Copyable):
+    var name: String                # "linear", for summaries and graphs
+    var inputs: List[Value]
+    var output: Value
+    var attrs: List[Float64]        # scalars, e.g. a leaky-ReLU slope
+    var int_attrs: List[Int]        # integer data, e.g. class labels
+    var backward: BackwardFn[dtype] # plain function pointer
+
+struct Tape[dtype: DType](Sized):
+    var nodes: List[Node[dtype]]
+    # values, gradients, needs_grad flags and names are private lists
+
+    def input(mut self, var tensor, *, name="") -> Value   # needs no gradient
+    def leaf(mut self, var tensor, *, name="") -> Value    # needs a gradient
+    def __getitem__(self, v) -> ref Tensor                 # the value
+    def grad(self, v) raises -> ref Tensor                 # its gradient
+    def record(mut self, name, var inputs, var output, backward,
+               *, var attrs=[], var int_attrs=[]) raises -> Value
+    def accumulate(mut self, v, var grad) raises
+    def backward(mut self, loss) raises                    # loss with one element
+    def reset(mut self)
+    def summary(self) -> String
 ```
 
-### Usage
+`backward` runs the nodes in reverse order. It skips a node if no gradient reached its
+output, for example a branch that the loss does not use.
+
+### To add an operation, write one file
+
+```mojo
+# ember/autograd/ops/relu.mojo
+def relu[d: DType](mut tape: Tape[d], x: Value) raises -> Value:
+    return tape.record("relu", [x], ember.ops.relu(tape[x]), _relu_backward[d])
+
+def _relu_backward[d: DType](mut tape: Tape[d], i: Int) raises:
+    var x = tape.nodes[i].inputs[0]     # copy the ids first: see below
+    var y = tape.nodes[i].output
+    tape.accumulate(x, ember.ops.relu_backward(tape[y], tape.grad(y)))
+```
+
+The forward function uses the eager operation from `ember.ops`. Thus the autograd version
+and the eager version share their kernels.
+
+### Usage (stage 4)
 
 ```mojo
 struct MLP(Module):
-    var fc1: Linear
-    var fc2: Linear
+    var fc1: Linear[F32]
+    var fc2: Linear[F32]
 
-    def forward(self, mut tape: Tape, x: Int) raises -> Int:
+    def forward(self, mut tape: Tape[F32], x: Value) raises -> Value:
         var h = relu(tape, self.fc1.forward(tape, x))
         return self.fc2.forward(tape, h)
 
-var tape = Tape()
-var opt = SGD(model.parameters(), lr=0.01)
+var tape = Tape[F32]()
+var opt = Adam[F32](model.parameters(), lr=1e-3)
 for step in range(steps):
-    tape.reset()                   # keeps buffers for the next step
+    tape.reset()
     var x = tape.input(batch_x)    # needs_grad = False
     var loss = cross_entropy(tape, model.forward(tape, x), labels)
     tape.backward(loss)
-    opt.step()
+    opt.step()                     # reads param.grad through each ParamRef
     opt.zero_grad()
 ```
 
+For this, stage 4 adds a `Parameter` type that holds a value and its gradient. `ParamRef`
+then also points to the gradient, and `tape.param(ref)` adds a leaf that shares both buffers.
+The optimizers get `step()` without arguments and `zero_grad()`. The hand-written
+`Linear.backward`, `backward_params` and `step(*grads)` are removed in the same stage.
+
 ### Show the graph
 
-`tape.summary()` prints one row for each node, with shapes and kept tensors. This is the
-planned output for the SD19 network:
+`tape.summary()` prints one row for each node: the operation, the names of its inputs, and the
+shape of its output. The kept tensors and the totals come in stage 6. This is the planned
+output for the SD19 network:
 
 ```text
 #  op             inputs              output          keeps
@@ -328,13 +348,23 @@ this page, for any model.
 
 ### How Mojo affects the design
 
-- Mojo 1.2 can store and call `thin` function pointers. A test program confirmed this. Mojo
-  has no trait objects. Thus Ember uses function pointers, not an `Op` interface.
-- Module and Optimizer are traits with static dispatch. Without trait objects, a Sequential
-  of different layer types is difficult. Thus models start as plain structs with a `forward`
-  function, as in the example.
-- Values use integer ids, not references. Thus the graph needs no lifetimes and no reference
-  counting.
+- Mojo has no trait objects. Thus Ember uses stored `thin` function pointers, not an `Op`
+  interface. The type is recursive: a `Node[dtype]` holds a function that takes
+  `mut Tape[dtype]`, and the tape holds the nodes. Mojo 1.2 accepts this.
+- Module and Optimizer are traits with an associated `dtype`, so a model or a training loop
+  can be generic over the element type. Without trait objects, a Sequential of different
+  layer types is difficult. Thus models start as plain structs with a `forward` function.
+- Values are handles with integer ids, not references. Thus the graph needs no lifetimes and
+  no reference counting. A `List` moves its elements when it grows, so a tensor view stays a
+  view on the tape.
+- `tape[v]` and `tape.grad(v)` borrow the tape immutably. Thus an operation can read two
+  values in one expression, for example `tape[a] * tape[b]`.
+- A backward function holds the tape mutably. Copy the ids out of the node into local
+  variables before you call `tape.grad` or `tape.accumulate`. A field of the node can not
+  be an argument of a call on the same tape.
+- Mojo destroys a value after its last use. If a kernel gets the raw pointer `t.data`, `t` is
+  not used after that, so Mojo can free it before the kernel runs. Keep the tensor alive with
+  `_ = t^` after the kernel call. The tests found this bug in `accumulate`.
 
 ### Extension points
 
@@ -343,7 +373,7 @@ this page, for any model.
 | A new operation    | One file: a forward function that records, a backward function that accumulates, and a gradient test. |
 | A new layer        | A Module struct that uses operations and gives a list of its parameters.                       |
 | A new loss         | An operation with a scalar output. Use a fused form where it is faster.                        |
-| A new optimizer    | A struct with `step()`. It updates the parameters and keeps its own state, for example the Adam moments. |
+| A new optimizer    | A struct that conforms to `Optimizer`. It keeps its own state, for example the Adam moments, and adds its update loop to `kernels/cpu/optim.mojo`. |
 
 ## Ember tape and PyTorch eager autograd
 

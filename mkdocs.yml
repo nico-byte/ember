@@ -89,6 +89,7 @@ nav:
       - ember.interop: reference/interop.md
       - ember.nn: reference/nn.md
       - ember.optim: reference/optim.md
+      - ember.autograd: reference/autograd.md
   - Contributing: contributing.md
   - Bibliography: bibliography.md
   - Changelog: changelog.md

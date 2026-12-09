@@ -5,49 +5,10 @@ from ember import Tensor, relu, relu_backward
 from ember.interop import from_numpy, numpy_view
 from ember.nn import Linear, cross_entropy
 from ember.optim import SGD, Adam
+from test.utils.compare import check_tensor as _check, to_numpy as _to_numpy
 from test.utils.test_results import TensorTestResults
 
 comptime F32 = DType.float32
-
-
-def _to_numpy(t: Tensor[F32]) raises -> PythonObject:
-    var np = Python.import_module("numpy")
-    var shape = Python.list()
-    for dim in t.layout.shape:
-        shape.append(dim)
-    var out = np.zeros(shape, dtype=np.float32)
-    unsafe_memcpy(
-        dest=out.ctypes.data.unsafe_get_as_pointer[F32](),
-        src=t.data,
-        count=t.size,
-    )
-    return out
-
-
-def _check(
-    mut results: TensorTestResults,
-    name: String,
-    got: Tensor[F32],
-    want: PythonObject,
-) raises:
-    """Compare a tensor with a torch tensor (or numpy array) element-wise."""
-    var to_np = Python.evaluate(
-        "lambda t: t.detach().numpy() if hasattr(t, 'detach')"
-        " else __import__('numpy').asarray(t)"
-    )
-    var want_np = to_np(want)
-    var flat = want_np.flatten()
-    var bad = 0
-    for i in range(got.size):
-        var w = Float64(py=flat[i])
-        var g = Float64(got.data.unsafe_load(i))
-        if abs(g - w) > 1e-5 + 1e-4 * abs(w):
-            bad += 1
-            if bad <= 3:
-                results.assert_close(g, w, name + " [" + String(i) + "]")
-    if bad == 0:
-        results.assert_close(0, 0, name)
-        print("✓", name)
 
 
 def check_mlp_against_autograd(mut results: TensorTestResults) raises:
