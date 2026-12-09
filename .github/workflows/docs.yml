@@ -13,8 +13,19 @@ on:
 permissions:
   contents: read
 
+# Only runs that deploy share the `pages` group, where a newer one cancels an
+# older one. A pull request gets a group of its own, and so does a
+# python-package run of a branch, which the build job skips: otherwise it
+# would cancel the deploy of the push it came from.
 concurrency:
-  group: pages
+  group: >-
+    ${{
+      github.event_name == 'pull_request' && format('docs-pr-{0}', github.ref) ||
+      github.event_name == 'workflow_run' &&
+        !startsWith(github.event.workflow_run.head_branch, 'v') &&
+        format('docs-skip-{0}', github.run_id) ||
+      'pages'
+    }}
   cancel-in-progress: true
 
 jobs:
