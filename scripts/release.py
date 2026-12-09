@@ -7,6 +7,7 @@ Usage:
     python scripts/release.py 0.3.0            # release v0.3.0
     python scripts/release.py 0.3.0 --dry-run  # show what would happen
     python scripts/release.py --changelog      # only rewrite CHANGELOG.md
+    python scripts/release.py --notes 0.3.0    # notes of v0.3.0, for gh release
 
 A release:
 
@@ -165,6 +166,31 @@ def build_changelog(new_version: str | None = None) -> tuple[str, str]:
     return "\n".join(parts), new_section
 
 
+def release_notes(version: str) -> str:
+    """The notes of a tagged release, without the heading (for GitHub)."""
+    tag = f"v{version}"
+    tags = release_tags()
+    if tag not in tags:
+        raise ReleaseError(f"There is no release tag {tag}.")
+    i = tags.index(tag)
+    older = tags[i + 1] if i + 1 < len(tags) else None
+    items = commits(f"{older}..{tag}" if older else tag)
+    text = section("", items, repo_url())
+    return text.split("\n", 2)[2]  # drop the "## " heading and the blank line
+
+
+def github_release_command(version: str) -> str:
+    """A shell command that makes the GitHub release of a tagged version."""
+    tag = f"v{version}"
+    pre = " --prerelease" if VERSION_RE.match(version).group(4) else ""
+    return (
+        f"python3 scripts/release.py --notes {version} |\n"
+        f'        gh release create {tag} --verify-tag --title "Ember {tag}"'
+        f" --notes-file -{pre} \\\n"
+        f"        dist/ember_mojo-{version}-*.whl dist/ember_mojo-{version}.tar.gz"
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Release
 # --------------------------------------------------------------------------- #
@@ -238,7 +264,12 @@ def set_version(version: str) -> None:
     PYPROJECT.write_text("".join(lines), encoding="utf-8", newline="\n")
 
     # uv.lock records the project version; `uv lock` updates it.
-    result = subprocess.run(["uv", "lock", "--quiet"], check=False, cwd=ROOT)
+    try:
+        result = subprocess.run(["uv", "lock", "--quiet"], check=False, cwd=ROOT)
+    except FileNotFoundError:
+        raise ReleaseError(
+            "uv is not installed or not on the PATH; it updates uv.lock."
+        ) from None
     if result.returncode != 0:
         raise ReleaseError("`uv lock` failed.")
 
@@ -276,7 +307,17 @@ def release(version: str, dry_run: bool) -> None:
     print("Push both together:\n")
     print(f"    git push --atomic origin {BRANCH} {tag}\n")
     print("To undo before the push:\n")
-    print(f"    git tag -d {tag} && git reset --hard HEAD~1")
+    print(f"    git tag -d {tag} && git reset --hard HEAD~1\n")
+    print("After the push, the python-package workflow tests the wheel, publishes")
+    print(f"it to PyPI and creates the GitHub release {tag} with these notes, the")
+    print("wheel and the sdist. Follow it with:\n")
+    print(
+        "    gh run watch --exit-status $(gh run list --workflow python-package.yml"
+        f" --branch {tag} --limit 1 --json databaseId --jq '.[0].databaseId')\n"
+    )
+    print("If the GitHub release is missing, make it by hand. This needs gh and")
+    print(f"the files that `make wheel` builds for {version}:\n")
+    print(f"    make wheel && {github_release_command(version)}")
 
 
 # --------------------------------------------------------------------------- #
@@ -376,10 +417,17 @@ def main() -> int:
         action="store_true",
         help="only rewrite CHANGELOG.md, with an Unreleased section",
     )
+    parser.add_argument(
+        "--notes",
+        metavar="VERSION",
+        help="print the notes of a tagged release, e.g. for gh release create",
+    )
     args = parser.parse_args()
 
     try:
-        if args.changelog:
+        if args.notes:
+            print(release_notes(args.notes.removeprefix("v")), end="")
+        elif args.changelog:
             CHANGELOG.write_text(build_changelog()[0], encoding="utf-8", newline="\n")
             print(f"Wrote {CHANGELOG.relative_to(ROOT)}")
         elif args.version:
