@@ -153,6 +153,9 @@ def matmul_test() raises:
     check_matmul_nt(results, 67, 129, 300)
     check_matmul_nt(results, 256, 530, 700)
     check_matmul_nt(results, 128, 1024, 2048)
+    # Tile edges: K and N not multiples of the SIMD width or of nr.
+    check_matmul_nt(results, 7, 37, 21)
+    check_matmul_nt(results, 33, 95, 131)
     print("\nTest: matmul_nt shape mismatch raises")
     var nt_raised = False
     try:

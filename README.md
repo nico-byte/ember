@@ -77,7 +77,7 @@ The test digits come from NIST's test partition (`hsf_4`), so no writer is in bo
 A sample is used because all ~400k digits at 128 x 128 would need about 26 GB as float32.
 Change it with `download.py --train N --test N`, and the model with `-D HIDDEN=n -D BATCH=n`.
 
-After 5 epochs Ember reaches 91.7% test accuracy at 6.1 s per epoch.
+After 5 epochs Ember reaches 91.7% test accuracy at 5.2 s per epoch.
 [experiments/sd19/train_torch.py](experiments/sd19/train_torch.py) trains the same model in
 PyTorch to 91.3% at 12.9 s per epoch.
 

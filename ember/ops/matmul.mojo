@@ -360,6 +360,33 @@ def pack_B[
     )
 
 
+def _log2[n: Int]() -> Int:
+    """Floor of log2(n), usable at compile time."""
+    var result = 0
+    var x = n
+    while x > 1:
+        x //= 2
+        result += 1
+    return result
+
+
+@always_inline
+def _transpose_tile[dtype: DType, w: Int](mut rows: Array[SIMD[dtype, w], w]):
+    """Transpose a w x w tile held as w row vectors, in place.
+
+    log2(w) rounds of interleaving row i with row i + w/2 (a perfect
+    shuffle); for w = 16 that is 64 two-source permutes per 256 elements.
+    """
+    comptime half = w // 2
+    comptime for _ in range(_log2[w]()):
+        var shuffled = Array[SIMD[dtype, w], w](fill=SIMD[dtype, w](0))
+        comptime for i in range(half):
+            var pair = rows[i].interleave(rows[i + half])
+            shuffled[2 * i] = pair.slice[w, offset=0]()
+            shuffled[2 * i + 1] = pair.slice[w, offset=w]()
+        rows = shuffled^
+
+
 @always_inline
 def pack_B_transposed[
     dtype: DType, //, nr: Int
@@ -368,14 +395,36 @@ def pack_B_transposed[
 
     `Bt` is the (cols x rows) block of B^T, so each column of B is a
     contiguous row of `Bt`. The output layout is the same as `pack_B`'s.
+
+    Works in w x w tiles (w = SIMD width): load w rows of `Bt`, transpose
+    them in registers, and store w contiguous panel rows. Edges that do not
+    fill a tile are copied one element at a time.
     """
+    comptime w = simd_width_of[dtype]()
     var cols = Bt.layout.shape[0]
     var rows = Bt.layout.shape[1]
     var row_stride = Bt.layout.strides[0]
+    var tiled_rows = rows // w * w
     for j in range(0, cols, nr):
         var dst_ptr = Bc_buffer.unsafe_offset(j * rows)
         var panel_cols = min(cols - j, nr)
-        for l in range(panel_cols):
+        var tiled_cols = panel_cols // w * w
+        for l0 in range(0, tiled_cols, w):
+            var src_ptr = Bt.data.unsafe_offset((j + l0) * row_stride)
+            for kk0 in range(0, tiled_rows, w):
+                var tile = Array[SIMD[dtype, w], w](fill=SIMD[dtype, w](0))
+                comptime for i in range(w):
+                    tile[i] = src_ptr.unsafe_load[width=w](i * row_stride + kk0)
+                _transpose_tile(tile)
+                comptime for q in range(w):
+                    dst_ptr.unsafe_store((kk0 + q) * nr + l0, tile[q])
+            for l in range(l0, l0 + w):
+                for kk in range(tiled_rows, rows):
+                    dst_ptr.unsafe_store(
+                        kk * nr + l,
+                        Bt.data.unsafe_load((j + l) * row_stride + kk),
+                    )
+        for l in range(tiled_cols, panel_cols):
             var src_ptr = Bt.data.unsafe_offset((j + l) * row_stride)
             for kk in range(rows):
                 dst_ptr.unsafe_store(kk * nr + l, src_ptr.unsafe_load(kk))
