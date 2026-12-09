@@ -46,3 +46,37 @@ def relu_backward[
         grad_input.data, output.data, grad_output.data, grad_output.size
     )
     return grad_input^
+
+
+def sigmoid[dtype: DType](x: Tensor[dtype]) -> Tensor[dtype]:
+    """Sigmoid activation: 1 / (1 + exp(-x)).
+
+    Args:
+        x: The input tensor.
+
+    Parameters:
+        dtype: The element type.
+
+    Returns:
+        A new tensor with the same shape.
+    """
+    var output = Tensor[dtype].uninitialized(x.layout.shape)
+    unary[activation.sigmoid[dtype, ...]](output.data, x.data, x.size)
+    return output^
+
+
+def tanh[dtype: DType](x: Tensor[dtype]) -> Tensor[dtype]:
+    """Hyperbolic tangent activation.
+
+    Args:
+        x: The input tensor.
+
+    Parameters:
+        dtype: The element type.
+
+    Returns:
+        A new tensor with the same shape.
+    """
+    var output = Tensor[dtype].uninitialized(x.layout.shape)
+    unary[activation.tanh[dtype, ...]](output.data, x.data, x.size)
+    return output^

@@ -1,0 +1,89 @@
+"""The linear map y = x Wᵀ + b on the tape."""
+
+from ember.autograd.add import _is_row_broadcast
+from ember.autograd.tape import Tape, Value
+from ember.kernels.cpu.elementwise import add, binary
+from ember.kernels.cpu.reduce import sum_rows
+from ember.ops.matmul import matmul, matmul_nt
+from ember.tensor import Tensor
+
+
+def linear[
+    dtype: DType, //
+](mut tape: Tape[dtype], x: Value, weight: Value) raises -> Value:
+    """The linear map y = x Wᵀ, without a bias.
+
+    Parameters:
+        dtype: The element type.
+
+    Args:
+        tape: The tape.
+        x: The input, shape [batch, in_features].
+        weight: The weight, shape [out_features, in_features].
+
+    Returns:
+        The output, shape [batch, out_features].
+
+    Raises:
+        An error if the shapes do not match.
+    """
+    return tape.record(
+        "linear",
+        [x, weight],
+        matmul_nt(tape[x], tape[weight]),
+        _linear_backward[dtype],
+    )
+
+
+def linear[
+    dtype: DType, //
+](mut tape: Tape[dtype], x: Value, weight: Value, bias: Value) raises -> Value:
+    """The linear map y = x Wᵀ + b, as `torch.nn.functional.linear`.
+
+    Parameters:
+        dtype: The element type.
+
+    Args:
+        tape: The tape.
+        x: The input, shape [batch, in_features].
+        weight: The weight, shape [out_features, in_features].
+        bias: The bias, shape [out_features] or [1, out_features].
+
+    Returns:
+        The output, shape [batch, out_features].
+
+    Raises:
+        An error if the shapes do not match.
+    """
+    var y = matmul_nt(tape[x], tape[weight])
+    if not _is_row_broadcast(y.layout.shape, tape[bias].layout.shape):
+        raise Error(
+            "linear: bias shape ",
+            tape[bias].layout,
+            " does not match the output ",
+            y.layout,
+        )
+    var cols = y.layout.shape[1]
+    for i in range(y.layout.shape[0]):
+        var row = y.data.unsafe_offset(i * cols)
+        binary[add[dtype, ...]](row, row, tape[bias].data, cols)
+    return tape.record("linear", [x, weight, bias], y^, _linear_backward[dtype])
+
+
+def _linear_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
+    var x = tape.nodes[i].inputs[0]
+    var weight = tape.nodes[i].inputs[1]
+    var has_bias = len(tape.nodes[i].inputs) == 3
+    var y = tape.nodes[i].output
+    # dx = dy W, dW = dyᵀ x, db = the sum of the rows of dy.
+    if tape.needs_grad(x):
+        tape.accumulate(x, matmul(tape.grad(y), tape[weight]))
+    if tape.needs_grad(weight):
+        tape.accumulate(weight, matmul(tape.grad(y).T(), tape[x]))
+    if has_bias:
+        var bias = tape.nodes[i].inputs[2]
+        if tape.needs_grad(bias):
+            var db = Tensor[dtype].uninitialized(tape[bias].layout.shape)
+            ref dy = tape.grad(y)
+            sum_rows(db.data, dy.data, dy.layout.shape[0], dy.layout.shape[1])
+            tape.accumulate(bias, db^)

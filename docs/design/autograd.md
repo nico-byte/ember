@@ -1,9 +1,11 @@
 # Autograd: a tape of nodes, run in reverse
 
-!!! info "Status: stage 1 of 6"
-    The tape core is in `ember.autograd`: `Tape`, `Value`, `Node` and the backward pass. A
-    test compares its gradients with `torch.autograd`. There are no operations, modules or
-    optimizer integration yet. The [roadmap](roadmap.md) gives the stages.
+!!! info "Status: stages 1 and 2 of 6"
+    `ember.autograd` has the tape core and the first operations: `linear`, `relu`, `sigmoid`,
+    `tanh`, `add` (with a bias broadcast over rows), `mul`, `sum`, `mean`, `reshape`, `mse` and
+    `cross_entropy`. A test compares the output and the gradients of each operation with
+    `torch.autograd`. Modules and the optimizer integration come in stage 4. The
+    [roadmap](roadmap.md) gives the stages.
 
 The forward pass records each operation as a small node on a flat tape. Each node holds a
 pointer to its own backward function. The `backward()` function runs the nodes in reverse
@@ -288,14 +290,17 @@ output, for example a branch that the loss does not use.
 ### To add an operation, write one file
 
 ```mojo
-# ember/autograd/ops/relu.mojo
-def relu[d: DType](mut tape: Tape[d], x: Value) raises -> Value:
-    return tape.record("relu", [x], ember.ops.relu(tape[x]), _relu_backward[d])
+# ember/autograd/relu.mojo
+from ember.autograd.tape import Tape, Value
+from ember.ops.activation import relu as relu_eager, relu_backward
 
-def _relu_backward[d: DType](mut tape: Tape[d], i: Int) raises:
+def relu[dtype: DType, //](mut tape: Tape[dtype], x: Value) raises -> Value:
+    return tape.record("relu", [x], relu_eager(tape[x]), _relu_backward[dtype])
+
+def _relu_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
     var x = tape.nodes[i].inputs[0]     # copy the ids first: see below
     var y = tape.nodes[i].output
-    tape.accumulate(x, ember.ops.relu_backward(tape[y], tape.grad(y)))
+    tape.accumulate(x, relu_backward(tape[y], tape.grad(y)))
 ```
 
 The forward function uses the eager operation from `ember.ops`. Thus the autograd version

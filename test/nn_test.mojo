@@ -84,6 +84,9 @@ def check_from_numpy(mut results: TensorTestResults) raises:
     var t = from_numpy[F32](a.T)  # float64, Fortran order
     results.assert_shape_equal(t.layout.shape, [4, 3], "from_numpy shape")
     _check(results, "from_numpy values", t, a.T)
+    var s = from_numpy[F32](np.asarray(np.float32(2.5)))  # a 0-d array
+    results.assert_shape_equal(s.layout.shape, [], "from_numpy 0-d shape")
+    results.assert_close(Float64(s.item()), 2.5, "from_numpy 0-d value")
 
 
 def check_elementwise(mut results: TensorTestResults) raises:

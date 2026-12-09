@@ -1,4 +1,25 @@
 """Automatic differentiation: a tape of recorded operations, run in reverse.
+
+`Tape` records the operations of a forward pass. The operations take the
+tape as their first argument and return a `Value`:
+
+```mojo
+var tape = Tape[DType.float32]()
+var x = tape.input(batch)
+var w = tape.leaf(weight^, name="w")
+var loss = mean(tape, relu(tape, linear(tape, x, w)))
+tape.backward(loss)
+```
 """
 
 from .tape import BackwardFn, Node, Tape, Value
+from .add import add
+from .cross_entropy import cross_entropy
+from .linear import linear
+from .mse import mse
+from .mul import mul
+from .relu import relu
+from .reshape import reshape
+from .sigmoid import sigmoid
+from .sum import mean, sum
+from .tanh import tanh

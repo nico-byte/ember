@@ -35,6 +35,14 @@ note = "`ember.relu(x)` on NumPy arrays."
 status = "planned"
 note = "`ember.relu_backward(grad, x)` on NumPy arrays."
 
+["ember.ops.sigmoid"]
+status = "planned"
+note = "`ember.sigmoid(x)` on NumPy arrays."
+
+["ember.ops.tanh"]
+status = "planned"
+note = "`ember.tanh(x)` on NumPy arrays."
+
 ["ember.nn.Linear"]
 status = "planned"
 note = "A Python class that keeps its weights as NumPy arrays."
@@ -74,6 +82,50 @@ note = "Part of the Mojo tape."
 ["ember.autograd.BackwardFn"]
 status = "skip"
 note = "Part of the Mojo tape."
+
+["ember.autograd.add"]
+status = "skip"
+note = "An operation on the Mojo tape."
+
+["ember.autograd.cross_entropy"]
+status = "skip"
+note = "An operation on the Mojo tape."
+
+["ember.autograd.linear"]
+status = "skip"
+note = "An operation on the Mojo tape."
+
+["ember.autograd.mean"]
+status = "skip"
+note = "An operation on the Mojo tape."
+
+["ember.autograd.mse"]
+status = "skip"
+note = "An operation on the Mojo tape."
+
+["ember.autograd.mul"]
+status = "skip"
+note = "An operation on the Mojo tape."
+
+["ember.autograd.relu"]
+status = "skip"
+note = "An operation on the Mojo tape."
+
+["ember.autograd.reshape"]
+status = "skip"
+note = "An operation on the Mojo tape."
+
+["ember.autograd.sigmoid"]
+status = "skip"
+note = "An operation on the Mojo tape."
+
+["ember.autograd.sum"]
+status = "skip"
+note = "An operation on the Mojo tape."
+
+["ember.autograd.tanh"]
+status = "skip"
+note = "An operation on the Mojo tape."
 
 ["ember.interop.from_numpy"]
 status = "skip"

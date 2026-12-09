@@ -26,9 +26,12 @@ def from_numpy[dtype: DType](array: PythonObject) raises -> Tensor[dtype]:
     """
     var np = Python.import_module("numpy")
     var src = np.ascontiguousarray(array, dtype=np.dtype(String(dtype)))
+    # `ascontiguousarray` makes a 0-d array 1-d: take the shape from the
+    # original array, so a scalar array gives shape [].
+    var original = np.asarray(array)
     var shape = List[Int]()
-    for i in range(Int(py=src.ndim)):
-        shape.append(Int(py=src.shape[i]))
+    for i in range(Int(py=original.ndim)):
+        shape.append(Int(py=original.shape[i]))
 
     var tensor = Tensor[dtype](shape)
     unsafe_memcpy(
