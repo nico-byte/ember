@@ -86,6 +86,7 @@ nav:
       - reference/index.md
       - ember.tensor: reference/tensor.md
       - ember.ops: reference/ops.md
+      - ember.interop: reference/interop.md
       - ember.nn: reference/nn.md
   - Contributing: contributing.md
   - Bibliography: bibliography.md

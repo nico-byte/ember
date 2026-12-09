@@ -1,4 +1,5 @@
 """N-dimensional tensors and their memory layout.
 """
 
-from .tensor import DataPointer, LayoutTensor, Tensor
+from .layout import LayoutTensor
+from .tensor import DataPointer, Tensor

@@ -25,7 +25,8 @@ The first import compiles the kernel for your CPU (about 4 s). See
 ## What's in it
 
 - `Tensor[dtype]`: an N-D row-major tensor with elementwise arithmetic, transposes, reshapes,
-  2D views and `from_numpy`.
+  2D views. NumPy arrays come in through `ember.interop`: `from_numpy` copies, `numpy_view`
+  does not.
 - `matmul` with `torch.matmul` semantics (1-D, 2-D, batched, broadcasting), and `matmul_nt`
   for `a @ b.T` without copying `b.T`.
 - `nn.Linear`, `relu` and `nn.cross_entropy`, with backward functions and an SGD update.

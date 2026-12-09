@@ -1,12 +1,26 @@
-"""The `Tensor` type and its `LayoutTensor` shape and stride description.
+"""The `Tensor` type: storage, element access, arithmetic and shapes.
+
+The loops that do the work are in `ember.kernels.cpu`; the shape and
+strides are a `LayoutTensor` from `ember.tensor.layout`.
 """
 
 from std.memory import unsafe_memcpy, unsafe_memset_zero
 from std.memory.alloc import unsafe_alloc
 from std.sys import simd_width_of
-from std.algorithm import vectorize
-from std.python import Python, PythonObject
 import std.random as random
+
+from ember.tensor.layout import LayoutTensor
+from ember.kernels.cpu.elementwise import (
+    BinaryFn,
+    add,
+    binary,
+    binary_scalar,
+    div,
+    mul,
+    pow,
+    sub,
+)
+from ember.kernels.cpu.transpose import copy_strided, transpose_2d
 
 comptime DataPointer[dtype: DType] = MutPointer[
     Scalar[dtype], MutUntrackedOrigin
@@ -16,112 +30,6 @@ comptime DataPointer[dtype: DType] = MutPointer[
 Parameters:
     dtype: The element type.
 """
-
-
-def _row_major_strides(shape: List[Int]) -> List[Int]:
-    """Strides of a C-contiguous (row-major) tensor with the given shape."""
-    var strides = List[Int](length=len(shape), fill=0)
-    var stride = 1
-    for i in reversed(range(len(shape))):
-        strides[i] = stride
-        stride *= shape[i]
-    return strides^
-
-
-struct LayoutTensor(Copyable, Writable):
-    """Shape and strides of a tensor."""
-
-    var shape: List[Int]
-    """The size of each dimension."""
-    var strides: List[Int]
-    """The element step between neighbours in each dimension."""
-
-    def __init__(out self, shape: List[Int]):
-        """Create a row-major (C-contiguous) layout.
-
-        Args:
-            shape: The size of each dimension.
-        """
-        self.shape = shape.copy()
-        self.strides = _row_major_strides(shape)
-
-    def __init__(out self, shape: List[Int], strides: List[Int]):
-        """Create a layout with explicit strides.
-
-        Args:
-            shape: The size of each dimension.
-            strides: The element step in each dimension.
-        """
-        self.shape = shape.copy()
-        self.strides = strides.copy()
-
-    def __init__(out self, shape: Tuple[Int, Int], strides: Tuple[Int, Int]):
-        """Create a 2D layout with explicit strides.
-
-        Args:
-            shape: The rows and columns.
-            strides: The row stride and the column stride.
-        """
-        self.shape = [shape[0], shape[1]]
-        self.strides = [strides[0], strides[1]]
-
-    def __init__(out self, shape: Tuple[Int, Int]):
-        """Create a 2D row-major layout.
-
-        Args:
-            shape: The rows and columns.
-        """
-        self.shape = [shape[0], shape[1]]
-        self.strides = [shape[1], 1]
-
-    @always_inline
-    def __call__(self, indices: List[Int]) -> Int:
-        """Flat offset of a multi-dimensional index.
-
-        Args:
-            indices: One index for each dimension.
-
-        Returns:
-            The offset of the element from the first element.
-        """
-        var offset = 0
-        for d in range(len(indices)):
-            offset += indices[d] * self.strides[d]
-        return offset
-
-    @always_inline
-    def rank(self) -> Int:
-        """Number of dimensions.
-
-        Returns:
-            The length of `shape`.
-        """
-        return len(self.shape)
-
-    @always_inline
-    def size(self) -> Int:
-        """Number of elements.
-
-        Returns:
-            The product of all dimensions.
-        """
-        var total = 1
-        for dim in self.shape:
-            total *= dim
-        return total
-
-    def write_to(self, mut writer: Some[Writer]):
-        """Write the shape and the strides as text.
-
-        Args:
-            writer: The destination.
-        """
-        writer.write("Shape: ")
-        for dim in self.shape:
-            writer.write(dim, " ")
-        writer.write("| Strides: ")
-        for stride in self.strides:
-            writer.write(stride, " ")
 
 
 struct Tensor[dtype: DType](Copyable):
@@ -271,38 +179,6 @@ struct Tensor[dtype: DType](Copyable):
         tensor.data.unsafe_store(0, value)
         return tensor^
 
-    @staticmethod
-    def from_numpy(array: PythonObject) raises -> Self:
-        """Create a tensor from a NumPy ndarray (copies the data).
-
-        The array is converted to this tensor's dtype and C order first if
-        needed, then copied in one block.
-
-        Args:
-            array: A NumPy array of any dtype and memory order.
-
-        Returns:
-            A new tensor that owns a copy of the data.
-
-        Raises:
-            An error if NumPy cannot convert the array.
-        """
-        var np = Python.import_module("numpy")
-        var src = np.ascontiguousarray(
-            array, dtype=np.dtype(String(Self.dtype))
-        )
-        var shape = List[Int]()
-        for i in range(Int(py=src.ndim)):
-            shape.append(Int(py=src.shape[i]))
-
-        var tensor = Self(shape)
-        unsafe_memcpy(
-            dest=tensor.data,
-            src=src.ctypes.data.unsafe_get_as_pointer[Self.dtype](),
-            count=tensor.size,
-        )
-        return tensor^
-
     def fill(mut self, value: Scalar[Self.dtype]):
         """Set every element to one value.
 
@@ -445,43 +321,18 @@ struct Tensor[dtype: DType](Copyable):
     # ===------------------------------------------------------------------=== #
 
     @always_inline
-    def _binary[
-        op: def[w: Int](SIMD[Self.dtype, w], SIMD[Self.dtype, w]) thin -> SIMD[
-            Self.dtype, w
-        ]
-    ](self, rhs: Self) -> Self:
-        var out = Self(self.layout.shape)
-
-        def body[w: Int](i: Int) {mut out, imm self, imm rhs}:
-            out.data.unsafe_store(
-                i,
-                op[w](
-                    self.data.unsafe_load[width=w](i),
-                    rhs.data.unsafe_load[width=w](i),
-                ),
-            )
-
-        vectorize[Self.simd_width](self.size, body)
-        return out^
+    def _binary[f: BinaryFn[Self.dtype]](self, rhs: Self) -> Self:
+        var result = Self.uninitialized(self.layout.shape)
+        binary[f](result.data, self.data, rhs.data, self.size)
+        return result^
 
     @always_inline
     def _binary_scalar[
-        op: def[w: Int](SIMD[Self.dtype, w], SIMD[Self.dtype, w]) thin -> SIMD[
-            Self.dtype, w
-        ]
+        f: BinaryFn[Self.dtype]
     ](self, rhs: Scalar[Self.dtype]) -> Self:
-        var out = Self(self.layout.shape)
-
-        def body[w: Int](i: Int) {mut out, imm self, imm rhs}:
-            out.data.unsafe_store(
-                i,
-                op[w](
-                    self.data.unsafe_load[width=w](i), SIMD[Self.dtype, w](rhs)
-                ),
-            )
-
-        vectorize[Self.simd_width](self.size, body)
-        return out^
+        var result = Self.uninitialized(self.layout.shape)
+        binary_scalar[f](result.data, self.data, rhs, self.size)
+        return result^
 
     def __add__(self, rhs: Self) -> Self:
         """Add elementwise. Both tensors must have the same number of
@@ -493,7 +344,7 @@ struct Tensor[dtype: DType](Copyable):
         Returns:
             A new tensor with the shape of `self`.
         """
-        return self._binary[_add[Self.dtype, ...]](rhs)
+        return self._binary[add[Self.dtype, ...]](rhs)
 
     def __sub__(self, rhs: Self) -> Self:
         """Subtract elementwise. Both tensors must have the same number of
@@ -505,7 +356,7 @@ struct Tensor[dtype: DType](Copyable):
         Returns:
             A new tensor with the shape of `self`.
         """
-        return self._binary[_sub[Self.dtype, ...]](rhs)
+        return self._binary[sub[Self.dtype, ...]](rhs)
 
     def __mul__(self, rhs: Self) -> Self:
         """Multiply elementwise. Both tensors must have the same number of
@@ -517,7 +368,7 @@ struct Tensor[dtype: DType](Copyable):
         Returns:
             A new tensor with the shape of `self`.
         """
-        return self._binary[_mul[Self.dtype, ...]](rhs)
+        return self._binary[mul[Self.dtype, ...]](rhs)
 
     def __truediv__(self, rhs: Self) -> Self:
         """Divide elementwise. Both tensors must have the same number of
@@ -529,7 +380,7 @@ struct Tensor[dtype: DType](Copyable):
         Returns:
             A new tensor with the shape of `self`.
         """
-        return self._binary[_div[Self.dtype, ...]](rhs)
+        return self._binary[div[Self.dtype, ...]](rhs)
 
     def __pow__(self, rhs: Self) -> Self:
         """Raise to the power of elementwise. Both tensors must have the same number of
@@ -541,7 +392,7 @@ struct Tensor[dtype: DType](Copyable):
         Returns:
             A new tensor with the shape of `self`.
         """
-        return self._binary[_pow[Self.dtype, ...]](rhs)
+        return self._binary[pow[Self.dtype, ...]](rhs)
 
     def __add__(self, rhs: Scalar[Self.dtype]) -> Self:
         """Add each element and one scalar.
@@ -552,7 +403,7 @@ struct Tensor[dtype: DType](Copyable):
         Returns:
             A new tensor with the shape of `self`.
         """
-        return self._binary_scalar[_add[Self.dtype, ...]](rhs)
+        return self._binary_scalar[add[Self.dtype, ...]](rhs)
 
     def __sub__(self, rhs: Scalar[Self.dtype]) -> Self:
         """Subtract each element and one scalar.
@@ -563,7 +414,7 @@ struct Tensor[dtype: DType](Copyable):
         Returns:
             A new tensor with the shape of `self`.
         """
-        return self._binary_scalar[_sub[Self.dtype, ...]](rhs)
+        return self._binary_scalar[sub[Self.dtype, ...]](rhs)
 
     def __mul__(self, rhs: Scalar[Self.dtype]) -> Self:
         """Multiply each element and one scalar.
@@ -574,7 +425,7 @@ struct Tensor[dtype: DType](Copyable):
         Returns:
             A new tensor with the shape of `self`.
         """
-        return self._binary_scalar[_mul[Self.dtype, ...]](rhs)
+        return self._binary_scalar[mul[Self.dtype, ...]](rhs)
 
     def __truediv__(self, rhs: Scalar[Self.dtype]) -> Self:
         """Divide each element and one scalar.
@@ -585,7 +436,7 @@ struct Tensor[dtype: DType](Copyable):
         Returns:
             A new tensor with the shape of `self`.
         """
-        return self._binary_scalar[_div[Self.dtype, ...]](rhs)
+        return self._binary_scalar[div[Self.dtype, ...]](rhs)
 
     def __pow__(self, rhs: Scalar[Self.dtype]) -> Self:
         """Raise to the power of each element and one scalar.
@@ -596,7 +447,7 @@ struct Tensor[dtype: DType](Copyable):
         Returns:
             A new tensor with the shape of `self`.
         """
-        return self._binary_scalar[_pow[Self.dtype, ...]](rhs)
+        return self._binary_scalar[pow[Self.dtype, ...]](rhs)
 
     # ===------------------------------------------------------------------=== #
     # Shape manipulation
@@ -664,11 +515,11 @@ struct Tensor[dtype: DType](Copyable):
         src_strides[axis1] = self.layout.strides[axis2]
         src_strides[axis2] = self.layout.strides[axis1]
 
-        var result = Self(new_shape)
+        var result = Self.uninitialized(new_shape)
         if result.size == 0:
             return result^
         if rank == 2:
-            _transpose_2d(
+            transpose_2d(
                 result.data,
                 self.data,
                 new_shape[0],
@@ -676,82 +527,6 @@ struct Tensor[dtype: DType](Copyable):
                 src_strides[0],
                 src_strides[1],
             )
-            return result^
-
-        # Walk the output in order, stepping the source offset like an
-        # odometer instead of recomputing it from the flat index.
-        var index = List[Int](length=rank, fill=0)
-        var src = 0
-        for flat in range(result.size):
-            result.data.unsafe_store(flat, self.data.unsafe_load(src))
-            var d = rank - 1
-            while d >= 0:
-                index[d] += 1
-                src += src_strides[d]
-                if index[d] < new_shape[d]:
-                    break
-                src -= index[d] * src_strides[d]
-                index[d] = 0
-                d -= 1
+        else:
+            copy_strided(result.data, self.data, new_shape, src_strides)
         return result^
-
-
-comptime _TRANSPOSE_TILE = 32
-
-
-def _transpose_2d[
-    dtype: DType
-](
-    dst: DataPointer[dtype],
-    src: DataPointer[dtype],
-    rows: Int,
-    cols: Int,
-    src_row_stride: Int,
-    src_col_stride: Int,
-):
-    """Write dst[i, j] = src[i * src_row_stride + j * src_col_stride].
-
-    `dst` is a contiguous rows x cols block. Works in square tiles so both the
-    reads and the writes stay within a few cache lines.
-    """
-    for i0 in range(0, rows, _TRANSPOSE_TILE):
-        var i_end = min(i0 + _TRANSPOSE_TILE, rows)
-        for j0 in range(0, cols, _TRANSPOSE_TILE):
-            var j_end = min(j0 + _TRANSPOSE_TILE, cols)
-            for i in range(i0, i_end):
-                var out_row = dst.unsafe_offset(i * cols)
-                var base = i * src_row_stride
-                for j in range(j0, j_end):
-                    out_row.unsafe_store(
-                        j, src.unsafe_load(base + j * src_col_stride)
-                    )
-
-
-# ===----------------------------------------------------------------------=== #
-# Elementwise kernels
-# ===----------------------------------------------------------------------=== #
-
-
-@always_inline
-def _add[d: DType, w: Int](a: SIMD[d, w], b: SIMD[d, w]) -> SIMD[d, w]:
-    return a + b
-
-
-@always_inline
-def _sub[d: DType, w: Int](a: SIMD[d, w], b: SIMD[d, w]) -> SIMD[d, w]:
-    return a - b
-
-
-@always_inline
-def _mul[d: DType, w: Int](a: SIMD[d, w], b: SIMD[d, w]) -> SIMD[d, w]:
-    return a * b
-
-
-@always_inline
-def _div[d: DType, w: Int](a: SIMD[d, w], b: SIMD[d, w]) -> SIMD[d, w]:
-    return a / b
-
-
-@always_inline
-def _pow[d: DType, w: Int](a: SIMD[d, w], b: SIMD[d, w]) -> SIMD[d, w]:
-    return a**b

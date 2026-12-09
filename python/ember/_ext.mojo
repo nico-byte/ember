@@ -2,14 +2,15 @@
 
 The Python package `ember` checks shapes, dtypes and memory order, makes
 the output array, and calls `gemm` for each 2D product. `gemm` wraps the
-memory of the NumPy arrays in non-owning tensors and runs the Ember kernel.
+memory of the NumPy arrays in non-owning tensors (`ember.interop.numpy_view`) and runs the Ember kernel.
 """
 
 from std.os import abort
 from std.python import Python, PythonObject
 from std.python.bindings import PythonModuleBuilder
 
-from ember import Tensor, matmul_into, matmul_nt_into
+from ember import matmul_into, matmul_nt_into
+from ember.interop import numpy_view
 
 
 @export
@@ -34,29 +35,17 @@ def PyInit__ext() abi("C") -> PythonObject:
         abort(String("ember: cannot create the _ext module: ", e))
 
 
-def _view[
-    dtype: DType
-](array: PythonObject, rows: Int, cols: Int) raises -> Tensor[dtype]:
-    """Non-owning 2D tensor over the memory of a C-contiguous NumPy array."""
-    var ptr = array.ctypes.data.unsafe_get_as_pointer[dtype]()
-    return Tensor[dtype](
-        ptr.unsafe_origin_cast[MutUntrackedOrigin](), (rows, cols)
-    )
-
-
 def _gemm[
     dtype: DType
 ](
     result: PythonObject, a: PythonObject, b: PythonObject, transpose_b: Bool
 ) raises:
-    var m = Int(py=a.shape[0])
-    var k = Int(py=a.shape[1])
-    var n = Int(py=result.shape[1])
-    var c = _view[dtype](result, m, n)
+    # Views without copies; the Python side made the arrays C-contiguous.
+    var c = numpy_view[dtype](result)
     if transpose_b:
-        matmul_nt_into(c, _view[dtype](a, m, k), _view[dtype](b, n, k))
+        matmul_nt_into(c, numpy_view[dtype](a), numpy_view[dtype](b))
     else:
-        matmul_into(c, _view[dtype](a, m, k), _view[dtype](b, k, n))
+        matmul_into(c, numpy_view[dtype](a), numpy_view[dtype](b))
 
 
 def gemm(

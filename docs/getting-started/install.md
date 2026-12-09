@@ -10,7 +10,7 @@ your program imports it from the repository root with `-I .`.
 - **Linux or macOS.** Mojo does not run directly on Windows. On Windows, use WSL 2 with
   Ubuntu.
 - **[uv](https://docs.astral.sh/uv/)** to install Mojo and the Python packages.
-- **Python packages:** NumPy for `Tensor.from_numpy`, and PyTorch for the tests and for the
+- **Python packages:** NumPy for `ember.interop.from_numpy`, and PyTorch for the tests and for the
   comparison scripts. `uv sync` installs all of them.
 
 ## Steps

@@ -13,7 +13,7 @@
 | `Tensor[F32]([2, 3], fill=1.0)`         | Shape [2, 3], all ones.                                |
 | `Tensor[F32].scalar(5.0)`               | Shape [], one element.                                 |
 | `Tensor[F32].uninitialized([2, 3])`     | Shape [2, 3], contents not defined.                    |
-| `Tensor[F32].from_numpy(array)`         | A copy of a NumPy array, converted to `F32` if needed. |
+| `from_numpy[F32](array)`                | A copy of a NumPy array, converted to `F32` if needed. |
 
 Use `uninitialized` only when your code writes every element before it reads one. It saves
 the time to write zeros. Ember uses it for matmul outputs.
@@ -65,8 +65,19 @@ memory of `t`, so:
 
 ## NumPy
 
-`Tensor.from_numpy(array)` accepts an array of any dtype and memory order. NumPy converts it
-to the dtype of the tensor and to C order first. Then Ember copies it in one block.
+The NumPy functions are in `ember.interop`, so that `ember` itself does not import Python:
+
+```mojo
+from ember.interop import from_numpy, numpy_view
+```
+
+`from_numpy[F32](array)` accepts an array of any dtype and memory order. NumPy converts it to
+the dtype of the tensor and to C order first. Then Ember copies it in one block.
+
+`numpy_view[F32](array)` makes no copy. The tensor reads and writes the memory of the array,
+with its shape and strides, so a transposed array becomes a strided view. The dtype must
+match, and the array must outlive the view. The Python package uses it to run the matmul
+on NumPy arrays without copies.
 
 To get data out, the tests copy the memory into a NumPy array. See `_to_numpy` in
 [`test/nn_test.mojo`](https://github.com/nico-byte/ember/blob/master/test/nn_test.mojo).

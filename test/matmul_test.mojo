@@ -3,6 +3,7 @@ from std.utils.numerics import nan
 
 from ember import Tensor, matmul, matmul_nt, matmul_into, matmul_nt_into
 from ember.kernels.cpu import gemm
+from ember.interop import from_numpy
 from test.utils.test_results import TensorTestResults
 
 comptime F32 = DType.float32
@@ -35,9 +36,7 @@ def check_matmul(
 
     var a_np = _random(np, a_shape)
     var b_np = _random(np, b_shape)
-    var result = matmul(
-        Tensor[F32].from_numpy(a_np), Tensor[F32].from_numpy(b_np)
-    )
+    var result = matmul(from_numpy[F32](a_np), from_numpy[F32](b_np))
     var expected = torch.matmul(
         torch.from_numpy(a_np), torch.from_numpy(b_np)
     ).numpy()
@@ -214,9 +213,7 @@ def matmul_test() raises:
     var torch = Python.import_module("torch")
     var c_np = _random(np, [2, 3])
     var d_np = _random(np, [2, 3])
-    var result = matmul(
-        Tensor[F32].from_numpy(c_np), Tensor[F32].from_numpy(d_np).T()
-    )
+    var result = matmul(from_numpy[F32](c_np), from_numpy[F32](d_np).T())
     var expected = torch.matmul(
         torch.from_numpy(c_np), torch.from_numpy(d_np).T
     ).numpy()

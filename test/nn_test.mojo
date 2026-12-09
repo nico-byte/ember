@@ -2,6 +2,7 @@ from std.memory import unsafe_memcpy
 from std.python import Python, PythonObject
 
 from ember import Tensor, relu, relu_backward
+from ember.interop import from_numpy, numpy_view
 from ember.nn import Linear, cross_entropy
 from test.utils.test_results import TensorTestResults
 
@@ -70,7 +71,7 @@ def check_mlp_against_autograd(mut results: TensorTestResults) raises:
     fc2.bias.rand()
 
     # Ember forward / backward.
-    var x = Tensor[F32].from_numpy(x_np)
+    var x = from_numpy[F32](x_np)
     var h = relu(fc1.forward(x))
     var logits = fc2.forward(h)
     var loss_grad = cross_entropy(logits, labels)
@@ -117,9 +118,55 @@ def check_from_numpy(mut results: TensorTestResults) raises:
     print("\nTest: from_numpy conversions")
     var np = Python.import_module("numpy")
     var a = np.arange(12, dtype=np.float64).reshape(3, 4)
-    var t = Tensor[F32].from_numpy(a.T)  # float64, Fortran order
+    var t = from_numpy[F32](a.T)  # float64, Fortran order
     results.assert_shape_equal(t.layout.shape, [4, 3], "from_numpy shape")
     _check(results, "from_numpy values", t, a.T)
+
+
+def check_elementwise(mut results: TensorTestResults) raises:
+    """Arithmetic and relu against numpy; 37 elements leave a SIMD tail."""
+    print("\nTest: elementwise operators")
+    var np = Python.import_module("numpy")
+    var a_np = np.random.standard_normal(Python.list(37)).astype(np.float32)
+    var b_np = (np.random.random(Python.list(37)) + 0.5).astype(np.float32)
+    var a = from_numpy[F32](a_np)
+    var b = from_numpy[F32](b_np)
+    _check(results, "a + b", a + b, a_np + b_np)
+    _check(results, "a - b", a - b, a_np - b_np)
+    _check(results, "a * b", a * b, a_np * b_np)
+    _check(results, "a / b", a / b, a_np / b_np)
+    _check(results, "b ** a", b**a, b_np**a_np)
+    _check(results, "a * 3", a * 3.0, a_np * np.float32(3.0))
+    _check(results, "a - 0.5", a - 0.5, a_np - np.float32(0.5))
+    var y = relu(a)
+    _check(results, "relu", y, np.maximum(a_np, 0))
+    _check(
+        results,
+        "relu_backward",
+        relu_backward(y, b),
+        np.where(a_np > 0, b_np, np.float32(0)),
+    )
+
+
+def check_numpy_view(mut results: TensorTestResults) raises:
+    """numpy_view shares memory, keeps strides, and checks the dtype."""
+    print("\nTest: numpy_view")
+    var np = Python.import_module("numpy")
+    var a_np = np.arange(12, dtype=np.float32).reshape(3, 4)
+    var v = numpy_view[F32](a_np)
+    results.assert_shape_equal(v.layout.shape, [3, 4], "view shape")
+    v[1, 2] = 100.0  # writes through to the array
+    results.assert_close(Float64(py=a_np[1][2]), 100, "view writes the array")
+    # A transposed array is a strided view, not a copy.
+    var t = numpy_view[F32](a_np.T)
+    results.assert_shape_equal(t.layout.shape, [4, 3], "strided view shape")
+    _check(results, "strided view T()", t.T(), a_np)
+    var raised = False
+    try:
+        _ = numpy_view[F32](a_np.astype(np.float64))
+    except:
+        raised = True
+    results.assert_close(Float64(raised), 1, "wrong dtype raises")
 
 
 def check_transpose(mut results: TensorTestResults) raises:
@@ -127,7 +174,7 @@ def check_transpose(mut results: TensorTestResults) raises:
     print("\nTest: transpose")
     var np = Python.import_module("numpy")
     var a_np = np.random.standard_normal(Python.list(70, 45)).astype(np.float32)
-    var a = Tensor[F32].from_numpy(a_np)
+    var a = from_numpy[F32](a_np)
     _check(results, "T() 70x45", a.T(), a_np.T)
     # Non-contiguous source: a 20x30 view into the 70x45 tensor.
     var view = a.slice(5, 7, 20, 30)
@@ -136,7 +183,7 @@ def check_transpose(mut results: TensorTestResults) raises:
     var b_np = np.random.standard_normal(Python.list(3, 4, 5, 6)).astype(
         np.float32
     )
-    var b = Tensor[F32].from_numpy(b_np)
+    var b = from_numpy[F32](b_np)
     _check(
         results, "transpose(1, 3) 4D", b.transpose(1, 3), b_np.swapaxes(1, 3)
     )
@@ -174,6 +221,8 @@ def nn_test() raises:
     var results = TensorTestResults()
     check_mlp_against_autograd(results)
     check_from_numpy(results)
+    check_elementwise(results)
+    check_numpy_view(results)
     check_transpose(results)
     check_backward_params(results)
     check_cross_entropy_errors(results)

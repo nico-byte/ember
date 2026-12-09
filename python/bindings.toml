@@ -43,6 +43,14 @@ note = "A Python class that keeps its weights as NumPy arrays."
 status = "planned"
 note = "`ember.cross_entropy(logits, labels)` on NumPy arrays."
 
+["ember.interop.from_numpy"]
+status = "skip"
+note = "Python has NumPy arrays already; the bindings take them directly."
+
+["ember.interop.numpy_view"]
+status = "skip"
+note = "Used inside the bindings (`_ext.mojo`) to wrap NumPy arrays without a copy."
+
 ["ember.tensor.Tensor"]
 status = "skip"
 note = "Python uses NumPy arrays; the bindings wrap them as tensors without a copy."

@@ -1,0 +1,201 @@
+"""Elementwise loops over contiguous memory, and the arithmetic they apply.
+
+`unary`, `binary` and `binary_scalar` run a SIMD function over every element
+with `vectorize`. The functions themselves (`add`, `relu`, ...) take and
+return SIMD vectors of any width, so the same formula serves every loop and,
+later, GPU kernels.
+"""
+
+from std.algorithm import vectorize
+from std.sys import simd_width_of
+
+from ember.tensor import DataPointer
+
+
+comptime UnaryFn[dtype: DType] = def[w: Int](SIMD[dtype, w]) thin -> SIMD[
+    dtype, w
+]
+"""A function applied to each element: dst = f(a).
+
+Parameters:
+    dtype: The element type.
+"""
+
+comptime BinaryFn[dtype: DType] = def[w: Int](
+    SIMD[dtype, w], SIMD[dtype, w]
+) thin -> SIMD[dtype, w]
+"""A function applied to each pair of elements: dst = f(a, b).
+
+Parameters:
+    dtype: The element type.
+"""
+
+
+@always_inline
+def unary[
+    dtype: DType, //, f: UnaryFn[dtype]
+](dst: DataPointer[dtype], a: DataPointer[dtype], size: Int):
+    """Write dst[i] = f(a[i]) for `size` contiguous elements.
+
+    Parameters:
+        dtype: The element type.
+        f: The function.
+
+    Args:
+        dst: The output; it may be `a` itself.
+        a: The input.
+        size: The number of elements.
+    """
+
+    def body[w: Int](i: Int) {imm dst, imm a}:
+        dst.unsafe_store(i, f[w](a.unsafe_load[width=w](i)))
+
+    vectorize[simd_width_of[dtype]()](size, body)
+
+
+@always_inline
+def binary[
+    dtype: DType, //, f: BinaryFn[dtype]
+](
+    dst: DataPointer[dtype],
+    a: DataPointer[dtype],
+    b: DataPointer[dtype],
+    size: Int,
+):
+    """Write dst[i] = f(a[i], b[i]) for `size` contiguous elements.
+
+    Parameters:
+        dtype: The element type.
+        f: The function.
+
+    Args:
+        dst: The output; it may be `a` or `b`.
+        a: The first input.
+        b: The second input.
+        size: The number of elements.
+    """
+
+    def body[w: Int](i: Int) {imm dst, imm a, imm b}:
+        dst.unsafe_store(
+            i, f[w](a.unsafe_load[width=w](i), b.unsafe_load[width=w](i))
+        )
+
+    vectorize[simd_width_of[dtype]()](size, body)
+
+
+@always_inline
+def binary_scalar[
+    dtype: DType, //, f: BinaryFn[dtype]
+](dst: DataPointer[dtype], a: DataPointer[dtype], b: Scalar[dtype], size: Int,):
+    """Write dst[i] = f(a[i], b) for `size` contiguous elements.
+
+    Parameters:
+        dtype: The element type.
+        f: The function.
+
+    Args:
+        dst: The output; it may be `a`.
+        a: The input.
+        b: The scalar second operand.
+        size: The number of elements.
+    """
+
+    def body[w: Int](i: Int) {imm dst, imm a, imm b}:
+        dst.unsafe_store(i, f[w](a.unsafe_load[width=w](i), SIMD[dtype, w](b)))
+
+    vectorize[simd_width_of[dtype]()](size, body)
+
+
+# ===----------------------------------------------------------------------=== #
+# Arithmetic
+# ===----------------------------------------------------------------------=== #
+
+
+@always_inline
+def add[d: DType, w: Int](a: SIMD[d, w], b: SIMD[d, w]) -> SIMD[d, w]:
+    """The sum a + b.
+
+    Parameters:
+        d: The element type.
+        w: The SIMD width.
+
+    Args:
+        a: The first operand.
+        b: The second operand.
+
+    Returns:
+        The elementwise sum.
+    """
+    return a + b
+
+
+@always_inline
+def sub[d: DType, w: Int](a: SIMD[d, w], b: SIMD[d, w]) -> SIMD[d, w]:
+    """The difference a - b.
+
+    Parameters:
+        d: The element type.
+        w: The SIMD width.
+
+    Args:
+        a: The first operand.
+        b: The second operand.
+
+    Returns:
+        The elementwise difference.
+    """
+    return a - b
+
+
+@always_inline
+def mul[d: DType, w: Int](a: SIMD[d, w], b: SIMD[d, w]) -> SIMD[d, w]:
+    """The product a * b.
+
+    Parameters:
+        d: The element type.
+        w: The SIMD width.
+
+    Args:
+        a: The first operand.
+        b: The second operand.
+
+    Returns:
+        The elementwise product.
+    """
+    return a * b
+
+
+@always_inline
+def div[d: DType, w: Int](a: SIMD[d, w], b: SIMD[d, w]) -> SIMD[d, w]:
+    """The quotient a / b.
+
+    Parameters:
+        d: The element type.
+        w: The SIMD width.
+
+    Args:
+        a: The dividend.
+        b: The divisor.
+
+    Returns:
+        The elementwise quotient.
+    """
+    return a / b
+
+
+@always_inline
+def pow[d: DType, w: Int](a: SIMD[d, w], b: SIMD[d, w]) -> SIMD[d, w]:
+    """The power a ** b.
+
+    Parameters:
+        d: The element type.
+        w: The SIMD width.
+
+    Args:
+        a: The base.
+        b: The exponent.
+
+    Returns:
+        The elementwise power.
+    """
+    return a**b

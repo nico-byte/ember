@@ -1,7 +1,12 @@
 """Activation functions and their backward functions.
+
+The formulas are in `ember.kernels.cpu.activation`; these functions make
+the output tensor and run a formula over every element.
 """
 
 from ember.tensor import Tensor
+from ember.kernels.cpu import activation
+from ember.kernels.cpu.elementwise import binary, unary
 
 
 def relu[dtype: DType](x: Tensor[dtype]) -> Tensor[dtype]:
@@ -16,9 +21,8 @@ def relu[dtype: DType](x: Tensor[dtype]) -> Tensor[dtype]:
     Returns:
         A new tensor with the same shape.
     """
-    var output = Tensor[dtype](x.layout.shape)
-    for i in range(x.size):
-        output.data.unsafe_store(i, max(x.data.unsafe_load(i), 0))
+    var output = Tensor[dtype].uninitialized(x.layout.shape)
+    unary[activation.relu[dtype, ...]](output.data, x.data, x.size)
     return output^
 
 
@@ -37,8 +41,8 @@ def relu_backward[
     Returns:
         The gradient with respect to the input of `relu`.
     """
-    var grad_input = Tensor[dtype](grad_output.layout.shape)
-    for i in range(grad_output.size):
-        if output.data.unsafe_load(i) > 0:
-            grad_input.data.unsafe_store(i, grad_output.data.unsafe_load(i))
+    var grad_input = Tensor[dtype].uninitialized(grad_output.layout.shape)
+    binary[activation.relu_grad[dtype, ...]](
+        grad_input.data, output.data, grad_output.data, grad_output.size
+    )
     return grad_input^

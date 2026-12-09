@@ -15,6 +15,7 @@ import std.random as random
 from std.time import perf_counter
 
 from ember import Tensor, relu, relu_backward
+from ember.interop import from_numpy
 from ember.nn import Linear, cross_entropy
 
 comptime F32 = DType.float32
@@ -40,7 +41,7 @@ def load_images(
     var shift = Float64(py=stats[0]) / Float64(py=stats[1])
     _ = np.multiply(x, scale, out=x)
     _ = np.subtract(x, shift, out=x)
-    return Tensor[F32].from_numpy(x)
+    return from_numpy[F32](x)
 
 
 def load_labels(np: PythonObject, name: String) raises -> List[Int]:

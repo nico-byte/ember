@@ -13,6 +13,7 @@ import std.random as random
 from std.time import perf_counter
 
 from ember import Tensor, relu, relu_backward
+from ember.interop import from_numpy
 from ember.nn import Linear, cross_entropy
 
 comptime F32 = DType.float32
@@ -29,7 +30,7 @@ def load_images(np: PythonObject, name: String) raises -> Tensor[F32]:
     var raw = np.load(DATA_DIR + name + ".npy")
     var x = raw.reshape(Int(py=raw.shape[0]), 784).astype(np.float32) / 255.0
     # Mean and standard deviation of the MNIST training pixels.
-    return Tensor[F32].from_numpy((x - 0.1307) / 0.3081)
+    return from_numpy[F32]((x - 0.1307) / 0.3081)
 
 
 def load_labels(np: PythonObject, name: String) raises -> List[Int]:
