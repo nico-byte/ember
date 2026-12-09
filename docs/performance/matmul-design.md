@@ -85,9 +85,19 @@ they are not known, for example on macOS, it uses a 32 KiB 8-way L1d and a 512 K
 - **One parallel region for each matmul.** The kernel divides C into a grid of blocks, one for
   each worker. Each worker has its own packing buffers. There is no synchronization during
   the product.
-- **The grid shape.** The grid first makes as many workers busy as possible. Then it makes
-  the blocks as near to square as possible, counted in whole `mr` and `nr` panels. Square
-  blocks pack the smallest total area of A and B.
+- **The grid shape.** The kernel tries each grid of at most one block for each worker and
+  estimates the time of its largest block: the area of the block (rows x columns of C, in
+  whole `mr` and `nr` panels) plus 160 times its rows plus columns. The second term is the A
+  and B that the block packs. Packing streams from memory, so one packed row or column costs
+  as much as about 160 elements of C. The grid with the smallest estimate wins, even if it
+  leaves a few workers idle.
+
+  An example is the forward matmul of SD19, with C of shape [128, 1024] and 16 workers. With
+  5 x 80 tiles, C has 26 x 13 panels. A 4 x 4 grid uses all workers, but 13 column panels do
+  not divide by 4, and each column of the 67 MB weight is packed by four workers. A 1 x 13
+  grid packs each column once. It is 13 to 18% faster, although three workers have no
+  block. The weight 160 comes from measurements on Zen 5. Smaller values picked tall grids
+  such as 8 x 2, which were up to 25% slower on square products.
 - **The worker count depends on the size.** It costs time to wake the threads: about 40 us for
   2 workers and 75 us for 8 workers. A 64 x 64 product takes about 3 us on the calling
   thread. The kernel estimates the time for 1, 2, 4, ... workers and uses the fastest. Large

@@ -54,35 +54,44 @@ def _choose_workers(M: Int, N: Int, K: Int, max_workers: Int) -> Int:
     return best
 
 
+comptime _PACK_WEIGHT = 160
+"""The cost of one row or column of a block, in elements of C.
+
+A worker computes its whole block (rows x cols of C per step of K) and packs
+its rows of A and its columns of B (rows + cols per step of K). Packing
+streams from memory, while the compute runs from registers and L1, so one
+packed row or column costs as much as many elements of C. Measured on Zen 5
+with 16 workers: 160 picks the fastest grid for the SD19 forward
+(128 x 1024 x 16384), for 256-row products and for square sizes; small
+values pick tall grids that were up to 25% slower on square products.
+"""
+
+
 def _split_grid(
     M: Int, N: Int, workers: Int, mr: Int, nr: Int
 ) -> Tuple[Int, Int]:
     """Split C into a `rows x cols` grid of blocks, at most one per worker.
 
-    Keeps the most workers busy, then minimizes the rows plus columns of the
-    largest block, counted in whole mr / nr panels. That is the amount of A
-    and B each worker loads and packs per unit of output, so near-square
-    blocks win; measured shapes with many thin row or column blocks were
-    up to 30% slower even with less compute per block.
+    Minimizes the time of the largest block: its area (rows x cols of C,
+    rounded up to whole mr / nr panels) plus `_PACK_WEIGHT` times its rows
+    plus columns, the A and B it packs. Thus a grid can leave a few workers
+    idle. For example, a [128, 1024] output on 16 workers with 5 x 80 tiles
+    splits as 1 x 13: every block then packs all 128 rows of A, but each
+    column of B is packed only once, and 13 panels do not split evenly
+    into 4 x 4 blocks.
     """
     var row_panels = (M + mr - 1) // mr
     var col_panels = (N + nr - 1) // nr
     var best_rows = 1
     var best_cols = 1
-    var best_blocks = 0
-    var best_cost = 0
+    var best_cost = -1
     for rows in range(1, min(workers, row_panels) + 1):
-        var cols = min(workers // rows, col_panels)
-        var bm = (row_panels + rows - 1) // rows
-        var bn = (col_panels + cols - 1) // cols
-        # Blocks that actually get work after rounding to whole panels.
-        var blocks = ((row_panels + bm - 1) // bm) * (
-            (col_panels + bn - 1) // bn
-        )
-        var cost = bm * mr + bn * nr
-        if blocks > best_blocks or (blocks == best_blocks and cost < best_cost):
-            best_rows = rows
-            best_cols = cols
-            best_blocks = blocks
-            best_cost = cost
+        for cols in range(1, min(workers // rows, col_panels) + 1):
+            var bm = (row_panels + rows - 1) // rows * mr
+            var bn = (col_panels + cols - 1) // cols * nr
+            var cost = bm * bn + _PACK_WEIGHT * (min(bm, M) + min(bn, N))
+            if best_cost < 0 or cost < best_cost:
+                best_rows = rows
+                best_cols = cols
+                best_cost = cost
     return best_rows, best_cols

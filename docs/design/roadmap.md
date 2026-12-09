@@ -10,7 +10,7 @@ complete.
 | 2. First operations         | linear, relu, add (with bias broadcasting), mul, sigmoid, tanh, cross_entropy, mse, sum, mean, reshape. One file each; `sum` and `mean` share one. | Each operation passes a gradient test against torch.                   | Complete    |
 | 3. Kernels                  | `matmul_tn` for weight gradients. A matmul that adds into C. Elementwise operations, SGD and Adam on all cores. A row sum for bias gradients. | The SD19 step is faster with the current hand-written backward functions. | Complete, see below |
 | 4. Modules and optimizers   | `Parameter` (value and gradient), Module trait, Linear on the tape, `opt.step()` and `zero_grad()`. MNIST and SD19 use the tape. Then the hand-written backward functions and `step(*grads)` are removed. | Accuracy is the same as now. Epoch time does not increase. | Complete, see below |
-| 5. Speed                    | `reset()` reuses the buffers of the last step. Fused bias and activation. Gradient accumulation in matmul. | An SD19 epoch is faster than with the hand-written version.                   | Not started |
+| 5. Speed                    | Measure where a tape step spends its time. A thread grid for the matmul that balances the blocks and packs less. | An SD19 epoch is faster than with the hand-written version.                   | Complete, see below |
 | 6. Visualization            | Kept tensors and totals in `summary()`. `write_dot` output, and a page that draws a recorded tape.             | The graph of any model shows correctly.                                       | Not started |
 
 ## Why the operations come before the kernels
@@ -47,6 +47,34 @@ accuracy were the same in every epoch of both experiments. The epoch times:
 At first, the MNIST epoch took 0.19 s on the tape. A step takes about 160 µs, so fixed costs
 count. `linear` adds the bias row by row with `binary`, and `parallel_vectorize` asked for
 the number of cores before it checked the size. Small loops now return before that call.
+
+## What stage 5 showed
+
+The plan for this stage was to reuse the buffers of the last step in `reset()` and to fuse
+the bias and the activation. A profile of one step showed that this cannot help:
+
+| Step  | Kernels alone | Tape step | Overhead of the tape |
+| ----- | ------------: | --------: | -------------------: |
+| MNIST | 132 µs        | 142 µs    | about 5 µs, with the 5 µs SGD step excluded |
+| SD19  | 10.1 ms       | 10.1 ms   | `reset()` takes 4 µs |
+
+The time is in the matmuls. The forward matmul of SD19 ran at 1180 GFLOP/s, against 1640
+GFLOP/s for a square product with the same number of operations. Its thread grid was the
+cause: 4 x 4 blocks for 13 column panels, and each column of the weight packed four times.
+The new grid rule estimates the time of each grid and picks 1 x 13 for this product. The
+[matmul design](../performance/matmul-design.md) describes the rule.
+
+The SD19 epochs in an A/B test, three rounds of three epochs:
+
+| Version                  | Median epoch | Mean epoch |
+| ------------------------ | -----------: | ---------: |
+| Hand-written (`88deeec`) | 5.06 s       | 5.05 s     |
+| Tape, old grid           | 5.09 s       | 5.27 s     |
+| Tape, new grid           | 4.70 s       | 4.83 s     |
+
+Loss and accuracy were the same in every epoch: the grid changes which thread calculates a
+block, not the order of the sums. Buffer reuse and the fused bias and activation are not
+done. They would save at most the few microseconds of overhead above.
 
 ## Not planned
 

@@ -80,6 +80,8 @@ def _matmul_impl[
     var grid = _split_grid(M, N, workers, mr, nr)
     var grid_rows = grid[0]
     var grid_cols = grid[1]
+    # The grid can leave workers idle; do not wake them.
+    workers = min(workers, grid_rows * grid_cols)
     # Whole panels per block, spread as evenly as the panel counts allow.
     var block_m = ((M + mr - 1) // mr + grid_rows - 1) // grid_rows * mr
     var block_n = ((N + nr - 1) // nr + grid_cols - 1) // grid_cols * nr
