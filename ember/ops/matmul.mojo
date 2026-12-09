@@ -2,7 +2,11 @@
 # https://github.com/YichengDWu/matmul.mojo
 
 from std.algorithm import vectorize
-from std.memory import unsafe_stack_allocation
+from std.memory import (
+    unsafe_memcpy,
+    unsafe_memset_zero,
+    unsafe_stack_allocation,
+)
 from std.memory.alloc import unsafe_alloc
 from std.sys import (
     CompilationTarget,
@@ -251,7 +255,7 @@ def intsqrt[n: Int]() -> Int:
 def pack_A[
     dtype: DType, //, mr: Int
 ](Ac_buffer: DataPointer[dtype], Ac: Tensor[dtype]) -> Tensor[dtype]:
-    """Pack a block of A into column-major `mr`-row panels."""
+    """Pack a block of A into row-major `mr`-row panels (`mr x cols` each)."""
     var rows = Ac.layout.shape[0]
     var cols = Ac.layout.shape[1]
     var row_stride = Ac.layout.strides[0]
@@ -261,31 +265,27 @@ def pack_A[
         var dst_ptr = Ac_buffer.unsafe_offset(i * cols)
         var src_ptr = Ac.data.unsafe_offset(i * row_stride)
         var panel_rows = min(rows - i, mr)
-        for _ in range(cols):
-
-            def pack_col[width: Int](l: Int) {imm}:
-                dst_ptr.unsafe_store(
-                    l,
-                    src_ptr.unsafe_offset(l * row_stride).unsafe_strided_load[
-                        width=width
-                    ](row_stride),
-                )
-
-            vectorize[simd_width_of[dtype]()](panel_rows, pack_col)
-
-            for l in range(panel_rows, mr):
-                dst_ptr.unsafe_store(l, Scalar[dtype](0))
-
-            dst_ptr = dst_ptr.unsafe_offset(mr)
-            src_ptr = src_ptr.unsafe_offset(1)
+        # Row-major panel: each row is a contiguous copy, so packing is a
+        # few memcpys; the micro kernel reads the mr rows as parallel streams.
+        for r in range(panel_rows):
+            unsafe_memcpy(
+                dest=dst_ptr.unsafe_offset(r * cols),
+                src=src_ptr.unsafe_offset(r * row_stride),
+                count=cols,
+            )
+        if panel_rows < mr:
+            unsafe_memset_zero(
+                dst_ptr.unsafe_offset(panel_rows * cols),
+                (mr - panel_rows) * cols,
+            )
 
     for idx in range((rows + mr - 1) // mr):
         pack_panel(idx)
 
-    # NOTE: The strides are a lie and only used for slicing.
-    return Tensor[dtype](
-        Ac_buffer, LayoutTensor((roundup(rows, mr), cols), (1, mr))
-    )
+    # Panels of mr rows are stored one after another, each row-major, so the
+    # row-major layout below is exact; the macro kernel only reads `.data` and
+    # the column count.
+    return Tensor[dtype](Ac_buffer, LayoutTensor((roundup(rows, mr), cols)))
 
 
 @always_inline
@@ -384,19 +384,27 @@ def _split_grid(
 ) -> Tuple[Int, Int]:
     """Split C into a `rows x cols` grid of blocks, at most one per worker.
 
-    Prefers grids that keep the most workers busy, then the one with the least
-    packing work (each worker packs its own rows of A and columns of B).
+    Keeps the most workers busy, then minimizes the rows plus columns of the
+    largest block, counted in whole mr / nr panels. That is the amount of A
+    and B each worker loads and packs per unit of output, so near-square
+    blocks win; measured shapes with many thin row or column blocks were
+    up to 30% slower even with less compute per block.
     """
     var row_panels = (M + mr - 1) // mr
     var col_panels = (N + nr - 1) // nr
     var best_rows = 1
     var best_cols = 1
-    var best_blocks = 1
-    var best_cost = M + N
+    var best_blocks = 0
+    var best_cost = 0
     for rows in range(1, min(workers, row_panels) + 1):
         var cols = min(workers // rows, col_panels)
-        var blocks = rows * cols
-        var cost = (M + rows - 1) // rows + (N + cols - 1) // cols
+        var bm = (row_panels + rows - 1) // rows
+        var bn = (col_panels + cols - 1) // cols
+        # Blocks that actually get work after rounding to whole panels.
+        var blocks = ((row_panels + bm - 1) // bm) * (
+            (col_panels + bn - 1) // bn
+        )
+        var cost = bm * mr + bn * nr
         if blocks > best_blocks or (blocks == best_blocks and cost < best_cost):
             best_rows = rows
             best_cols = cols
@@ -439,8 +447,9 @@ def matmul_impl[
     var grid = _split_grid(M, N, workers, mr, nr)
     var grid_rows = grid[0]
     var grid_cols = grid[1]
-    var block_m = roundup((M + grid_rows - 1) // grid_rows, mr)
-    var block_n = roundup((N + grid_cols - 1) // grid_cols, nr)
+    # Whole panels per block, spread as evenly as the panel counts allow.
+    var block_m = ((M + mr - 1) // mr + grid_rows - 1) // grid_rows * mr
+    var block_n = ((N + nr - 1) // nr + grid_cols - 1) // grid_cols * nr
 
     def block(idx: Int) {imm}:
         var i0 = (idx // grid_cols) * block_m
@@ -540,7 +549,8 @@ def micro_kernel[
 ):
     """C[c_rows, c_cols] (+)= A_panel[mr, k] @ B_panel[k, nr].
 
-    `a_panel`/`b_panel` are packed panels; C is row-major with `c_stride`.
+    `a_panel` is a packed row-major mr x k panel, `b_panel` a packed row-major
+    k x nr panel; C is row-major with `c_stride`.
     With `accumulate` the product is added to C, otherwise it overwrites C
     (which is then never read, so it may be uninitialized). With `padding`,
     only the valid `c_rows x c_cols` part of the tile is read and written.
@@ -589,7 +599,7 @@ def micro_kernel[
             ](j)
 
         comptime for i in range(mr):
-            var ar = SIMD[dtype, simd_width](Ar_ptr[])
+            var ar = SIMD[dtype, simd_width](Ar_ptr.unsafe_load(i * k))
             comptime for j in range(0, nr, simd_width):
                 var c = cr_ptr.unsafe_offset(i * nr + j)
                 c.unsafe_store(
@@ -598,8 +608,8 @@ def micro_kernel[
                         br[j // simd_width], c.unsafe_load[width=simd_width]()
                     ),
                 )
-            Ar_ptr = Ar_ptr.unsafe_offset(1)
 
+        Ar_ptr = Ar_ptr.unsafe_offset(1)
         Br_ptr = Br_ptr.unsafe_offset(nr)
 
     # Write the accumulator back to C.
