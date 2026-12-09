@@ -1,6 +1,6 @@
-"""PyTorch reference for examples/mnist/train.mojo: same model, data and SGD.
+"""PyTorch reference for experiments/mnist/train.mojo: same model, data and SGD.
 
-    uv run python examples/mnist/train_torch.py [epochs]
+    uv run python experiments/mnist/train_torch.py [epochs]
 """
 
 import pathlib

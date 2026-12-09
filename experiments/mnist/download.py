@@ -1,4 +1,4 @@
-"""Download MNIST and save it as .npy files for examples/mnist/train.mojo.
+"""Download MNIST and save it as .npy files for experiments/mnist/train.mojo.
 
 Fetches the four original IDX files (~11 MB total) from the mirror that
 torchvision uses, checks their MD5 sums, and writes uint8 arrays to

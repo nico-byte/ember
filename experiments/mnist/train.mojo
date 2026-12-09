@@ -1,9 +1,9 @@
 # Train a 784-128-10 MLP on MNIST with Ember.
 #
-#   uv run python examples/mnist/download.py   # once, ~11 MB
-#   uv run mojo run -I . examples/mnist/train.mojo
+#   uv run python experiments/mnist/download.py   # once, ~11 MB
+#   uv run mojo run -I . experiments/mnist/train.mojo
 #
-# Set the epoch count with -D EPOCHS=n (default 5). examples/mnist/train_torch.py
+# Set the epoch count with -D EPOCHS=n (default 5). experiments/mnist/train_torch.py
 # trains the same model in PyTorch for comparison.
 
 from std.memory import unsafe_memcpy

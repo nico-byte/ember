@@ -1,7 +1,7 @@
 # Ember Makefile
 
 MOJO := uv run mojo
-SOURCES := ember test examples main.mojo benchmark_matmul.mojo
+SOURCES := ember test experiments main.mojo benchmark_matmul.mojo
 
 .PHONY: help test list-tests run bench mnist-data mnist format clean
 
@@ -32,10 +32,10 @@ bench:
 	@$(MOJO) run -I . benchmark_matmul.mojo
 
 mnist-data:
-	@uv run python examples/mnist/download.py
+	@uv run python experiments/mnist/download.py
 
 mnist:
-	@$(MOJO) run -I . examples/mnist/train.mojo
+	@$(MOJO) run -I . experiments/mnist/train.mojo
 
 format:
 	@$(MOJO) format $(SOURCES)

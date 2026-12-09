@@ -8,7 +8,8 @@ Requires **Mojo 1.2.0** (pinned in `pyproject.toml`) and Linux or macOS. On Wind
 ## What's in it
 
 - `Tensor[dtype]`: an N-D row-major tensor with elementwise arithmetic, `transpose`, `T()`,
-  `reshape`, `slice` views, and `from_numpy`.
+  `reshape`, `slice` views, `from_numpy`, and `Tensor.uninitialized` for outputs a kernel
+  fully overwrites.
 - `matmul`: follows `torch.matmul` semantics for 1-D, 2-D and batched N-D inputs, including
   broadcasting of batch dimensions.
 - `relu` and `relu_backward`.
@@ -42,9 +43,11 @@ make bench   # GFLOP/s sweep, written to benchmark_results.svg
 make format
 ```
 
-## Example: MNIST
+## Experiments
 
-[examples/mnist/train.mojo](examples/mnist/train.mojo) trains a 784-128-10 MLP
+### MNIST
+
+[experiments/mnist/train.mojo](experiments/mnist/train.mojo) trains a 784-128-10 MLP
 (Linear, ReLU, Linear) with plain SGD on MNIST.
 
 ```sh
@@ -53,7 +56,56 @@ make mnist        # train for 5 epochs, printing loss and test accuracy
 ```
 
 On a Ryzen 7 9850X3D it reaches about 97.5% test accuracy after 5 epochs and about 98%
-after 20, at 0.22 s per epoch. [examples/mnist/train_torch.py](examples/mnist/train_torch.py)
-trains the same model in PyTorch, which takes 0.19 s per epoch and reaches the same accuracy.
+after 20, at about 0.2 s per epoch.
+[experiments/mnist/train_torch.py](experiments/mnist/train_torch.py) trains the same model in
+PyTorch, which takes 0.19 s per epoch and reaches the same accuracy.
+
+## How the matmul works
+
+The 2-D kernel follows the BLIS design: C is computed in 5 x 80 tiles (on AVX-512; the tile
+is derived from the SIMD width and register count) by a register-blocked micro kernel,
+over packed blocks of A and B.
+
+- **Block sizes from the cache.** The K-block depth `kc` and row block `mc` come from the
+  analytical model of Low et al., *Analytical Modeling Is Enough for High-Performance BLIS*
+  (2016), applied at run time to the L1d/L2 size and associativity the OS reports (Linux
+  `sysconf`). Without that information it assumes a 32 KiB 8-way L1d and 512 KiB 8-way L2.
+  Override with `-D EMBER_KC=n` / `-D EMBER_MC=n` for experiments.
+- **Packing.** A is packed into row-major `mr`-row panels (plain row copies) and B into
+  `nr`-column panels, so the micro kernel streams contiguous memory.
+- **One parallel region per matmul.** C is split into a grid of near-square blocks, one per
+  worker, each with private packing buffers.
+- **Worker count by size.** Small products run on the calling thread (a 64 x 64 matmul
+  takes ~4 us inline vs ~75 us when waking 8 threads); large ones use one worker per
+  logical CPU, which keeps every core equally loaded. Override with `-D EMBER_WORKERS=n`.
+- **No zero-fill.** The first K-block overwrites C, so outputs are allocated uninitialized.
+
+## Performance
+
+`make bench` sweeps square float32 matmuls from 200 to 3973 against NumPy and PyTorch and
+writes `benchmark_results.svg`. Every library gets fresh random inputs per call and the
+faster of one thread per physical or per logical core.
+
+Mean GFLOP/s on a Ryzen 7 9850X3D (Zen 5, 8 cores / 16 threads, AVX-512) under WSL2:
+
+| Sizes     | Ember | NumPy (OpenBLAS) | NumPy (BLIS) | PyTorch (MKL) | zentorch\* |
+| --------- | ----: | ---------------: | -----------: | ------------: | ---------: |
+| 200-1000  |   590 |              400 |          417 |           533 |        787 |
+| 1000-2400 |  1348 |             1029 |         1060 |           771 |       1332 |
+| 2400-4000 |  1585 |             1375 |         1179 |           973 |       1549 |
+
+\* zentorch 2.15 (AMD's ZenDNN plugin for PyTorch), run with `ZENDNNL_MATMUL_WEIGHT_CACHE=0`.
+With its default settings, `torch.ops.zentorch.zentorch_mm` (and the `torch.compile`
+backend) treat B as a constant weight: they repack B *in place* and cache it by address,
+so B is modified and a new tensor at a recycled address gives wrong results (5-10 of 20
+calls with fresh inputs in our tests). Its default-mode numbers are therefore not
+comparable. NumPy-BLIS (conda-forge BLIS 2.1, which does not detect Zen 5, so run with
+`BLIS_ARCH_TYPE=skx`) and zentorch were measured with a separate Python harness using the
+same method.
+
+Per size, zentorch is clearly faster below about 700, the two trade places between 700 and
+2900 (within run-to-run noise of about 10%), and Ember is faster at every size above that.
+For small products, zentorch's OpenMP threads spin briefly between calls while Ember's
+(from Modular's `max` runtime) sleep and must be woken, which dominates the run time.
 
 The GEMM kernel is adapted from [YichengDWu/matmul.mojo](https://github.com/YichengDWu/matmul.mojo).
