@@ -2,6 +2,7 @@
 # Adapted from https://github.com/YichengDWu/matmul.mojo
 
 from std.python import Python, PythonObject
+from std.sys import num_logical_cores, num_physical_cores
 from std.time import perf_counter
 
 from ember import Tensor
@@ -68,25 +69,47 @@ def benchmark_mojo() raises -> Series:
 
 
 def benchmark_python(
-    name: String, randn: PythonObject, matmul: PythonObject
+    name: String,
+    randn: PythonObject,
+    matmul: PythonObject,
+    set_threads: PythonObject,
+    thread_options: List[Int],
 ) raises -> Series:
-    print("Benchmarking", name)
-    for _ in range(WARMUP):
-        _ = matmul(randn(MAX_SIZE, MAX_SIZE), randn(MAX_SIZE, MAX_SIZE))
+    """Time `matmul` per size with each thread count; keep the best mean.
+
+    Library defaults are not always their best setting: OpenBLAS uses one
+    thread per hardware thread, which is much slower than one per physical
+    core for small and mid sizes, and the reverse for large ones.
+    """
+    print("Benchmarking", name, "with threads", thread_options)
+    for threads in thread_options:
+        _ = set_threads(threads)
+        for _ in range(WARMUP // len(thread_options)):
+            _ = matmul(randn(MAX_SIZE, MAX_SIZE), randn(MAX_SIZE, MAX_SIZE))
 
     var series = Series()
     for size in range(MIN_SIZE, MAX_SIZE, STEP):
-        var total = 0.0
-        var best = Float64.MAX
-        for _ in range(NUM_ITER):
-            var a = randn(size, size)
-            var b = randn(size, size)
-            var start = perf_counter()
-            _ = matmul(a, b)
-            var elapsed = perf_counter() - start
-            total += elapsed
-            best = min(best, elapsed)
-        series.add(size, total, best)
+        var best_total = Float64.MAX
+        var best_time = Float64.MAX
+        var best_threads = 0
+        for threads in thread_options:
+            _ = set_threads(threads)
+            var total = 0.0
+            var best = Float64.MAX
+            for _ in range(NUM_ITER):
+                var a = randn(size, size)
+                var b = randn(size, size)
+                var start = perf_counter()
+                _ = matmul(a, b)
+                var elapsed = perf_counter() - start
+                total += elapsed
+                best = min(best, elapsed)
+            if total < best_total:
+                best_total = total
+                best_time = best
+                best_threads = threads
+        print("  threads", best_threads, end="")
+        series.add(size, best_total, best_time)
     return series^
 
 
@@ -104,11 +127,33 @@ def main() raises:
     var np_randn = Python.evaluate(
         "lambda *s: __import__('numpy').random.randn(*s).astype('float32')"
     )
+    # Thread-count setters; each call replaces the previous limit.
+    var np_threads = Python.evaluate(
+        "lambda n: __import__('threadpoolctl').threadpool_limits(n,"
+        " user_api='blas')"
+    )
+    var thread_options: List[Int] = [num_physical_cores()]
+    if num_logical_cores() != num_physical_cores():
+        thread_options.append(num_logical_cores())
 
     var results: List[Tuple[String, Series]] = [
         ("ember", benchmark_mojo()),
-        ("numpy", benchmark_python("numpy", np_randn, np.matmul)),
-        ("torch (CPU)", benchmark_python("torch", torch.randn, torch.matmul)),
+        (
+            "numpy (best of threads)",
+            benchmark_python(
+                "numpy", np_randn, np.matmul, np_threads, thread_options
+            ),
+        ),
+        (
+            "torch CPU (best of threads)",
+            benchmark_python(
+                "torch",
+                torch.randn,
+                torch.matmul,
+                torch.set_num_threads,
+                thread_options,
+            ),
+        ),
     ]
     for ref entry in results:
         ax.plot(sizes, entry[1].mean, "-*", label=entry[0] + " mean")

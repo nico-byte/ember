@@ -10,6 +10,7 @@ from std.sys import (
     simd_width_of,
     size_of,
 )
+from std.sys.defines import get_defined_int
 from std.utils import IndexList
 
 from max.algorithm import parallelize
@@ -326,6 +327,52 @@ def pack_B[
     )
 
 
+comptime _FLOPS_PER_US_PER_CORE = 200_000
+"""Approximate single-core GEMM throughput (200 GFLOP/s), used to estimate
+how long a matmul takes. Measured on Zen 5; only the order of magnitude matters.
+"""
+
+
+@always_inline
+def _parallel_overhead_us(workers: Int) -> Int:
+    """Fixed cost of one `parallelize` call with `workers` busy workers.
+
+    Measured on the `max` CPU runtime: about 38/50/70 us for 2/4/8 workers
+    (waking sleeping threads dominates); zero for running inline.
+    """
+    return 0 if workers <= 1 else 30 + 5 * workers
+
+
+def _choose_workers(M: Int, N: Int, K: Int, max_workers: Int) -> Int:
+    """Pick the worker count that minimizes estimated time for an MxK @ KxN.
+
+    Small products run fastest on the calling thread: a 64x64 matmul takes
+    ~3 us inline but ~70 us on 8 workers. Override with `-D EMBER_WORKERS=n`.
+    """
+    comptime forced = get_defined_int["EMBER_WORKERS", 0]()
+    comptime if forced > 0:
+        return forced
+
+    var flops = 2 * M * N * K
+    var best = 1
+    var best_us = flops // _FLOPS_PER_US_PER_CORE
+    var w = 2
+    while w <= max_workers:
+        var us = flops // (_FLOPS_PER_US_PER_CORE * w) + _parallel_overhead_us(
+            w
+        )
+        if us < best_us:
+            best = w
+            best_us = us
+        w *= 2
+    if max_workers > 1 and best * 2 > max_workers:
+        # Use every core when the largest power of two was best.
+        var us = flops // (_FLOPS_PER_US_PER_CORE * max_workers)
+        if us + _parallel_overhead_us(max_workers) <= best_us:
+            best = max_workers
+    return best
+
+
 def _split_grid(
     M: Int, N: Int, workers: Int, mr: Int, nr: Int
 ) -> Tuple[Int, Int]:
@@ -372,7 +419,7 @@ def matmul_impl[
     var M = C.layout.shape[0]
     var N = C.layout.shape[1]
     var K = A.layout.shape[1]
-    var workers = num_performance_cores()
+    var workers = _choose_workers(M, N, K, num_performance_cores())
 
     var grid = _split_grid(M, N, workers, mr, nr)
     var grid_rows = grid[0]
@@ -403,7 +450,10 @@ def matmul_impl[
         Ac_buffer.unsafe_free()
         Bc_buffer.unsafe_free()
 
-    parallelize(block, grid_rows * grid_cols, workers)
+    if workers == 1:
+        block(0)
+    else:
+        parallelize(block, grid_rows * grid_cols, workers)
 
 
 @always_inline
