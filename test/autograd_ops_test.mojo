@@ -15,7 +15,9 @@ from ember.autograd import (
     sum,
     tanh,
 )
+from ember import Tensor
 from ember.interop import from_numpy
+from ember.nn import Linear
 from test.utils.compare import check_tensor
 from test.utils.test_results import TensorTestResults
 
@@ -324,8 +326,85 @@ def check_shape_errors(mut results: TensorTestResults) raises:
     results.assert_close(Float64(count), 6, "six shape errors raised")
 
 
+def check_graph_output(mut results: TensorTestResults) raises:
+    """summary(), dot() and json() of a small recorded network."""
+    print("\nTest: summary, dot and json")
+    var json = Python.import_module("json")
+    var layer = Linear[F32](3, 4, name="fc")
+    var tape = Tape[F32]()
+    var x = tape.input(Tensor[F32](2, 3), name="x")
+    var h = relu(tape, layer(tape, x))
+    tape.set_name(h, "h")
+    var loss = sum(tape, h)
+    tape.set_name(loss, "loss")
+    tape.backward(loss)
+
+    var want = String(
+        "#  op      inputs                 output     keeps\n",
+        "0  linear  x, fc.weight, fc.bias  %3 [2, 4]  x, fc.weight\n",
+        "1  relu    %3                     h [2, 4]   h\n",
+        "2  sum     h                      loss []\n",
+        "parameters 16 | kept 0.0 MB | grads 0.0 MB\n",
+    )
+    var got = tape.summary()
+    if got != want:
+        print(got)
+    results.assert_close(Float64(got == want), 1, "summary text")
+    results.assert_close(Float64(tape.parameter_count()), 16, "parameter count")
+    # Kept: x (6) and h (8) floats. The weight is kept too, but it is the
+    # layer's memory, not the tape's.
+    results.assert_close(Float64(tape.kept_bytes()), 56, "kept bytes")
+    # Gradients: weight 12, bias 4, %3 8, h 8, loss 1.
+    results.assert_close(Float64(tape.grad_bytes()), 132, "grad bytes")
+
+    var dot = tape.dot()
+    var kept_param = String(
+        'v1 [shape=box, style=filled, fillcolor="#fde2c8", penwidth=2,',
+        ' label="fc.weight\\n[4, 3]"];',
+    )
+    results.assert_close(
+        Float64(dot.find(kept_param) >= 0), 1, "dot: a kept parameter"
+    )
+    results.assert_close(
+        Float64(dot.find("v0 -> n0;") >= 0 and dot.find("n2 -> v5;") >= 0),
+        1,
+        "dot: edges",
+    )
+
+    var graph = json.loads(tape.json())
+    results.assert_close(Float64(len(graph["values"])), 6, "json: six values")
+    results.assert_close(
+        Float64(String(graph["values"][1]["kind"]) == "param"), 1, "json: kind"
+    )
+    results.assert_close(
+        Float64(String(graph["nodes"][0]["keeps"]) == "[0, 1]"),
+        1,
+        "json: keeps",
+    )
+    results.assert_close(
+        Float64(
+            Bool(graph["values"][4]["kept"])
+            and Bool(graph["values"][4]["has_grad"])
+        ),
+        1,
+        "json: flags",
+    )
+
+    var dir = String(Python.import_module("tempfile").mkdtemp())
+    tape.write_json(dir + "/tape.json")
+    tape.write_dot(dir + "/tape.dot")
+    var builtins = Python.import_module("builtins")
+    var same = (
+        String(builtins.open(dir + "/tape.json").read()) == tape.json()
+        and String(builtins.open(dir + "/tape.dot").read()) == dot
+    )
+    results.assert_close(Float64(same), 1, "write_json and write_dot")
+    _ = layer^  # the tape holds views of its parameters
+
+
 def autograd_ops_test() raises:
     var results = TensorTestResults()
+    check_graph_output(results)
     check_all_ops(results)
     check_mlp(results)
     check_shape_errors(results)

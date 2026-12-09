@@ -26,7 +26,9 @@ def mul[
         raise Error(
             "mul: shapes ", tape[a].layout, " and ", tape[b].layout, " differ"
         )
-    return tape.record("mul", [a, b], tape[a] * tape[b], _mul_backward[dtype])
+    return tape.record(
+        "mul", [a, b], tape[a] * tape[b], _mul_backward[dtype], keeps=[a, b]
+    )
 
 
 def _mul_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:

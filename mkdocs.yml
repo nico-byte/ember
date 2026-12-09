@@ -38,6 +38,7 @@ extra_css:
   - stylesheets/ember.css
 extra_javascript:
   - assets/autograd-stepper.js
+  - assets/tape-viewer.js
 
 markdown_extensions:
   - admonition
@@ -71,6 +72,7 @@ nav:
       - Tensors: guide/tensors.md
       - Matmul: guide/matmul.md
       - Training a network: guide/training.md
+      - Showing the graph: guide/visualize.md
       - Testing: guide/testing.md
   - Experiments:
       - MNIST: experiments/mnist.md
@@ -80,7 +82,7 @@ nav:
       - Benchmarks: performance/benchmarks.md
       - Tuning: performance/tuning.md
   - Design:
-      - Autograd (proposal): design/autograd.md
+      - Autograd: design/autograd.md
       - Roadmap: design/roadmap.md
   - API reference:
       - reference/index.md

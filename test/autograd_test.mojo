@@ -159,6 +159,9 @@ def check_leaf_view(mut results: TensorTestResults) raises:
     results.assert_close(
         Float64(tape[v].data.unsafe_load(0)), 5, "leaf shares memory"
     )
+    # `owner.data` is not a use of `owner`: without this, Mojo may free it
+    # before the store above, which then writes to freed memory.
+    _ = owner^
 
 
 def autograd_test() raises:

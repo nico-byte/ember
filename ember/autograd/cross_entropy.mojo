@@ -37,6 +37,7 @@ def cross_entropy[
         Tensor[dtype].scalar(Scalar[dtype](result[0])),
         _cross_entropy_backward[dtype],
         int_attrs=[grad.id],
+        keeps=[grad],
     )
 
 

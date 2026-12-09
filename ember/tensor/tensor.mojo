@@ -211,7 +211,9 @@ struct Tensor[dtype: DType](Copyable):
         """Non-owning view of the whole tensor, with the same layout.
 
         Use it to pass a tensor to `Tape.input` without a copy. The view must
-        not outlive `self`.
+        not outlive `self`. Mojo destroys a value after its last use, and the
+        view is not a use: if `self` is not used after the backward pass,
+        keep it alive with `_ = tensor^` there.
 
         Returns:
             A view into the memory of `self`.

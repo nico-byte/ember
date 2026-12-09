@@ -20,7 +20,13 @@ def relu[dtype: DType, //](mut tape: Tape[dtype], x: Value) raises -> Value:
     Raises:
         An error if the tape already ran its backward pass.
     """
-    return tape.record("relu", [x], relu_eager(tape[x]), _relu_backward[dtype])
+    return tape.record(
+        "relu",
+        [x],
+        relu_eager(tape[x]),
+        _relu_backward[dtype],
+        keep_output=True,
+    )
 
 
 def _relu_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:

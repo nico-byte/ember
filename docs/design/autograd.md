@@ -1,11 +1,12 @@
 # Autograd: a tape of nodes, run in reverse
 
-!!! info "Status: stages 1 to 4 of 6"
+!!! info "Status: complete (stages 1 to 6)"
     `ember.autograd` has the tape core and the first operations: `linear`, `relu`, `sigmoid`,
     `tanh`, `add` (with a bias broadcast over rows), `mul`, `sum`, `mean`, `reshape`, `mse` and
     `cross_entropy`. A test compares the output and the gradients of each operation with
     `torch.autograd`. `Linear` and models with the `Module` trait record on the tape, and the
-    optimizers read the gradients from the parameters. MNIST and SD19 train this way. The
+    optimizers read the gradients from the parameters. MNIST and SD19 train this way.
+    `summary()`, `write_dot` and `write_json` [show the graph](../guide/visualize.md). The
     [roadmap](roadmap.md) gives the stages.
 
 The forward pass records each operation as a small node on a flat tape. Each node holds a
@@ -349,21 +350,23 @@ a parameter's buffer.
 
 ### Show the graph
 
-`tape.summary()` prints one row for each node: the operation, the names of its inputs, and the
-shape of its output. The kept tensors and the totals come in stage 6. This is the planned
+`tape.summary()` prints one row for each node: the operation, the names of its inputs, its
+output and the values that its backward function keeps. Each operation names these values
+when it records (`keeps=` and `keep_output=`). The last line gives the totals. This is the
 output for the SD19 network:
 
 ```text
-#  op             inputs              output          keeps
-0  linear         x, fc1.W, fc1.b     a1 [128,1024]   x, fc1.W
-1  relu           a1                  h  [128,1024]   a1 > 0
-2  linear         h, fc2.W, fc2.b     z  [128,10]     h, fc2.W
-3  cross_entropy  z, labels           loss []         softmax(z)
-parameters 16,788,490 · kept 9.1 MB · grads 67.2 MB
+#  op             inputs                   output            keeps
+0  linear         x, fc1.weight, fc1.bias  %3 [128, 1024]    x, fc1.weight
+1  relu           %3                       h [128, 1024]     h
+2  linear         h, fc2.weight, fc2.bias  logits [128, 10]  h, fc2.weight
+3  cross_entropy  logits                   loss []           d_cross_entropy
+parameters 16,788,490 | kept 8.9 MB | grads 68.2 MB
 ```
 
-`tape.write_dot(path)` writes a Graphviz file. Graphviz draws it like the figure at the top of
-this page, for any model.
+`tape.write_dot(path)` writes a Graphviz file, and `tape.write_json(path)` writes a file for
+the viewer in the [guide](../guide/visualize.md), which draws any recorded model in the
+browser.
 
 ### How Mojo affects the design
 

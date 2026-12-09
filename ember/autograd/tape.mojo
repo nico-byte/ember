@@ -6,6 +6,7 @@ the nodes in the reverse order of their recording.
 """
 
 from std.memory import unsafe_memcpy
+from std.sys import size_of
 
 from ember.kernels.cpu.elementwise import add, binary
 from ember.nn.param import ParamRef
@@ -74,6 +75,9 @@ struct Node[dtype: DType](Copyable):
     """Scalar settings that the backward function needs, e.g. a slope."""
     var int_attrs: List[Int]
     """Integer data that the backward function needs, e.g. class labels."""
+    var keeps: List[Value]
+    """The values whose data the backward function reads, e.g. the input of
+    a linear layer. Summaries and graphs show them."""
     var backward: BackwardFn[Self.dtype]
     """The backward function."""
 
@@ -85,6 +89,7 @@ struct Node[dtype: DType](Copyable):
         backward: BackwardFn[Self.dtype],
         var attrs: List[Float64],
         var int_attrs: List[Int],
+        var keeps: List[Value] = [],
     ):
         """Create a node.
 
@@ -95,6 +100,7 @@ struct Node[dtype: DType](Copyable):
             backward: The backward function.
             attrs: Scalar settings for the backward function.
             int_attrs: Integer data for the backward function.
+            keeps: The values whose data the backward function reads.
         """
         self.name = name
         self.inputs = inputs^
@@ -102,6 +108,7 @@ struct Node[dtype: DType](Copyable):
         self.backward = backward
         self.attrs = attrs^
         self.int_attrs = int_attrs^
+        self.keeps = keeps^
 
 
 struct Tape[dtype: DType](Sized):
@@ -339,6 +346,15 @@ struct Tape[dtype: DType](Sized):
             return self._names[v.id]
         return String(v)
 
+    def set_name(mut self, v: Value, name: String):
+        """Name a value for summaries and graphs, e.g. `h`.
+
+        Args:
+            v: The value.
+            name: The name.
+        """
+        self._names[v.id] = name
+
     def __len__(self) -> Int:
         """The number of values.
 
@@ -360,6 +376,8 @@ struct Tape[dtype: DType](Sized):
         *,
         var attrs: List[Float64] = [],
         var int_attrs: List[Int] = [],
+        var keeps: List[Value] = [],
+        keep_output: Bool = False,
     ) raises -> Value:
         """Add the output of an operation and, if it needs a gradient, a node.
 
@@ -372,6 +390,10 @@ struct Tape[dtype: DType](Sized):
             backward: The backward function of the operation.
             attrs: Scalar settings for the backward function.
             int_attrs: Integer data for the backward function.
+            keeps: The input values whose data the backward function reads.
+                They only change the summary and the graph.
+            keep_output: True if the backward function reads the output,
+                as for `relu`.
 
         Returns:
             The handle of the output.
@@ -387,10 +409,12 @@ struct Tape[dtype: DType](Sized):
         for v in inputs:
             needs = needs or self._needs_grad[v.id]
         var out = self._add_value(output^, needs, "")
+        if keep_output:
+            keeps.append(out)
         if needs:
             self.nodes.append(
                 Node[Self.dtype](
-                    name, inputs^, out, backward, attrs^, int_attrs^
+                    name, inputs^, out, backward, attrs^, int_attrs^, keeps^
                 )
             )
         return out
@@ -499,26 +523,304 @@ struct Tape[dtype: DType](Sized):
     # Summary
     # ===------------------------------------------------------------------=== #
 
+    def _shape_text(self, v: Value) -> String:
+        var out = String("[")
+        ref shape = self._values[v.id].layout.shape
+        for i in range(len(shape)):
+            if i > 0:
+                out += ", "
+            out += String(shape[i])
+        return out + "]"
+
+    def _kept(self) -> List[Bool]:
+        var kept = List[Bool](length=len(self._values), fill=False)
+        for n in self.nodes:
+            for v in n.keeps:
+                kept[v.id] = True
+        return kept^
+
+    def _produced(self) -> List[Bool]:
+        var produced = List[Bool](length=len(self._values), fill=False)
+        for n in self.nodes:
+            produced[n.output.id] = True
+        return produced^
+
+    def _kind(self, v: Value, produced: List[Bool]) -> String:
+        if self._param_of[v.id] >= 0:
+            return "param"
+        if produced[v.id]:
+            return "op"
+        if self._needs_grad[v.id]:
+            return "leaf"
+        return "input"
+
+    def parameter_count(self) -> Int:
+        """The number of elements in the parameters on the tape.
+
+        Returns:
+            The sum of the sizes of the values that `param` added.
+        """
+        var count = 0
+        for v in range(len(self._values)):
+            if self._param_of[v] >= 0:
+                count += self._values[v].size
+        return count
+
+    def kept_bytes(self) -> Int:
+        """The memory of the values that backward functions read.
+
+        Parameters are not counted: they are memory of their layers.
+
+        Returns:
+            The bytes of the kept values, each counted once.
+        """
+        var kept = self._kept()
+        var total = 0
+        for v in range(len(self._values)):
+            if kept[v] and self._param_of[v] < 0:
+                total += self._values[v].size
+        return total * size_of[Scalar[Self.dtype]]()
+
+    def grad_bytes(self) -> Int:
+        """The memory of the gradients that the backward pass wrote.
+
+        Returns:
+            The bytes of the gradients, including those of the parameters.
+        """
+        var total = 0
+        for v in range(len(self._values)):
+            if self._has_grad[v]:
+                total += self._values[v].size
+        return total * size_of[Scalar[Self.dtype]]()
+
     def summary(self) -> String:
-        """One line for each node: its operation, inputs and output shape.
+        """A table of the nodes and a line with totals.
+
+        Each row gives the operation, the names of its inputs, its output
+        with the shape, and the values that its backward function keeps. The
+        last line gives the number of parameter elements, the memory of the
+        kept values and the memory of the gradients:
+
+        ```text
+        #  op             inputs                    output              keeps
+        0  linear         x, fc1.weight, fc1.bias   %4 [128, 1024]      x, fc1.weight
+        1  relu           %4                        h [128, 1024]       h
+        ...
+        parameters 16,788,490 | kept 9.4 MB | grads 67.2 MB
+        ```
 
         Returns:
             The table as text.
         """
-        var out = String("#  op  inputs  ->  output\n")
+        var rows = List[List[String]]()
+        rows.append(["#", "op", "inputs", "output", "keeps"])
         for i in range(len(self.nodes)):
             ref n = self.nodes[i]
-            var line = String(i, "  ", n.name, "  ")
+            var inputs = String()
             for j in range(len(n.inputs)):
                 if j > 0:
-                    line += ", "
-                line += self.name(n.inputs[j])
-            line += String(
-                "  ->  ",
-                self.name(n.output),
-                " ",
-                self._values[n.output.id].layout.shape,
-                "\n",
+                    inputs += ", "
+                inputs += self.name(n.inputs[j])
+            var keeps = String()
+            for j in range(len(n.keeps)):
+                if j > 0:
+                    keeps += ", "
+                keeps += self.name(n.keeps[j])
+            rows.append(
+                [
+                    String(i),
+                    n.name,
+                    inputs,
+                    self.name(n.output) + " " + self._shape_text(n.output),
+                    keeps,
+                ]
             )
-            out += line
+        var widths = List[Int](length=5, fill=0)
+        for r in rows:
+            for c in range(5):
+                widths[c] = max(widths[c], len(r[c].codepoints()))
+        var out = String()
+        for r in rows:
+            var line = String()
+            for c in range(5):
+                line += r[c]
+                if c < 4:
+                    line += " " * (widths[c] - len(r[c].codepoints()) + 2)
+            out += String(line.rstrip()) + "\n"
+        out += String(
+            "parameters ",
+            _thousands(self.parameter_count()),
+            " | kept ",
+            _megabytes(self.kept_bytes()),
+            " | grads ",
+            _megabytes(self.grad_bytes()),
+            "\n",
+        )
         return out
+
+    def dot(self) -> String:
+        """The recorded graph in the DOT language of Graphviz.
+
+        Values are boxes and operations are ellipses. Parameters are orange,
+        inputs gray, and values that a backward function keeps have a thick
+        border. A dashed edge goes from a kept value to the operation that
+        keeps it, if that value is not an input of the operation.
+
+        Returns:
+            The graph as text. `dot -Tsvg` draws it.
+        """
+        var produced = self._produced()
+        var kept = self._kept()
+        var out = String(
+            'digraph tape {\n  rankdir=LR;\n  node [fontname="Helvetica",'
+            " fontsize=10];\n"
+        )
+        for v in range(len(self._values)):
+            var kind = self._kind(Value(v), produced)
+            var style = String("shape=box")
+            if kind == "param":
+                style += ', style=filled, fillcolor="#fde2c8"'
+            elif kind == "input":
+                style += ', style=filled, fillcolor="#eeeeee"'
+            if kept[v]:
+                style += ", penwidth=2"
+            out += String(
+                "  v",
+                v,
+                " [",
+                style,
+                ', label="',
+                _dot_escape(self.name(Value(v))),
+                "\\n",
+                self._shape_text(Value(v)),
+                '"];\n',
+            )
+        for i in range(len(self.nodes)):
+            ref n = self.nodes[i]
+            out += String(
+                "  n",
+                i,
+                ' [shape=ellipse, label="',
+                _dot_escape(n.name),
+                '"];\n',
+            )
+            for v in n.inputs:
+                out += String("  v", v.id, " -> n", i, ";\n")
+            out += String("  n", i, " -> v", n.output.id, ";\n")
+            for v in n.keeps:
+                if v not in n.inputs and v != n.output:
+                    out += String("  v", v.id, " -> n", i, " [style=dashed];\n")
+        return out + "}\n"
+
+    def write_dot(self, path: String) raises:
+        """Write `dot()` to a file.
+
+        Args:
+            path: The file, e.g. `tape.dot`.
+
+        Raises:
+            An error if the file cannot be written.
+        """
+        with open(path, "w") as f:
+            f.write(self.dot())
+
+    def json(self) -> String:
+        """The recorded graph as JSON, for the tape viewer of the docs.
+
+        ```json
+        {"dtype": "float32", "values": [{"id": 0, "name": "x",
+          "shape": [64, 784], "kind": "input", "kept": true,
+          "has_grad": false}, ...],
+         "nodes": [{"op": "linear", "inputs": [0, 1, 2], "output": 3,
+          "keeps": [0, 1]}, ...]}
+        ```
+
+        `kind` is `param`, `leaf` (a gradient, no parameter), `input` (no
+        gradient) or `op` (the output of a node).
+
+        Returns:
+            The graph as text.
+        """
+        var produced = self._produced()
+        var kept = self._kept()
+        var out = String('{"dtype": "', String(Self.dtype), '", "values": [')
+        for v in range(len(self._values)):
+            if v > 0:
+                out += ", "
+            out += String(
+                '{"id": ',
+                v,
+                ', "name": "',
+                _json_escape(self.name(Value(v))),
+                '", "shape": ',
+                self._shape_text(Value(v)),
+                ', "kind": "',
+                self._kind(Value(v), produced),
+                '", "kept": ',
+                "true" if kept[v] else "false",
+                ', "has_grad": ',
+                "true" if self._has_grad[v] else "false",
+                "}",
+            )
+        out += '], "nodes": ['
+        for i in range(len(self.nodes)):
+            ref n = self.nodes[i]
+            if i > 0:
+                out += ", "
+            out += String(
+                '{"op": "',
+                _json_escape(n.name),
+                '", "inputs": ',
+                _ids(n.inputs),
+                ', "output": ',
+                n.output.id,
+                ', "keeps": ',
+                _ids(n.keeps),
+                "}",
+            )
+        return out + "]}\n"
+
+    def write_json(self, path: String) raises:
+        """Write `json()` to a file, e.g. to open it in the tape viewer.
+
+        Args:
+            path: The file, e.g. `tape.json`.
+
+        Raises:
+            An error if the file cannot be written.
+        """
+        with open(path, "w") as f:
+            f.write(self.json())
+
+
+def _ids(values: List[Value]) -> String:
+    var out = String("[")
+    for i in range(len(values)):
+        if i > 0:
+            out += ", "
+        out += String(values[i].id)
+    return out + "]"
+
+
+def _thousands(n: Int) -> String:
+    var digits = String(n)
+    var out = String()
+    var count = digits.byte_length()
+    for i in range(count):
+        if i > 0 and (count - i) % 3 == 0:
+            out += ","
+        out += digits[byte=i]
+    return out
+
+
+def _megabytes(bytes: Int) -> String:
+    var tenths = (bytes + 50_000) // 100_000
+    return String(tenths // 10, ".", tenths % 10, " MB")
+
+
+def _dot_escape(text: String) -> String:
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _json_escape(text: String) -> String:
+    return text.replace("\\", "\\\\").replace('"', '\\"')

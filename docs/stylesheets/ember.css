@@ -191,3 +191,62 @@
 .eb-seg.eb-master { background: var(--eb-master); }
 .eb-seg.eb-planned { background: var(--eb-planned); opacity: 0.45; }
 .eb-seg.eb-untracked { background: var(--eb-untracked); opacity: 0.45; }
+
+/* Tape viewer (docs/guide/visualize.md, docs/assets/tape-viewer.js) */
+.tape-viewer {
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 6px;
+  padding: 0.6rem 0.8rem;
+  margin: 1em 0;
+}
+.tape-viewer-scroll {
+  overflow-x: auto;
+}
+.tape-viewer svg {
+  display: block;
+  max-width: none;
+}
+.tape-viewer .tv-value {
+  fill: var(--md-default-bg-color);
+  stroke: var(--md-default-fg-color--light);
+  stroke-width: 1;
+}
+.tape-viewer .tv-param {
+  fill: color-mix(in srgb, var(--md-accent-fg-color) 22%, var(--md-default-bg-color));
+}
+.tape-viewer .tv-input {
+  fill: color-mix(in srgb, var(--md-default-fg-color) 8%, var(--md-default-bg-color));
+}
+.tape-viewer .tv-kept {
+  stroke: var(--md-primary-fg-color);
+  stroke-width: 2.5;
+}
+.tape-viewer .tv-op {
+  fill: color-mix(in srgb, var(--md-primary-fg-color) 14%, var(--md-default-bg-color));
+  stroke: var(--md-primary-fg-color);
+}
+.tape-viewer .tv-edge {
+  fill: none;
+  stroke: var(--md-default-fg-color--light);
+  stroke-width: 1.2;
+}
+.tape-viewer .tv-keep {
+  stroke-dasharray: 4 3;
+}
+.tape-viewer .tv-arrowhead {
+  fill: var(--md-default-fg-color--light);
+}
+.tape-viewer .tv-t1 {
+  font-size: 12px;
+  fill: var(--md-default-fg-color);
+}
+.tape-viewer .tv-t2 {
+  font-size: 10.5px;
+  fill: var(--md-default-fg-color--light);
+}
+.tape-viewer-totals,
+.tape-viewer-error {
+  font-size: 0.75rem;
+  color: var(--md-default-fg-color--light);
+  margin: 0.4em 0 0;
+}

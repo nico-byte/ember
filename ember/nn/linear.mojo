@@ -40,13 +40,20 @@ struct Linear[dtype_: DType](Module, Writable):
     """The size of each output row."""
     var has_bias: Bool
     """True if the layer adds a bias."""
+    var name: String
+    """The name in summaries and graphs, e.g. `fc1`; may be empty."""
     var weight: Parameter[Self.dtype]
     """The weight, shape [out_features, in_features]."""
     var bias: Parameter[Self.dtype]
     """The bias, shape [1, out_features]."""
 
     def __init__(
-        out self, in_features: Int, out_features: Int, bias: Bool = True
+        out self,
+        in_features: Int,
+        out_features: Int,
+        bias: Bool = True,
+        *,
+        name: String = "",
     ):
         """Create a layer with Xavier-uniform weights and a zero bias.
 
@@ -54,10 +61,13 @@ struct Linear[dtype_: DType](Module, Writable):
             in_features: The size of each input row.
             out_features: The size of each output row.
             bias: If True, the layer adds a learned bias.
+            name: The name in summaries and graphs. The parameters show as
+                `<name>.weight` and `<name>.bias`.
         """
         self.in_features = in_features
         self.out_features = out_features
         self.has_bias = bias
+        self.name = name
 
         # Xavier/Glorot uniform initialization.
         var bound = sqrt(6.0 / Float64(in_features + out_features))
@@ -79,10 +89,11 @@ struct Linear[dtype_: DType](Module, Writable):
         Raises:
             An error if the input shape does not match the weight.
         """
-        var w = tape.param(ParamRef(self.weight), name="weight")
+        var prefix = self.name + "." if self.name else String()
+        var w = tape.param(ParamRef(self.weight), name=prefix + "weight")
         if not self.has_bias:
             return linear(tape, x, w)
-        var b = tape.param(ParamRef(self.bias), name="bias")
+        var b = tape.param(ParamRef(self.bias), name=prefix + "bias")
         return linear(tape, x, w, b)
 
     def forward(self, input: Tensor[Self.dtype]) raises -> Tensor[Self.dtype]:

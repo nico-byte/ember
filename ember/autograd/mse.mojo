@@ -34,7 +34,13 @@ def mse[
         var d = Float64(p.data.unsafe_load(k)) - Float64(t.data.unsafe_load(k))
         total += d * d
     var loss = Tensor[dtype].scalar(Scalar[dtype](total / Float64(p.size)))
-    return tape.record("mse", [prediction, target], loss^, _mse_backward[dtype])
+    return tape.record(
+        "mse",
+        [prediction, target],
+        loss^,
+        _mse_backward[dtype],
+        keeps=[prediction, target],
+    )
 
 
 def _mse_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:

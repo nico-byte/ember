@@ -65,8 +65,8 @@ struct MLP(Module):
     var fc2: Linear[F32]
 
     def __init__(out self):
-        self.fc1 = Linear[F32](INPUTS, HIDDEN)
-        self.fc2 = Linear[F32](HIDDEN, 10)
+        self.fc1 = Linear[F32](INPUTS, HIDDEN, name="fc1")
+        self.fc2 = Linear[F32](HIDDEN, 10, name="fc2")
 
     def __call__(self, mut tape: Tape[F32], x: Value) raises -> Value:
         return self.fc2(tape, ag.relu(tape, self.fc1(tape, x)))

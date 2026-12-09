@@ -23,7 +23,13 @@ def tanh[dtype: DType, //](mut tape: Tape[dtype], x: Value) raises -> Value:
     Raises:
         An error if the tape already ran its backward pass.
     """
-    return tape.record("tanh", [x], tanh_eager(tape[x]), _tanh_backward[dtype])
+    return tape.record(
+        "tanh",
+        [x],
+        tanh_eager(tape[x]),
+        _tanh_backward[dtype],
+        keep_output=True,
+    )
 
 
 def _tanh_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:

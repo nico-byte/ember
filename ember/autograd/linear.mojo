@@ -32,6 +32,7 @@ def linear[
         [x, weight],
         matmul_nt(tape[x], tape[weight]),
         _linear_backward[dtype],
+        keeps=[x, weight],
     )
 
 
@@ -67,7 +68,13 @@ def linear[
     for i in range(y.layout.shape[0]):
         var row = y.data.unsafe_offset(i * cols)
         binary[add[dtype, ...]](row, row, tape[bias].data, cols)
-    return tape.record("linear", [x, weight, bias], y^, _linear_backward[dtype])
+    return tape.record(
+        "linear",
+        [x, weight, bias],
+        y^,
+        _linear_backward[dtype],
+        keeps=[x, weight],
+    )
 
 
 def _linear_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:

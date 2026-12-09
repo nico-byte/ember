@@ -24,7 +24,11 @@ def sigmoid[dtype: DType, //](mut tape: Tape[dtype], x: Value) raises -> Value:
         An error if the tape already ran its backward pass.
     """
     return tape.record(
-        "sigmoid", [x], sigmoid_eager(tape[x]), _sigmoid_backward[dtype]
+        "sigmoid",
+        [x],
+        sigmoid_eager(tape[x]),
+        _sigmoid_backward[dtype],
+        keep_output=True,
     )
 
 

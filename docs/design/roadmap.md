@@ -1,8 +1,7 @@
 # Roadmap
 
-The next large feature is automatic differentiation, as the [autograd proposal](autograd.md)
-describes. This page lists the stages and their state. Update the state when a stage is
-complete.
+Ember added automatic differentiation in six stages, as the [autograd design](autograd.md)
+describes. All six are complete. This page lists the stages and what each one showed.
 
 | Stage                       | Contents                                                                                                       | Complete when                                                                 | State       |
 | --------------------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | ----------- |
@@ -11,7 +10,7 @@ complete.
 | 3. Kernels                  | `matmul_tn` for weight gradients. A matmul that adds into C. Elementwise operations, SGD and Adam on all cores. A row sum for bias gradients. | The SD19 step is faster with the current hand-written backward functions. | Complete, see below |
 | 4. Modules and optimizers   | `Parameter` (value and gradient), Module trait, Linear on the tape, `opt.step()` and `zero_grad()`. MNIST and SD19 use the tape. Then the hand-written backward functions and `step(*grads)` are removed. | Accuracy is the same as now. Epoch time does not increase. | Complete, see below |
 | 5. Speed                    | Measure where a tape step spends its time. A thread grid for the matmul that balances the blocks and packs less. | An SD19 epoch is faster than with the hand-written version.                   | Complete, see below |
-| 6. Visualization            | Kept tensors and totals in `summary()`. `write_dot` output, and a page that draws a recorded tape.             | The graph of any model shows correctly.                                       | Not started |
+| 6. Visualization            | Kept tensors and totals in `summary()`. `write_dot` output, and a page that draws a recorded tape.             | The graph of any model shows correctly.                                       | Complete, see below |
 
 ## Why the operations come before the kernels
 
@@ -75,6 +74,25 @@ The SD19 epochs in an A/B test, three rounds of three epochs:
 Loss and accuracy were the same in every epoch: the grid changes which thread calculates a
 block, not the order of the sums. Buffer reuse and the fused bias and activation are not
 done. They would save at most the few microseconds of overhead above.
+
+## What stage 6 showed
+
+`summary()` gives the kept values and three totals, `write_dot` writes Graphviz, and
+`write_json` writes a file for the [tape viewer](../guide/visualize.md). Each operation now
+names the values its backward function reads. A test compares the summary of a small network
+with its exact text, and checks the DOT and JSON output.
+
+The viewer was checked with the SD19 tape and with a graph that has a skip connection, a
+layer used twice and long names. An edge that skips columns arcs above the rows, so it does
+not run behind the boxes between its ends.
+
+Two bugs came up while writing the snippet and the tests. Both are the same problem: the
+tape holds views, and Mojo frees a value after its last use.
+
+- A script that records one step and does not use the model after it frees the parameters
+  before the backward pass writes their gradients. The guide now warns about this.
+- A test from stage 1 wrote to a tensor after its last use. It corrupted the heap silently,
+  because each test file runs in its own process. All test files now pass in one process too.
 
 ## Not planned
 

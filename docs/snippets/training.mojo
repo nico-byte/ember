@@ -16,8 +16,8 @@ struct MLP(Module, Movable):
     var fc2: Linear[F32]
 
     def __init__(out self):
-        self.fc1 = Linear[F32](784, 128)
-        self.fc2 = Linear[F32](128, 10)
+        self.fc1 = Linear[F32](784, 128, name="fc1")
+        self.fc2 = Linear[F32](128, 10, name="fc2")
 
     def __call__(self, mut tape: Tape[F32], x: Value) raises -> Value:
         return self.fc2(tape, relu(tape, self.fc1(tape, x)))
