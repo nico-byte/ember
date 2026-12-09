@@ -3,7 +3,7 @@
 MOJO := uv run mojo
 SOURCES := ember test experiments docs/snippets main.mojo benchmark_matmul.mojo
 
-.PHONY: help test test-python wheel release changelog list-tests run bench mnist-data mnist sd19-data sd19 docs-api docs docs-serve format clean
+.PHONY: help test test-python wheel release changelog hooks list-tests run bench mnist-data mnist sd19-data sd19 docs-api docs docs-serve format clean
 
 help:
 	@echo "Ember Build System"
@@ -14,6 +14,7 @@ help:
 	@echo "  wheel       - Build the ember-mojo wheel and sdist into dist/"
 	@echo "  release     - Commit and tag a release (asks for the version; or VERSION=0.3.0)"
 	@echo "  changelog   - Rewrite CHANGELOG.md from the git history"
+	@echo "  hooks       - Use the git hooks in scripts/hooks (pre-push checks)"
 	@echo "  list-tests  - List available test files"
 	@echo "  run        - Run main.mojo (matmul timings + Linear demo)"
 	@echo "  bench       - Run the GFLOP/s benchmark and plot it"
@@ -46,6 +47,11 @@ release:
 
 changelog:
 	@uv run python scripts/release.py --changelog
+
+# Points git at scripts/hooks, so the pre-push checks run.
+hooks:
+	@git config core.hooksPath scripts/hooks
+	@echo "git now uses the hooks in scripts/hooks"
 
 list-tests:
 	@cd test && uv run python3 run.py --list

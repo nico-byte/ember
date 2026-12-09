@@ -4,6 +4,7 @@
 Usage:
     mojo doc -o build/ember.json ember
     python docs/gen_bindings.py build/ember.json docs/python-bindings.md [--check]
+    python docs/gen_bindings.py build/ember.json --check-only
 
 The page shows
   - every public Mojo name (from `mojo doc`) and its Python binding, as
@@ -14,7 +15,8 @@ The page shows
 
 With --check, problems (a "bound" name that ember.__all__ lacks, an entry for
 a Mojo name that does not exist, a Python export with no entry) end the
-program with exit code 1, after the page is written.
+program with exit code 1, after the page is written. With --check-only it
+only checks: no page, no PyPI request. The pre-push hook uses this.
 """
 
 import ast
@@ -217,7 +219,7 @@ def release_section(url: str) -> tuple[list[str], list[tuple[str, str, str]]]:
     return out, package_changes
 
 
-def build(doc_json: Path) -> tuple[str, list[str]]:
+def build(doc_json: Path, offline: bool = False) -> tuple[str, list[str]]:
     api = mojo_api(json.loads(doc_json.read_text(encoding="utf-8")))
     entries = tomllib.loads(BINDINGS.read_text(encoding="utf-8"))
     exports = python_exports((ROOT / PY_INIT).read_text(encoding="utf-8"))
@@ -274,8 +276,8 @@ def build(doc_json: Path) -> tuple[str, list[str]]:
         ),
         "",
     ]
-    release_lines, _ = release_section(url)
-    out += release_lines
+    if not offline:
+        out += release_section(url)[0]
 
     out += ["## Coverage", ""]
     if bindable:
@@ -328,7 +330,16 @@ def build(doc_json: Path) -> tuple[str, list[str]]:
 
 
 def main() -> int:
-    args = [a for a in sys.argv[1:] if a != "--check"]
+    flags = {"--check", "--check-only"}
+    args = [a for a in sys.argv[1:] if a not in flags]
+    if "--check-only" in sys.argv:  # the pre-push hook: no page, no network
+        if len(args) != 1:
+            print(__doc__, file=sys.stderr)
+            return 2
+        _, problems = build(Path(args[0]), offline=True)
+        for p in problems:
+            print(f"problem: {p}", file=sys.stderr)
+        return 1 if problems else 0
     if len(args) != 2:
         print(__doc__, file=sys.stderr)
         return 2

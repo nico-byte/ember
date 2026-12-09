@@ -10,6 +10,25 @@ make test
 make docs        # strict build: a broken link or snippet stops it
 ```
 
+### Pre-push hook
+
+Run `make hooks` once per clone. It points Git at `scripts/hooks`, and from then on
+`git push` checks two things first:
+
+- **Release tags.** A tag `v<version>` must match the version in `pyproject.toml` of the
+  tagged commit. `./version.sh` sets both, so this only catches a tag made by hand.
+- **Python bindings.** When the push changes `ember/`, `python/ember/` or
+  `python/bindings.toml`, the hook runs `mojo doc` and
+  `docs/gen_bindings.py --check-only` on the pushed commit. A `bound` entry that
+  `ember.__all__` lacks, an entry for a Mojo name that does not exist, or a Python
+  export without an entry stops the push. The docs build would fail on the same
+  problems. See [Python bindings](python-bindings.md).
+
+The bindings check needs Mojo. The hook uses `$MOJO`, then `mojo` on the `PATH`, then
+the project's environment through `uv run`. Without Mojo, for example in Git on Windows,
+it skips the check with a note and lets the push go. To skip all checks once, run
+`git push --no-verify`.
+
 ## Docstrings
 
 The [API reference](reference/index.md) comes from docstrings, so each public name needs

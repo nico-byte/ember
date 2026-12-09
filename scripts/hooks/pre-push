@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Checks before `git push`. Install once with `make hooks`, which runs
+#   git config core.hooksPath scripts/hooks
+# Skip once with `git push --no-verify`.
+#
+# - A release tag v<version> must match the version in pyproject.toml of the
+#   tagged commit, else the release workflow rejects it after the push.
+# - python/bindings.toml must agree with the Mojo API and ember.__all__
+#   (docs/gen_bindings.py --check-only), else the docs build fails. This runs
+#   when the push changes the library, the Python package or the bindings
+#   file, and needs Mojo; without Mojo it warns and lets the push go.
+set -u
+
+root=$(git rev-parse --show-toplevel) || exit 1
+cd "$root" || exit 1
+
+zero=0000000000000000000000000000000000000000
+watched=(ember python/ember python/bindings.toml docs/gen_bindings.py)
+failed=0
+to_check=()
+
+red() { printf '\033[31m%s\033[0m\n' "$*" >&2; }
+note() { printf 'pre-push: %s\n' "$*" >&2; }
+
+# A Python with tomllib (3.11+). On Windows, python3 may be a store stub.
+python=""
+for candidate in python3 python; do
+    if "$candidate" -c "import tomllib" >/dev/null 2>&1; then
+        python=$candidate
+        break
+    fi
+done
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+    [ "$local_sha" = "$zero" ] && continue # deleting a ref: nothing to check
+
+    case "$remote_ref" in
+    refs/tags/v*)
+        tag=${remote_ref#refs/tags/}
+        if [ -z "$python" ]; then
+            note "no Python 3.11+ found; cannot check $tag against pyproject.toml"
+        else
+            version=$(git show "$local_sha:pyproject.toml" |
+                "$python" -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["project"]["version"])')
+            if [ "v$version" != "$tag" ]; then
+                red "pre-push: the tag $tag does not match the version $version in pyproject.toml."
+                red "          Make releases with ./version.sh, which sets both."
+                failed=1
+            fi
+        fi
+        to_check+=("$local_sha")
+        ;;
+    refs/heads/*)
+        # A new branch, or a remote commit we do not have: check it.
+        if [ "$remote_sha" = "$zero" ] || ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+            to_check+=("$local_sha")
+        elif [ -n "$(git diff --name-only "$remote_sha" "$local_sha" -- "${watched[@]}")" ]; then
+            to_check+=("$local_sha")
+        fi
+        ;;
+    esac
+done
+
+# Each pushed commit once (a release pushes master and its tag together).
+mapfile -t to_check < <(for sha in "${to_check[@]}"; do git rev-parse "$sha^{commit}"; done | sort -u)
+
+if [ "${#to_check[@]}" -gt 0 ]; then
+    # Mojo: $MOJO, then mojo on the PATH, then the project's uv environment.
+    mojo=()
+    if [ -n "${MOJO:-}" ]; then
+        read -r -a mojo <<<"$MOJO"
+    elif command -v mojo >/dev/null 2>&1; then
+        mojo=(mojo)
+    elif command -v uv >/dev/null 2>&1 && uv run --no-sync mojo --version >/dev/null 2>&1; then
+        mojo=(uv run --no-sync mojo)
+    fi
+
+    if [ "${#mojo[@]}" -eq 0 ] || [ -z "$python" ]; then
+        note "skipped the Python bindings check: it needs Mojo and Python 3.11+."
+        note "Set MOJO, e.g. MOJO=~/mojo12/.venv/bin/mojo, or run it in WSL."
+    else
+        tmp=$(mktemp -d)
+        trap 'git worktree remove --force "$tmp/tree" >/dev/null 2>&1; rm -rf "$tmp"' EXIT
+        for sha in "${to_check[@]}"; do
+            # Check the commit that is pushed, not the working tree, unless
+            # they agree on every file the check reads.
+            dir=$root
+            if ! git diff --quiet "$sha" -- "${watched[@]}" scripts/release.py ||
+                [ -n "$(git ls-files --others --exclude-standard -- "${watched[@]}")" ]; then
+                git worktree remove --force "$tmp/tree" >/dev/null 2>&1
+                git worktree add --quiet --detach "$tmp/tree" "$sha" || exit 1
+                dir=$tmp/tree
+            fi
+            note "checking the Python bindings of ${sha:0:7} ..."
+            # Mojo's output (a Crashpad notice on every run) only on failure.
+            if ! (cd "$dir" && "${mojo[@]}" doc -o "$tmp/ember.json" ember) >"$tmp/mojo.log" 2>&1; then
+                cat "$tmp/mojo.log" >&2
+                red "pre-push: \`mojo doc\` failed for ${sha:0:7}."
+                failed=1
+                continue
+            fi
+            if (cd "$dir" && "$python" docs/gen_bindings.py "$tmp/ember.json" --check-only); then
+                note "the Python bindings of ${sha:0:7} are consistent."
+            else
+                red "pre-push: python/bindings.toml does not match the code in ${sha:0:7}."
+                red "          See the problems above; docs/python-bindings.md explains the entries."
+                failed=1
+            fi
+        done
+    fi
+fi
+
+if [ "$failed" -ne 0 ]; then
+    red "pre-push: push stopped. To push anyway: git push --no-verify"
+    exit 1
+fi
+exit 0
