@@ -72,6 +72,7 @@ docs-api:
 	@mkdir -p build
 	@$(MOJO) doc --diagnose-missing-doc-strings -Werror -o build/ember.json ember
 	@uv run python docs/gen_api.py build/ember.json docs/reference
+	@uv run python docs/gen_bindings.py build/ember.json docs/python-bindings.md --check
 
 docs: docs-api
 	@uv run --group docs mkdocs build --strict

@@ -147,3 +147,47 @@
   font-weight: 700;
   border-bottom: 2px solid var(--md-default-fg-color--light);
 }
+
+/* Python bindings page: status chips and the coverage bar. */
+:root {
+  --eb-released: #2e7d4f;
+  --eb-master: #0b5d63;
+  --eb-planned: #b4532a;
+  --eb-untracked: #b3261e;
+  --eb-skip: #757575;
+}
+[data-md-color-scheme="slate"] {
+  --eb-released: #5fbf86;
+  --eb-master: #5fb3b9;
+  --eb-planned: #e08a5f;
+  --eb-untracked: #ef7a72;
+  --eb-skip: #a0a0a0;
+}
+.md-typeset .eb-chip {
+  display: inline-block;
+  padding: 0.05rem 0.45rem;
+  border-radius: 1rem;
+  border: 1px solid currentColor;
+  font-size: 0.65rem;
+  font-weight: 600;
+  white-space: nowrap;
+  line-height: 1.5;
+}
+.md-typeset .eb-chip.eb-released { color: var(--eb-released); }
+.md-typeset .eb-chip.eb-master { color: var(--eb-master); }
+.md-typeset .eb-chip.eb-planned { color: var(--eb-planned); }
+.md-typeset .eb-chip.eb-untracked { color: var(--eb-untracked); }
+.md-typeset .eb-chip.eb-skip { color: var(--eb-skip); }
+.md-typeset .eb-bar {
+  display: flex;
+  height: 0.7rem;
+  border-radius: 0.35rem;
+  overflow: hidden;
+  background: var(--md-default-fg-color--lightest);
+  margin: 0.6em 0 0.8em;
+}
+.eb-seg { display: block; height: 100%; }
+.eb-seg.eb-released { background: var(--eb-released); }
+.eb-seg.eb-master { background: var(--eb-master); }
+.eb-seg.eb-planned { background: var(--eb-planned); opacity: 0.45; }
+.eb-seg.eb-untracked { background: var(--eb-untracked); opacity: 0.45; }

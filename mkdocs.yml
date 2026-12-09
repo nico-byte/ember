@@ -66,6 +66,7 @@ nav:
       - Install: getting-started/install.md
       - Quickstart: getting-started/quickstart.md
       - Use from Python: getting-started/python.md
+      - Python bindings: python-bindings.md
   - Guide:
       - Tensors: guide/tensors.md
       - Matmul: guide/matmul.md

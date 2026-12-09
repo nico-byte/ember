@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Generate the "Python bindings" page: binding coverage and release state.
+
+Usage:
+    mojo doc -o build/ember.json ember
+    python docs/gen_bindings.py build/ember.json docs/python-bindings.md [--check]
+
+The page shows
+  - every public Mojo name (from `mojo doc`) and its Python binding, as
+    python/bindings.toml records it: bound, planned, skipped, or untracked;
+  - whether a binding is in the last release or only on master;
+  - whether PyPI has the last release, and the unreleased commits that change
+    the package, so you can see when a release is due.
+
+With --check, problems (a "bound" name that ember.__all__ lacks, an entry for
+a Mojo name that does not exist, a Python export with no entry) end the
+program with exit code 1, after the page is written.
+"""
+
+import ast
+import html
+import json
+import sys
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+
+import tomllib
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from release import ROOT, git, release_tags, repo_url
+
+PACKAGE = "ember-mojo"
+BINDINGS = ROOT / "python" / "bindings.toml"
+PY_INIT = "python/ember/__init__.py"
+# Changes here change what `pip install ember-mojo` gives you.
+PACKAGE_PATHS = ["ember", "python/ember", "pyproject.toml"]
+STATUSES = ("bound", "planned", "skip")
+
+
+@dataclass
+class Row:
+    mojo: str
+    kind: str
+    status: str  # released, master, planned, untracked, skip
+    python: str = ""
+    note: str = ""
+
+
+# --------------------------------------------------------------------------- #
+# Inputs
+# --------------------------------------------------------------------------- #
+
+
+def mojo_api(doc: dict) -> dict[str, str]:
+    """Public names as they are imported (ember.<package>.<name>) -> kind."""
+    kinds = {"functions": "function", "structs": "struct", "aliases": "alias"}
+    kinds["traits"] = "trait"
+    api = {}
+    for package in doc["decl"].get("packages") or []:
+        for module in package.get("modules") or []:
+            for key, kind in kinds.items():
+                for item in module.get(key) or []:
+                    if not item["name"].startswith("_"):
+                        api[f"ember.{package['name']}.{item['name']}"] = kind
+    return api
+
+
+def python_exports(source: str | None) -> set[str]:
+    """The names in `__all__` of python/ember/__init__.py."""
+    if source is None:
+        return set()
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets
+        ):
+            return {e.value for e in node.value.elts if isinstance(e, ast.Constant)}
+    return set()
+
+
+def pypi_versions() -> tuple[str | None, set[str]]:
+    """(latest version, all versions) on PyPI; (None, set()) if unreachable."""
+    url = f"https://pypi.org/pypi/{PACKAGE}/json"
+    request = urllib.request.Request(url, headers={"User-Agent": "ember-docs"})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            data = json.load(response)
+    except (OSError, ValueError) as e:  # offline, no such project, bad JSON
+        print(f"note: cannot read {url}: {e}", file=sys.stderr)
+        return None, set()
+    return data["info"]["version"], set(data.get("releases") or {})
+
+
+def log(rev_range: str, *paths: str) -> list[tuple[str, str, str]]:
+    """(sha, date, subject) of the non-merge commits in a range."""
+    out = git(
+        "log",
+        "--no-merges",
+        "--date=short",
+        "--format=%H%x1f%ad%x1f%s",
+        rev_range,
+        "--",
+        *paths,
+    )
+    commits = [tuple(line.split("\x1f", 2)) for line in out.splitlines() if line]
+    return [c for c in commits if not (c[2].startswith("v") and c[2][1:2].isdigit())]
+
+
+# --------------------------------------------------------------------------- #
+# Page
+# --------------------------------------------------------------------------- #
+
+LABELS = {
+    "released": ("Released", "released"),
+    "master": ("On master, not released", "master"),
+    "planned": ("Planned", "planned"),
+    "untracked": ("Untracked", "untracked"),
+    "skip": ("No binding", "skip"),
+}
+
+
+def chip(status: str) -> str:
+    text, css = LABELS[status]
+    return f'<span class="eb-chip eb-{css}">{text}</span>'
+
+
+def cell(s: str) -> str:
+    return s.replace("|", "\\|").replace("\n", " ")
+
+
+def progress_bar(counts: dict[str, int], total: int) -> list[str]:
+    parts = []
+    for status in ("released", "master", "planned", "untracked"):
+        if counts[status]:
+            pct = 100 * counts[status] / total
+            text = LABELS[status][0]
+            parts.append(
+                f'<span class="eb-seg eb-{status}" style="width:{pct:.2f}%" '
+                f'title="{html.escape(text)}: {counts[status]}"></span>'
+            )
+    return ['<div class="eb-bar">' + "".join(parts) + "</div>", ""]
+
+
+def release_section(url: str) -> tuple[list[str], list[tuple[str, str, str]]]:
+    tags = release_tags()
+    last = tags[0] if tags else None
+    latest, on_pypi = pypi_versions()
+    head_range = f"{last}..HEAD" if last else "HEAD"
+    pending = log(head_range)
+    package_changes = log(head_range, *PACKAGE_PATHS)
+
+    def commit_link(sha: str) -> str:
+        return f"[`{sha[:7]}`]({url}/commit/{sha})" if url else f"`{sha[:7]}`"
+
+    out = ["## Release", ""]
+    if last and latest is not None and last[1:] not in on_pypi:
+        out += [
+            '!!! warning "The last release is not on PyPI"',
+            "",
+            (
+                f"    The tag `{last}` exists, but PyPI has `{latest}`. Check the "
+                "`python-package` run of the tag under *Actions*."
+            ),
+            "",
+        ]
+    elif package_changes:
+        n = len(package_changes)
+        out += [
+            '!!! warning "PyPI is behind master"',
+            "",
+            (
+                f"    {n} commit{'s' if n != 1 else ''} since "
+                f"`{last or 'the start'}` change the package. Make a release with "
+                "`./version.sh` to publish them."
+            ),
+            "",
+        ]
+    elif latest is None:
+        out += [
+            '!!! info "PyPI could not be checked"',
+            "",
+            "    The page was built without access to PyPI.",
+            "",
+        ]
+    else:
+        out += [
+            '!!! success "PyPI is up to date"',
+            "",
+            f"    `pip install {PACKAGE}` gives everything that is on master.",
+            "",
+        ]
+
+    last_text = "none"
+    if last:
+        date = git("log", "-1", "--format=%ad", "--date=short", last)
+        link = f"[`{last}`]({url}/releases/tag/{last})" if url else f"`{last}`"
+        last_text = f"{link}, {date}"
+    pypi_text = (
+        f"[`{latest}`](https://pypi.org/project/{PACKAGE}/{latest}/)"
+        if latest
+        else "unknown"
+    )
+    out += [
+        "| | |",
+        "| --- | --- |",
+        f"| Last release | {last_text} |",
+        f"| Latest on PyPI | {pypi_text} |",
+        f"| Commits on master since then | {len(pending)} |",
+        f"| ... that change the package | {len(package_changes)} |",
+        "",
+    ]
+    if package_changes:
+        out += ["Unreleased changes to the package:", ""]
+        for sha, date, subject in package_changes:
+            out.append(f"- {subject} ({commit_link(sha)}, {date})")
+        out.append("")
+    return out, package_changes
+
+
+def build(doc_json: Path) -> tuple[str, list[str]]:
+    api = mojo_api(json.loads(doc_json.read_text(encoding="utf-8")))
+    entries = tomllib.loads(BINDINGS.read_text(encoding="utf-8"))
+    exports = python_exports((ROOT / PY_INIT).read_text(encoding="utf-8"))
+    tags = release_tags()
+    released = python_exports(
+        git("show", f"{tags[0]}:{PY_INIT}", check=False) or None if tags else None
+    )
+    url = repo_url()
+
+    problems = []
+    rows = []
+    for name, kind in sorted(api.items()):
+        entry = entries.get(name)
+        if entry is None:
+            rows.append(Row(name, kind, "untracked", note="Needs a decision."))
+            continue
+        status = entry.get("status")
+        python = entry.get("python", "")
+        note = entry.get("note", "")
+        if status not in STATUSES:
+            problems.append(f"`{name}`: unknown status `{status}`.")
+            continue
+        if status == "bound":
+            if python not in exports:
+                problems.append(
+                    f"`{name}` is bound to `ember.{python}`, which `__all__` lacks."
+                )
+            status = "released" if python in released else "master"
+        rows.append(Row(name, kind, status, python, note))
+
+    for name in sorted(set(entries) - set(api)):
+        problems.append(f"`{name}` is in bindings.toml but is no public Mojo name.")
+    bound_names = {e.get("python") for e in entries.values()}
+    for name in sorted(exports - bound_names - {"__version__"}):
+        problems.append(
+            f"`ember.{name}` is exported, but bindings.toml binds no Mojo name to it."
+        )
+
+    counts = {s: sum(r.status == s for r in rows) for s in LABELS}
+    bindable = len(rows) - counts["skip"]
+    bound = counts["released"] + counts["master"]
+
+    out = [
+        "<!-- Generated by docs/gen_bindings.py. Do not edit. -->",
+        "",
+        "# Python bindings",
+        "",
+        (
+            "Which parts of the Mojo library the Python package `ember-mojo` "
+            "exposes, and whether PyPI has the latest of them. The documentation "
+            "build writes this page from `mojo doc`, "
+            f"[`python/bindings.toml`]({url}/blob/master/python/bindings.toml) "
+            "and the git history, after every push to master and every release."
+        ),
+        "",
+    ]
+    release_lines, _ = release_section(url)
+    out += release_lines
+
+    out += ["## Coverage", ""]
+    if bindable:
+        out += progress_bar(counts, bindable)
+    out += [
+        (
+            f"**{bound} of {bindable}** Mojo names that should have a binding have "
+            f"one: {counts['released']} released, {counts['master']} only on "
+            f"master. {counts['planned']} are planned, {counts['untracked']} are "
+            f"untracked. {counts['skip']} get no binding."
+        ),
+        "",
+        " ".join(chip(s) for s in LABELS),
+        "",
+        "| Mojo | Kind | Python | Status | Note |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    order = list(LABELS)
+    for r in sorted(rows, key=lambda r: (order.index(r.status), r.mojo)):
+        python = f"`ember.{r.python}`" if r.python else ""
+        out.append(
+            f"| `{r.mojo}` | {r.kind} | {python} | {chip(r.status)} | {cell(r.note)} |"
+        )
+    out.append("")
+
+    out += [
+        "## Adding a binding",
+        "",
+        (
+            "1. Wrap the Mojo function in `python/ember/_ext.mojo` and add a Python "
+            "function to `python/ember/__init__.py` and its `__all__`."
+        ),
+        (
+            "2. Set the entry in `python/bindings.toml` to "
+            '`status = "bound"` with `python = "<name>"`.'
+        ),
+        "3. Add tests in `test/python/`, then release with `./version.sh`.",
+        "",
+        (
+            "A new public Mojo name appears here as untracked until "
+            "`python/bindings.toml` has an entry for it."
+        ),
+        "",
+    ]
+    if problems:
+        out += ['!!! failure "Problems"', ""]
+        out += [f"    - {p}" for p in problems]
+        out.append("")
+    return "\n".join(out), problems
+
+
+def main() -> int:
+    args = [a for a in sys.argv[1:] if a != "--check"]
+    if len(args) != 2:
+        print(__doc__, file=sys.stderr)
+        return 2
+    page, problems = build(Path(args[0]))
+    dest = Path(args[1])
+    dest.write_text(page, encoding="utf-8", newline="\n")
+    print(f"wrote {dest}")
+    for p in problems:
+        print(f"problem: {p}", file=sys.stderr)
+    return 1 if problems and "--check" in sys.argv else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
