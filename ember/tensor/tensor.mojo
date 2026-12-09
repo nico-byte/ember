@@ -113,13 +113,18 @@ struct Tensor[dtype: DType](Copyable):
         self.fill(fill)
 
     def __init__(
-        out self, data: DataPointer[Self.dtype], var layout: LayoutTensor
+        out self,
+        data: DataPointer[Self.dtype],
+        var layout: LayoutTensor,
+        *,
+        owned: Bool = False,
     ):
-        """Create a non-owning view over existing memory."""
+        """Wrap existing memory: a non-owning view by default, or take
+        ownership of an `unsafe_alloc` allocation with `owned=True`."""
         self.data = data
         self.size = layout.size()
         self.layout = layout^
-        self._owns_data = False
+        self._owns_data = owned
 
     def __init__(
         out self, data: DataPointer[Self.dtype], shape: Tuple[Int, Int]
@@ -138,6 +143,17 @@ struct Tensor[dtype: DType](Copyable):
     def __deinit__(deinit self):
         if self._owns_data:
             self.data.unsafe_free()
+
+    @staticmethod
+    def uninitialized(shape: List[Int]) -> Self:
+        """Allocate a tensor without zeroing it; every element must be written
+        before it is read. Used for outputs that a kernel fully overwrites.
+        """
+        var layout = LayoutTensor(shape)
+        var size = layout.size()
+        return Self(
+            unsafe_alloc[Scalar[Self.dtype]](max(size, 1)), layout^, owned=True
+        )
 
     @staticmethod
     def scalar(value: Scalar[Self.dtype]) -> Self:

@@ -59,7 +59,8 @@ def benchmark_mojo() raises -> Series:
             a.rand()
             b.rand()
             var start = perf_counter()
-            var c = Tensor[F32](size, size)
+            # Uninitialized output, as `matmul` uses (and numpy/torch).
+            var c = Tensor[F32].uninitialized([size, size])
             _matmul[size, size, size](c, a, b)
             var elapsed = perf_counter() - start
             total += elapsed

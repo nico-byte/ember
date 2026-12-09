@@ -112,7 +112,7 @@ def _matmul_2d[
             n,
             "] are not aligned",
         )
-    var c = Tensor[dtype]([m, n])
+    var c = Tensor[dtype].uninitialized([m, n])
     _matmul[_SIZE_HINT, _SIZE_HINT, _SIZE_HINT](c, a, b)
     return c^
 
@@ -178,7 +178,7 @@ def _batched_matmul[
     var result_shape = batch_shape.copy()
     result_shape.append(m)
     result_shape.append(n)
-    var result = Tensor[dtype](result_shape)
+    var result = Tensor[dtype].uninitialized(result_shape)
 
     var num_batches = 1
     for d in batch_shape:
@@ -429,6 +429,12 @@ def matmul_impl[
     var M = C.layout.shape[0]
     var N = C.layout.shape[1]
     var K = A.layout.shape[1]
+    if K == 0:
+        # Empty sum: no K-block runs, so write the zeros here.
+        for i in range(M):
+            for j in range(N):
+                C[i, j] = 0
+        return
     var workers = _choose_workers(M, N, K, num_logical_cores())
 
     var grid = _split_grid(M, N, workers, mr, nr)
@@ -456,7 +462,8 @@ def matmul_impl[
                 var mcur = min(i0 + m - ic, mc)
                 var Ac = pack_A[mc, mr](Ac_buffer, A.slice(ic, pc, mcur, k))
                 var Cc = C.slice(ic, j0, mcur, n)
-                macro_kernel[mr, nr](Cc, Ac, Bc)
+                # The first K-block overwrites C; later ones add to it.
+                macro_kernel[mr, nr](Cc, Ac, Bc, pc != 0)
         Ac_buffer.unsafe_free()
         Bc_buffer.unsafe_free()
 
@@ -472,7 +479,12 @@ def macro_kernel[
     //,
     mr: Int,
     nr: Int,
-](mut Cc: Tensor[dtype], Ac: Tensor[dtype], Bc: Tensor[dtype]):
+](
+    mut Cc: Tensor[dtype],
+    Ac: Tensor[dtype],
+    Bc: Tensor[dtype],
+    accumulate: Bool,
+):
     """Run the micro kernel over every (mr x nr) tile of `Cc`.
 
     Tiles are visited column-panel-major so many A panels stream against the
@@ -493,12 +505,21 @@ def macro_kernel[
         var c_ptr = Cc.data.unsafe_offset(ir * c_stride + jr)
         var a_panel = Ac.data.unsafe_offset(ir * kc)
         var b_panel = Bc.data.unsafe_offset(jr * kc)
-        if c_rows == mr and c_cols == nr:
-            micro_kernel[mr, nr, False](
+        var full = c_rows == mr and c_cols == nr
+        if full and accumulate:
+            micro_kernel[mr, nr, False, True](
+                c_ptr, c_stride, c_rows, c_cols, a_panel, b_panel, kc
+            )
+        elif full:
+            micro_kernel[mr, nr, False, False](
+                c_ptr, c_stride, c_rows, c_cols, a_panel, b_panel, kc
+            )
+        elif accumulate:
+            micro_kernel[mr, nr, True, True](
                 c_ptr, c_stride, c_rows, c_cols, a_panel, b_panel, kc
             )
         else:
-            micro_kernel[mr, nr, True](
+            micro_kernel[mr, nr, True, False](
                 c_ptr, c_stride, c_rows, c_cols, a_panel, b_panel, kc
             )
 
@@ -508,7 +529,7 @@ def macro_kernel[
 
 @always_inline
 def micro_kernel[
-    dtype: DType, //, mr: Int, nr: Int, padding: Bool
+    dtype: DType, //, mr: Int, nr: Int, padding: Bool, accumulate: Bool
 ](
     Cr_ptr: DataPointer[dtype],
     c_stride: Int,
@@ -518,11 +539,12 @@ def micro_kernel[
     b_panel: DataPointer[dtype],
     k: Int,
 ):
-    """C[c_rows, c_cols] += A_panel[mr, k] @ B_panel[k, nr].
+    """C[c_rows, c_cols] (+)= A_panel[mr, k] @ B_panel[k, nr].
 
     `a_panel`/`b_panel` are packed panels; C is row-major with `c_stride`.
-    With `padding`, only the valid `c_rows x c_cols` part of the tile is
-    read and written.
+    With `accumulate` the product is added to C, otherwise it overwrites C
+    (which is then never read, so it may be uninitialized). With `padding`,
+    only the valid `c_rows x c_cols` part of the tile is read and written.
     """
     comptime simd_width = simd_width_of[dtype]()
     comptime alignment = size_of[dtype]() * simd_width
@@ -536,8 +558,12 @@ def micro_kernel[
     )
     var cr_ptr = unsafe_stack_allocation[mr * nr, dtype, alignment=64]()
 
-    # Load the C tile into the local accumulator.
-    comptime if padding:
+    # Load the C tile into the local accumulator, or start from zero.
+    comptime if not accumulate:
+        comptime for i in range(mr):
+            comptime for j in range(0, nr, simd_width):
+                cr_ptr.unsafe_store(i * nr + j, SIMD[dtype, simd_width](0))
+    elif padding:
         comptime for i in range(mr):
             if i < c_rows:
 
@@ -640,7 +666,9 @@ def _matmul[
     n: Int,
     k: Int,
 ](mut C: Tensor[dtype], A: Tensor[dtype], B: Tensor[dtype]):
-    """Blocked GEMM: C += A @ B, with block sizes tuned for an m x n x k problem.
+    """Blocked GEMM: C = A @ B, with block sizes tuned for an m x n x k problem.
+
+    C is overwritten without being read, so it may be uninitialized.
     """
     comptime params = matmul_params[dtype]()
     comptime mc = params[0]

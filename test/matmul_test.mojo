@@ -1,6 +1,8 @@
 from std.python import Python, PythonObject
+from std.utils.numerics import nan
 
 from ember import Tensor, matmul
+from ember.ops.matmul import _matmul
 from test.utils.test_results import TensorTestResults
 
 comptime F32 = DType.float32
@@ -73,6 +75,36 @@ def check_mismatch_raises(mut results: TensorTestResults) raises:
     results.assert_close(Float64(raised), 1, "mismatch raises")
 
 
+def check_overwrites_output(mut results: TensorTestResults) raises:
+    """`_matmul` must overwrite C, never read it: fill C with NaN first.
+
+    K = 300 spans several K-blocks and 67 x 129 has partial edge tiles.
+    """
+    print("\nTest: _matmul overwrites a NaN-filled output")
+    var a = Tensor[F32](67, 300)
+    var b = Tensor[F32](300, 129)
+    a.rand()
+    b.rand()
+    var want = matmul(a, b)
+    var c = Tensor[F32]([67, 129], fill=nan[F32]())
+    _matmul[67, 129, 300](c, a, b)
+    var bad = 0
+    for i in range(c.size):
+        var got = c.data.unsafe_load(i)
+        if got != want.data.unsafe_load(i):  # NaN != anything
+            bad += 1
+    results.assert_close(Float64(bad), 0, "NaN-filled output overwritten")
+
+    print("\nTest: K = 0 gives zeros")
+    var z = matmul(Tensor[F32](4, 0), Tensor[F32](0, 3))
+    var nonzero = 0
+    for i in range(z.size):
+        if z.data.unsafe_load(i) != 0:
+            nonzero += 1
+    results.assert_shape_equal(z.layout.shape, [4, 3], "K = 0 shape")
+    results.assert_close(Float64(nonzero), 0, "K = 0 values")
+
+
 def matmul_test() raises:
     var results = TensorTestResults()
 
@@ -92,6 +124,7 @@ def matmul_test() raises:
     check_matmul(results, "2D x 2D tall-skinny", [1000, 64], [64, 7])
     check_matmul(results, "2D x 2D short-wide", [3, 500], [500, 900])
     check_mismatch_raises(results)
+    check_overwrites_output(results)
 
     # Transpose against torch.
     print("\nTest: 2D x 2D^T")
