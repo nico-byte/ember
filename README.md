@@ -12,6 +12,8 @@ Requires **Mojo 1.2.0** (pinned in `pyproject.toml`) and Linux or macOS. On Wind
   fully overwrites.
 - `matmul`: follows `torch.matmul` semantics for 1-D, 2-D and batched N-D inputs, including
   broadcasting of batch dimensions.
+- `matmul_nt(a, b)`: `a @ b.T` for 2-D tensors, without copying `b.T`. The kernel reads the
+  transposed operand while packing, which is how `nn.Linear` applies its `[out, in]` weight.
 - `relu` and `relu_backward`.
 - `nn.Linear`: forward and backward passes, matching the `torch.nn.Linear` layout, plus an
   SGD update (`sgd_step`).
@@ -59,6 +61,25 @@ On a Ryzen 7 9850X3D it reaches about 97.5% test accuracy after 5 epochs and abo
 after 20, at about 0.2 s per epoch.
 [experiments/mnist/train_torch.py](experiments/mnist/train_torch.py) trains the same model in
 PyTorch, which takes 0.19 s per epoch and reaches the same accuracy.
+
+### NIST SD19 digits (large matmuls)
+
+[experiments/sd19/train.mojo](experiments/sd19/train.mojo) is the same task at 128 x 128:
+handwritten digits from NIST Special Database 19, the source MNIST and EMNIST were cut from.
+A 16384-1024-10 MLP with batches of 128 makes the first layer's matmuls 128 x 16384 x 1024.
+
+```sh
+make sd19-data   # download by_class.zip (~1 GB) and sample 60,000 / 10,000 digits
+make sd19        # train for 5 epochs
+```
+
+The test digits come from NIST's test partition (`hsf_4`), so no writer is in both sets.
+A sample is used because all ~400k digits at 128 x 128 would need about 26 GB as float32.
+Change it with `download.py --train N --test N`, and the model with `-D HIDDEN=n -D BATCH=n`.
+
+After 5 epochs Ember reaches 91.7% test accuracy at 6.1 s per epoch.
+[experiments/sd19/train_torch.py](experiments/sd19/train_torch.py) trains the same model in
+PyTorch to 91.3% at 12.9 s per epoch.
 
 ## How the matmul works
 

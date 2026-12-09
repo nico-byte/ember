@@ -3,7 +3,7 @@
 MOJO := uv run mojo
 SOURCES := ember test experiments main.mojo benchmark_matmul.mojo
 
-.PHONY: help test list-tests run bench mnist-data mnist format clean
+.PHONY: help test list-tests run bench mnist-data mnist sd19-data sd19 format clean
 
 help:
 	@echo "Ember Build System"
@@ -15,6 +15,8 @@ help:
 	@echo "  bench       - Run the GFLOP/s benchmark and plot it"
 	@echo "  mnist-data  - Download MNIST into data/mnist/"
 	@echo "  mnist       - Train the MNIST MLP example"
+	@echo "  sd19-data   - Download NIST SD19 (~1 GB) and sample 128x128 digits"
+	@echo "  sd19        - Train the SD19 digits MLP (large matmuls)"
 	@echo "  format      - Format Mojo and Python sources"
 	@echo "  clean       - Clean build artifacts"
 
@@ -36,6 +38,12 @@ mnist-data:
 
 mnist:
 	@$(MOJO) run -I . experiments/mnist/train.mojo
+
+sd19-data:
+	@uv run python experiments/sd19/download.py
+
+sd19:
+	@$(MOJO) run -I . experiments/sd19/train.mojo
 
 format:
 	@$(MOJO) format $(SOURCES)
