@@ -6,6 +6,7 @@
 # here shows up there as "untracked", so a new function asks for a decision.
 #
 # One table per Mojo name, as it is imported: ember.<package>.<name>.
+# The package ember.kernels is internal and is not listed.
 #   status = "bound"    python = the name in ember.__all__ that wraps it
 #   status = "planned"  it should get a binding; note = what it would look like
 #   status = "skip"     it gets no binding; note = why
@@ -53,11 +54,3 @@ note = "A Mojo view type for kernels."
 ["ember.tensor.DataPointer"]
 status = "skip"
 note = "A Mojo pointer type."
-
-["ember.ops.matmul_params"]
-status = "skip"
-note = "Kernel tuning; the bindings use the defaults."
-
-["ember.ops.cache_block_sizes"]
-status = "skip"
-note = "Kernel tuning; the bindings use the defaults."

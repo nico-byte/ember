@@ -6,13 +6,17 @@ Usage:
     python docs/gen_api.py build/ember.json docs/reference
 
 Writes one Markdown page per top-level package of `ember` (tensor.md, ops.md,
-nn.md). Names that start with an underscore are skipped. Traits that every
+nn.md). Names that start with an underscore are skipped, and so is the internal
+package `ember.kernels`. Traits that every
 struct has (AnyType, Movable, ...) are not listed.
 """
 
 import json
 import sys
 from pathlib import Path
+
+# Packages with no stable API; they get no reference page.
+INTERNAL_PACKAGES = {"kernels"}
 
 COMMON_TRAITS = {
     "AnyType",
@@ -158,6 +162,8 @@ def main() -> None:
     root = json.loads(src.read_text(encoding="utf-8"))["decl"]
     dest.mkdir(parents=True, exist_ok=True)
     for p in root.get("packages") or []:
+        if p["name"] in INTERNAL_PACKAGES:
+            continue
         page = dest / f"{p['name']}.md"
         page.write_text(package_page(p, f"ember.{p['name']}"), encoding="utf-8")
         print(f"wrote {page}")

@@ -38,6 +38,8 @@ PY_INIT = "python/ember/__init__.py"
 # Changes here change what `pip install ember-mojo` gives you.
 PACKAGE_PATHS = ["ember", "python/ember", "pyproject.toml"]
 STATUSES = ("bound", "planned", "skip")
+# Packages with no stable API; nothing in them gets a binding.
+INTERNAL_PACKAGES = {"kernels"}
 
 
 @dataclass
@@ -60,6 +62,8 @@ def mojo_api(doc: dict) -> dict[str, str]:
     kinds["traits"] = "trait"
     api = {}
     for package in doc["decl"].get("packages") or []:
+        if package["name"] in INTERNAL_PACKAGES:
+            continue
         for module in package.get("modules") or []:
             for key, kind in kinds.items():
                 for item in module.get(key) or []:

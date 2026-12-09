@@ -1,0 +1,304 @@
+# The blocked GEMM kernel is adapted from
+# https://github.com/YichengDWu/matmul.mojo (Apache-2.0).
+
+"""The blocked GEMM kernel (BLIS design).
+
+A register-blocked micro kernel calculates C in `mr x nr` tiles over packed
+blocks of A and B. Block sizes come from the cache sizes that the OS
+reports. One parallel region calculates each product.
+"""
+
+from std.algorithm import vectorize
+from std.memory import unsafe_stack_allocation
+from std.memory.alloc import unsafe_alloc
+from std.sys import (
+    num_logical_cores,
+    simd_width_of,
+    size_of,
+)
+from std.sys.defines import get_defined_int
+from max.algorithm import parallelize
+from ember.tensor import (
+    DataPointer,
+    Tensor,
+)
+from ember.kernels.cpu.intmath import _roundup
+from ember.kernels.cpu.pack import (
+    _pack_A,
+    _pack_B,
+    _pack_B_transposed,
+)
+from ember.kernels.cpu.schedule import (
+    _choose_workers,
+    _split_grid,
+)
+from ember.kernels.cpu.tuning import (
+    cache_block_sizes,
+    matmul_params,
+)
+
+
+@always_inline
+def _matmul_impl[
+    dtype: DType,
+    //,
+    mr: Int,
+    nr: Int,
+    transpose_b: Bool = False,
+](mut C: Tensor[dtype], A: Tensor[dtype], B: Tensor[dtype], mc: Int, kc: Int,):
+    """Parallel blocked GEMM with a single parallel region.
+
+    With `transpose_b`, `B` holds B^T ([N, K]) and is read transposed while
+    packing.
+
+    C is split into one 2D block per worker. Each worker runs the BLIS loop
+    nest (pc -> ic -> macro kernel) on its block with private packing buffers,
+    so there is one `parallelize` barrier per matmul. A few rows of A / columns
+    of B are packed by more than one worker, which is cheap compared to the
+    O(M*N*K) compute and far cheaper than per-K-block barriers.
+
+    Large products use one worker per logical CPU, not per physical core.
+    With one per core, the OS (or a hypervisor such as WSL2's) can place two
+    workers on the same core while another sits idle, and every worker then
+    waits for the slow pair; measured 25-80% faster at n >= 1024 on Zen 5.
+    """
+    var M = C.layout.shape[0]
+    var N = C.layout.shape[1]
+    var K = A.layout.shape[1]
+    if K == 0:
+        # Empty sum: no K-block runs, so write the zeros here.
+        for i in range(M):
+            for j in range(N):
+                C[i, j] = 0
+        return
+    var workers = _choose_workers(M, N, K, num_logical_cores())
+
+    var grid = _split_grid(M, N, workers, mr, nr)
+    var grid_rows = grid[0]
+    var grid_cols = grid[1]
+    # Whole panels per block, spread as evenly as the panel counts allow.
+    var block_m = ((M + mr - 1) // mr + grid_rows - 1) // grid_rows * mr
+    var block_n = ((N + nr - 1) // nr + grid_cols - 1) // grid_cols * nr
+
+    def block(idx: Int) {imm}:
+        var i0 = (idx // grid_cols) * block_m
+        var j0 = (idx % grid_cols) * block_n
+        if i0 >= M or j0 >= N:
+            return
+        var m = min(M - i0, block_m)
+        var n = min(N - j0, block_n)
+
+        var Ac_buffer = unsafe_alloc[Scalar[dtype]](mc * kc, alignment=64)
+        var Bc_buffer = unsafe_alloc[Scalar[dtype]](
+            kc * _roundup(n, nr), alignment=64
+        )
+        for pc in range(0, K, kc):
+            var k = min(K - pc, kc)
+            var Bc: Tensor[dtype]
+            comptime if transpose_b:
+                Bc = _pack_B_transposed[nr](Bc_buffer, B.slice(j0, pc, n, k))
+            else:
+                Bc = _pack_B[nr](Bc_buffer, B.slice(pc, j0, k, n))
+            for ic in range(i0, i0 + m, mc):
+                var mcur = min(i0 + m - ic, mc)
+                var Ac = _pack_A[mr](Ac_buffer, A.slice(ic, pc, mcur, k))
+                var Cc = C.slice(ic, j0, mcur, n)
+                # The first K-block overwrites C; later ones add to it.
+                _macro_kernel[mr, nr](Cc, Ac, Bc, pc != 0)
+        Ac_buffer.unsafe_free()
+        Bc_buffer.unsafe_free()
+
+    if workers == 1:
+        block(0)
+    else:
+        parallelize(block, grid_rows * grid_cols, workers)
+
+
+@always_inline
+def _macro_kernel[
+    dtype: DType,
+    //,
+    mr: Int,
+    nr: Int,
+](
+    mut Cc: Tensor[dtype],
+    Ac: Tensor[dtype],
+    Bc: Tensor[dtype],
+    accumulate: Bool,
+):
+    """Run the micro kernel over every (mr x nr) tile of `Cc`.
+
+    Tiles are visited column-panel-major so many A panels stream against the
+    same packed B panel, which stays hot in L1.
+    """
+    var rows = Cc.layout.shape[0]
+    var cols = Cc.layout.shape[1]
+    var kc = Ac.layout.shape[1]
+    var c_stride = Cc.layout.strides[0]
+    var row_tiles = (rows + mr - 1) // mr
+    var col_tiles = (cols + nr - 1) // nr
+
+    def tile(idx: Int) {imm}:
+        var ir = (idx % row_tiles) * mr
+        var jr = (idx // row_tiles) * nr
+        var c_rows = min(rows - ir, mr)
+        var c_cols = min(cols - jr, nr)
+        var c_ptr = Cc.data.unsafe_offset(ir * c_stride + jr)
+        var a_panel = Ac.data.unsafe_offset(ir * kc)
+        var b_panel = Bc.data.unsafe_offset(jr * kc)
+        var full = c_rows == mr and c_cols == nr
+        if full and accumulate:
+            _micro_kernel[mr, nr, False, True](
+                c_ptr, c_stride, c_rows, c_cols, a_panel, b_panel, kc
+            )
+        elif full:
+            _micro_kernel[mr, nr, False, False](
+                c_ptr, c_stride, c_rows, c_cols, a_panel, b_panel, kc
+            )
+        elif accumulate:
+            _micro_kernel[mr, nr, True, True](
+                c_ptr, c_stride, c_rows, c_cols, a_panel, b_panel, kc
+            )
+        else:
+            _micro_kernel[mr, nr, True, False](
+                c_ptr, c_stride, c_rows, c_cols, a_panel, b_panel, kc
+            )
+
+    for idx in range(row_tiles * col_tiles):
+        tile(idx)
+
+
+@always_inline
+def _micro_kernel[
+    dtype: DType, //, mr: Int, nr: Int, padding: Bool, accumulate: Bool
+](
+    Cr_ptr: DataPointer[dtype],
+    c_stride: Int,
+    c_rows: Int,
+    c_cols: Int,
+    a_panel: DataPointer[dtype],
+    b_panel: DataPointer[dtype],
+    k: Int,
+):
+    """C[c_rows, c_cols] (+)= A_panel[mr, k] @ B_panel[k, nr].
+
+    `a_panel` is a packed row-major mr x k panel, `b_panel` a packed row-major
+    k x nr panel; C is row-major with `c_stride`.
+    With `accumulate` the product is added to C, otherwise it overwrites C
+    (which is then never read, so it may be uninitialized). With `padding`,
+    only the valid `c_rows x c_cols` part of the tile is read and written.
+    """
+    comptime simd_width = simd_width_of[dtype]()
+    comptime alignment = size_of[dtype]() * simd_width
+    comptime assert nr % simd_width == 0, "nr must be a multiple of simd_width"
+
+    var Ar_ptr = a_panel
+    var Br_ptr = b_panel
+
+    var br = Array[SIMD[dtype, simd_width], nr // simd_width](
+        fill=SIMD[dtype, simd_width](0)
+    )
+    var cr_ptr = unsafe_stack_allocation[mr * nr, dtype, alignment=64]()
+
+    # Load the C tile into the local accumulator, or start from zero.
+    comptime if not accumulate:
+        comptime for i in range(mr):
+            comptime for j in range(0, nr, simd_width):
+                cr_ptr.unsafe_store(i * nr + j, SIMD[dtype, simd_width](0))
+    elif padding:
+        comptime for i in range(mr):
+            if i < c_rows:
+
+                def load_col[width: Int](j: Int) {imm}:
+                    cr_ptr.unsafe_store(
+                        i * nr + j,
+                        Cr_ptr.unsafe_load[width=width](i * c_stride + j),
+                    )
+
+                vectorize[simd_width](c_cols, load_col)
+    else:
+        comptime for i in range(mr):
+            comptime for j in range(0, nr, simd_width):
+                cr_ptr.unsafe_store(
+                    i * nr + j,
+                    Cr_ptr.unsafe_load[width=simd_width](i * c_stride + j),
+                )
+
+    # Rank-1 updates over the K dimension.
+    for _ in range(k):
+        comptime for j in range(0, nr, simd_width):
+            br[j // simd_width] = Br_ptr.unsafe_load[
+                width=simd_width, alignment=alignment
+            ](j)
+
+        comptime for i in range(mr):
+            var ar = SIMD[dtype, simd_width](Ar_ptr.unsafe_load(i * k))
+            comptime for j in range(0, nr, simd_width):
+                var c = cr_ptr.unsafe_offset(i * nr + j)
+                c.unsafe_store(
+                    0,
+                    ar.fma(
+                        br[j // simd_width], c.unsafe_load[width=simd_width]()
+                    ),
+                )
+
+        Ar_ptr = Ar_ptr.unsafe_offset(1)
+        Br_ptr = Br_ptr.unsafe_offset(nr)
+
+    # Write the accumulator back to C.
+    comptime if padding:
+        comptime for i in range(mr):
+            if i < c_rows:
+
+                def store_row[width: Int](j: Int) {imm}:
+                    Cr_ptr.unsafe_store(
+                        i * c_stride + j,
+                        cr_ptr.unsafe_load[width=width](i * nr + j),
+                    )
+
+                vectorize[simd_width](c_cols, store_row)
+    else:
+        comptime for i in range(mr):
+            comptime for j in range(0, nr, simd_width):
+                Cr_ptr.unsafe_store(
+                    i * c_stride + j,
+                    cr_ptr.unsafe_load[width=simd_width](i * nr + j),
+                )
+
+
+def gemm[
+    dtype: DType,
+    //,
+    m: Int,
+    n: Int,
+    k: Int,
+    transpose_b: Bool = False,
+](mut C: Tensor[dtype], A: Tensor[dtype], B: Tensor[dtype]):
+    """Blocked GEMM: C = A @ B, or C = A @ B^T with `transpose_b`.
+
+    C is overwritten without being read, so it may be uninitialized. All three
+    tensors are 2D with unit column stride, and their shapes fit; the callers
+    in `ember.ops` check this.
+
+    Parameters:
+        dtype: The element type.
+        m: A size hint for the rows of C; it caps the `mc` block size.
+        n: A size hint for the columns of C (not used yet).
+        k: A size hint for the inner dimension (not used yet).
+        transpose_b: If True, `B` is given as B^T, shape [N, K].
+
+    Args:
+        C: The output, shape [M, N].
+        A: The left operand, shape [M, K].
+        B: The right operand, shape [K, N], or [N, K] with `transpose_b`.
+    """
+    comptime params = matmul_params[dtype]()
+    comptime mr = params[0]
+    comptime nr = params[1]
+    var blocks = cache_block_sizes[dtype, mr, nr]()
+    # Build-time overrides for experiments: -D EMBER_MC=... -D EMBER_KC=...
+    comptime forced_mc = get_defined_int["EMBER_MC", 0]()
+    comptime forced_kc = get_defined_int["EMBER_KC", 0]()
+    var mc = forced_mc if forced_mc > 0 else blocks[0]
+    var kc = forced_kc if forced_kc > 0 else blocks[1]
+    _matmul_impl[mr, nr, transpose_b](C, A, B, _roundup(min(mc, m), mr), kc)

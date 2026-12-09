@@ -2,7 +2,7 @@ from std.python import Python, PythonObject
 from std.utils.numerics import nan
 
 from ember import Tensor, matmul, matmul_nt, matmul_into, matmul_nt_into
-from ember.ops.matmul import _matmul
+from ember.kernels.cpu import gemm
 from test.utils.test_results import TensorTestResults
 
 comptime F32 = DType.float32
@@ -87,7 +87,7 @@ def check_overwrites_output(mut results: TensorTestResults) raises:
     b.rand()
     var want = matmul(a, b)
     var c = Tensor[F32]([67, 129], fill=nan[F32]())
-    _matmul[67, 129, 300](c, a, b)
+    gemm[67, 129, 300](c, a, b)
     var bad = 0
     for i in range(c.size):
         var got = c.data.unsafe_load(i)

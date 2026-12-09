@@ -7,7 +7,7 @@ To change a page, change the docstring.
 | Package                      | Contents                                                       |
 | ---------------------------- | -------------------------------------------------------------- |
 | [`ember.tensor`](tensor.md)  | `Tensor`, `LayoutTensor`, `DataPointer`.                       |
-| [`ember.ops`](ops.md)        | `matmul`, `matmul_nt`, `matmul_into`, `matmul_nt_into`, `relu`, `relu_backward`, kernel parameters. |
+| [`ember.ops`](ops.md)        | `matmul`, `matmul_nt`, `matmul_into`, `matmul_nt_into`, `relu`, `relu_backward`. |
 | [`ember.nn`](nn.md)          | `Linear`, `cross_entropy`.                                     |
 
 The package `ember` exports the most used names. You can write
@@ -15,4 +15,6 @@ The package `ember` exports the most used names. You can write
 come from `ember.nn`.
 
 Names that start with an underscore are internal. They are not on these pages, and they can
-change at any time.
+change at any time. The same holds for the package `ember.kernels`, which has the compute
+kernels that `ember.ops` calls; [How the matmul works](../performance/matmul-design.md)
+describes them.

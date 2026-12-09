@@ -1,10 +1,20 @@
 # How the matmul works
 
-The 2D kernel in
-[`ember/ops/matmul.mojo`](https://github.com/nico-byte/ember/blob/master/ember/ops/matmul.mojo)
-follows the BLIS design [^blis] [^goto]. It started from
+The 2D kernel follows the BLIS design [^blis] [^goto]. It started from
 [YichengDWu/matmul.mojo](https://github.com/YichengDWu/matmul.mojo). Batched and 1D products
 call the same 2D kernel for each matrix.
+
+The code is in two layers. [`ember/ops/matmul.mojo`](https://github.com/nico-byte/ember/blob/master/ember/ops/matmul.mojo) has the
+shape rules of `matmul` and `matmul_nt` and checks the operands. The kernel is in
+[`ember/kernels/cpu/`](https://github.com/nico-byte/ember/blob/master/ember/kernels/cpu), which is internal:
+
+| File            | Contents                                                          |
+| --------------- | ----------------------------------------------------------------- |
+| `gemm.mojo`     | `gemm`, the entry point; the macro kernel and the micro kernel.    |
+| `pack.mojo`     | Packing of A and B into panels, and the transposed packing for B^T. |
+| `schedule.mojo` | The number of threads, and the split of C into thread blocks.      |
+| `tuning.mojo`   | `matmul_params` (the register tile) and `cache_block_sizes`.       |
+| `intmath.mojo`  | Rounding, integer square root and log2 for block sizes.            |
 
 ## The loops
 

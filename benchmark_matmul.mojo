@@ -6,7 +6,7 @@ from std.sys import num_logical_cores, num_physical_cores
 from std.time import perf_counter
 
 from ember import Tensor
-from ember.ops.matmul import _matmul
+from ember.kernels.cpu import gemm
 
 comptime MIN_SIZE = 200
 comptime MAX_SIZE = 4000
@@ -45,7 +45,7 @@ def benchmark_mojo() raises -> Series:
         var a = Tensor[F32](MAX_SIZE, MAX_SIZE)
         var b = Tensor[F32](MAX_SIZE, MAX_SIZE)
         var c = Tensor[F32](MAX_SIZE, MAX_SIZE)
-        _matmul[MAX_SIZE, MAX_SIZE, MAX_SIZE](c, a, b)
+        gemm[MAX_SIZE, MAX_SIZE, MAX_SIZE](c, a, b)
 
     var series = Series()
     # `size` is a compile-time parameter so the kernel's block sizes are
@@ -61,7 +61,7 @@ def benchmark_mojo() raises -> Series:
             var start = perf_counter()
             # Uninitialized output, as `matmul` uses (and numpy/torch).
             var c = Tensor[F32].uninitialized([size, size])
-            _matmul[size, size, size](c, a, b)
+            gemm[size, size, size](c, a, b)
             var elapsed = perf_counter() - start
             total += elapsed
             best = min(best, elapsed)
