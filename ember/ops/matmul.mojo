@@ -11,6 +11,7 @@ from std.sys import (
     simd_width_of,
     size_of,
 )
+from std.ffi import external_call
 from std.sys.defines import get_defined_int
 from std.utils import IndexList
 
@@ -248,7 +249,7 @@ def intsqrt[n: Int]() -> Int:
 
 @always_inline
 def pack_A[
-    dtype: DType, //, mc: Int, mr: Int
+    dtype: DType, //, mr: Int
 ](Ac_buffer: DataPointer[dtype], Ac: Tensor[dtype]) -> Tensor[dtype]:
     """Pack a block of A into column-major `mr`-row panels."""
     var rows = Ac.layout.shape[0]
@@ -289,7 +290,7 @@ def pack_A[
 
 @always_inline
 def pack_B[
-    dtype: DType, //, kc: Int, nr: Int
+    dtype: DType, //, nr: Int
 ](Bc_buffer: DataPointer[dtype], Bc: Tensor[dtype]) -> Tensor[dtype]:
     """Pack a block of B into row-major `nr`-column panels."""
     comptime simd_width = simd_width_of[dtype]()
@@ -408,11 +409,9 @@ def _split_grid(
 def matmul_impl[
     dtype: DType,
     //,
-    mc: Int,
-    kc: Int,
     mr: Int,
     nr: Int,
-](mut C: Tensor[dtype], A: Tensor[dtype], B: Tensor[dtype]):
+](mut C: Tensor[dtype], A: Tensor[dtype], B: Tensor[dtype], mc: Int, kc: Int,):
     """Parallel blocked GEMM with a single parallel region.
 
     C is split into one 2D block per worker. Each worker runs the BLIS loop
@@ -457,10 +456,10 @@ def matmul_impl[
         )
         for pc in range(0, K, kc):
             var k = min(K - pc, kc)
-            var Bc = pack_B[kc, nr](Bc_buffer, B.slice(pc, j0, k, n))
+            var Bc = pack_B[nr](Bc_buffer, B.slice(pc, j0, k, n))
             for ic in range(i0, i0 + m, mc):
                 var mcur = min(i0 + m - ic, mc)
-                var Ac = pack_A[mc, mr](Ac_buffer, A.slice(ic, pc, mcur, k))
+                var Ac = pack_A[mr](Ac_buffer, A.slice(ic, pc, mcur, k))
                 var Cc = C.slice(ic, j0, mcur, n)
                 # The first K-block overwrites C; later ones add to it.
                 macro_kernel[mr, nr](Cc, Ac, Bc, pc != 0)
@@ -624,32 +623,23 @@ def micro_kernel[
                 )
 
 
-def matmul_params[dtype: DType]() -> IndexList[5]:
-    """Pick (mc, nc, kc, mr, nr) blocking parameters from cache geometry."""
-    comptime mc = 8192 // size_of[dtype]()
+def matmul_params[dtype: DType]() -> IndexList[2]:
+    """Register tile (mr, nr) of the micro kernel for this target.
+
+    `nr` is a multiple of the SIMD width; the tile uses nearly all vector
+    registers (32 with AVX-512 or NEON, else 16) for accumulators, leaving
+    room for the B vectors and the A broadcast.
+    """
     comptime N = simd_width_of[dtype]()
-    comptime L1_ASSOCIATIVITY = 8
-    comptime L1_CACHE_SIZE = 32 * 1024
-    comptime L2_ASSOCIATIVITY = 8
-    comptime L2_CACHE_SIZE = 512 * 1024
+    comptime Vectors = 32 if (
+        CompilationTarget.has_avx512f() or CompilationTarget.has_neon()
+    ) else 16
 
-    comptime Vectors = 32 if CompilationTarget.has_avx512f() else 16
-
-    def compute_params[C: Int]() -> IndexList[5]:
+    def compute_params[C: Int]() -> IndexList[2]:
         comptime p = C // (intsqrt[C]() + 1)
         comptime mr = C // p - 1
         comptime nr = p * N
-        # Float math on purpose: Int `/` truncates since Mojo 0.26.
-        comptime CBr = Int(
-            Float64(L1_ASSOCIATIVITY - 1) / (1.0 + Float64(mr) / Float64(nr))
-        )
-        comptime kc = (CBr * L1_CACHE_SIZE) // (
-            nr * size_of[dtype]() * L1_ASSOCIATIVITY
-        )
-        comptime nc = (L2_ASSOCIATIVITY - 1) * L2_CACHE_SIZE // (
-            kc * size_of[dtype]() * L2_ASSOCIATIVITY
-        ) - mr
-        return IndexList[5](mc, nc, kc, mr, nr)
+        return IndexList[2](mr, nr)
 
     comptime if dtype.is_floating_point():
         return compute_params[Vectors - 1]()
@@ -657,6 +647,58 @@ def matmul_params[dtype: DType]() -> IndexList[5]:
         return compute_params[Vectors - 3]()
     else:
         return compute_params[Vectors - 2]()
+
+
+# glibc `sysconf` names (bits/confname.h); the same on every Linux target.
+comptime _SC_LEVEL1_DCACHE_SIZE = 188
+comptime _SC_LEVEL1_DCACHE_ASSOC = 189
+comptime _SC_LEVEL2_CACHE_SIZE = 191
+comptime _SC_LEVEL2_CACHE_ASSOC = 192
+
+
+def _sysconf(name: Int) -> Int:
+    """`sysconf(name)` on Linux; -1 (unknown) elsewhere or on failure."""
+    comptime if CompilationTarget.is_linux():
+        return Int(external_call["sysconf", Int64](Int32(name)))
+    else:
+        return -1
+
+
+def cache_block_sizes[dtype: DType, mr: Int, nr: Int]() -> Tuple[Int, Int]:
+    """Block sizes (mc, kc) for this machine's L1d and L2 caches.
+
+    Uses the analytical model of Low et al., "Analytical Modeling Is Enough
+    for High-Performance BLIS" (2016), with the cache sizes and
+    associativities reported by the OS. Falls back to a common 32 KiB 8-way
+    L1d and 512 KiB 8-way L2 when they are unknown (e.g. outside Linux).
+
+    - kc: the packed B micro-panel (kc x nr) stays in L1 across a column of
+      tiles, using all but the ways needed for the streaming A micro-panel.
+    - mc: the packed A block (mc x kc) stays in L2, using the ways not needed
+      for the B micro-panel and the C tile.
+    """
+    var l1 = _sysconf(_SC_LEVEL1_DCACHE_SIZE)
+    var l1_ways = _sysconf(_SC_LEVEL1_DCACHE_ASSOC)
+    var l2 = _sysconf(_SC_LEVEL2_CACHE_SIZE)
+    var l2_ways = _sysconf(_SC_LEVEL2_CACHE_ASSOC)
+    if l1 <= 0 or l1_ways <= 1:
+        l1 = 32 * 1024
+        l1_ways = 8
+    if l2 <= 0 or l2_ways <= 2:
+        l2 = 512 * 1024
+        l2_ways = 8
+
+    comptime S = size_of[dtype]()
+    # L1: ways for the B micro-panel, in proportion nr : mr to the A panel.
+    var b_ways = Int(Float64(l1_ways - 1) / (1.0 + Float64(mr) / Float64(nr)))
+    var kc = max(b_ways * (l1 // l1_ways) // (nr * S), 16)
+
+    # L2: one way for C, enough ways for the B micro-panel, the rest for A.
+    var l2_way = l2 // l2_ways
+    var b_panel_ways = (kc * nr * S + l2_way - 1) // l2_way
+    var a_ways = max(l2_ways - 1 - b_panel_ways, 1)
+    var mc = max(rounddown(a_ways * l2_way // (kc * S), mr), mr)
+    return mc, kc
 
 
 def _matmul[
@@ -671,9 +713,12 @@ def _matmul[
     C is overwritten without being read, so it may be uninitialized.
     """
     comptime params = matmul_params[dtype]()
-    comptime mc = params[0]
-    comptime kc = params[2]
-    comptime mr = params[3]
-    comptime nr = params[4]
-    comptime resized_mc = roundup(min(mc, m), mr)
-    matmul_impl[resized_mc, kc, mr, nr](C, A, B)
+    comptime mr = params[0]
+    comptime nr = params[1]
+    var blocks = cache_block_sizes[dtype, mr, nr]()
+    # Build-time overrides for experiments: -D EMBER_MC=... -D EMBER_KC=...
+    comptime forced_mc = get_defined_int["EMBER_MC", 0]()
+    comptime forced_kc = get_defined_int["EMBER_KC", 0]()
+    var mc = forced_mc if forced_mc > 0 else blocks[0]
+    var kc = forced_kc if forced_kc > 0 else blocks[1]
+    matmul_impl[mr, nr](C, A, B, roundup(min(mc, m), mr), kc)
