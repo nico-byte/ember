@@ -7,7 +7,7 @@ To change a page, change the docstring.
 | Package                      | Contents                                                       |
 | ---------------------------- | -------------------------------------------------------------- |
 | [`ember.tensor`](tensor.md)  | `Tensor`, `LayoutTensor`, `DataPointer`.                       |
-| [`ember.ops`](ops.md)        | `matmul`, `matmul_nt`, `relu`, `relu_backward`, kernel parameters. |
+| [`ember.ops`](ops.md)        | `matmul`, `matmul_nt`, `matmul_into`, `matmul_nt_into`, `relu`, `relu_backward`, kernel parameters. |
 | [`ember.nn`](nn.md)          | `Linear`, `cross_entropy`.                                     |
 
 The package `ember` exports the most used names. You can write

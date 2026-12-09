@@ -104,10 +104,87 @@ def matmul_nt[
     """
     if a.rank() != 2 or b.rank() != 2:
         raise Error("matmul_nt: both arguments must be 2D")
+    var c = Tensor[dtype].uninitialized([a.layout.shape[0], b.layout.shape[0]])
+    matmul_nt_into(c, a, b)
+    return c^
+
+
+def matmul_into[
+    dtype: DType
+](mut c: Tensor[dtype], a: Tensor[dtype], b: Tensor[dtype]) raises:
+    """Write `a @ b` into an existing 2D tensor `c`, without allocation.
+
+    The kernel overwrites `c` and does not read it first. `c` must not share
+    memory with `a` or `b`. All three tensors must be contiguous.
+
+    Args:
+        c: The output, shape [m, n].
+        a: The left operand, shape [m, k].
+        b: The right operand, shape [k, n].
+
+    Parameters:
+        dtype: The element type.
+
+    Raises:
+        An error if a tensor is not 2D or the shapes do not match.
+    """
+    if a.rank() != 2 or b.rank() != 2 or c.rank() != 2:
+        raise Error("matmul_into: all arguments must be 2D")
+    var m = a.layout.shape[0]
+    var k = a.layout.shape[1]
+    var n = b.layout.shape[1]
+    if (
+        k != b.layout.shape[0]
+        or c.layout.shape[0] != m
+        or c.layout.shape[1] != n
+    ):
+        raise Error(
+            "matmul_into: shapes [",
+            m,
+            ", ",
+            k,
+            "] @ [",
+            b.layout.shape[0],
+            ", ",
+            n,
+            "] do not fit an output of [",
+            c.layout.shape[0],
+            ", ",
+            c.layout.shape[1],
+            "]",
+        )
+    _matmul[_SIZE_HINT, _SIZE_HINT, _SIZE_HINT](c, a, b)
+
+
+def matmul_nt_into[
+    dtype: DType
+](mut c: Tensor[dtype], a: Tensor[dtype], b: Tensor[dtype]) raises:
+    """Write `a @ b.T` into an existing 2D tensor `c`, without allocation.
+
+    The kernel overwrites `c` and does not read it first. `c` must not share
+    memory with `a` or `b`. All three tensors must be contiguous.
+
+    Args:
+        c: The output, shape [m, n].
+        a: The left operand, shape [m, k].
+        b: The right operand before the transpose, shape [n, k].
+
+    Parameters:
+        dtype: The element type.
+
+    Raises:
+        An error if a tensor is not 2D or the shapes do not match.
+    """
+    if a.rank() != 2 or b.rank() != 2 or c.rank() != 2:
+        raise Error("matmul_nt_into: all arguments must be 2D")
     var m = a.layout.shape[0]
     var k = a.layout.shape[1]
     var n = b.layout.shape[0]
-    if k != b.layout.shape[1]:
+    if (
+        k != b.layout.shape[1]
+        or c.layout.shape[0] != m
+        or c.layout.shape[1] != n
+    ):
         raise Error(
             "matmul_nt: shapes [",
             m,
@@ -117,11 +194,13 @@ def matmul_nt[
             n,
             ", ",
             b.layout.shape[1],
-            "].T are not aligned",
+            "].T do not fit an output of [",
+            c.layout.shape[0],
+            ", ",
+            c.layout.shape[1],
+            "]",
         )
-    var c = Tensor[dtype].uninitialized([m, n])
     _matmul[_SIZE_HINT, _SIZE_HINT, _SIZE_HINT, transpose_b=True](c, a, b)
-    return c^
 
 
 def _dot[

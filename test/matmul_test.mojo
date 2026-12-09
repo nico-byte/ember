@@ -1,7 +1,7 @@
 from std.python import Python, PythonObject
 from std.utils.numerics import nan
 
-from ember import Tensor, matmul, matmul_nt
+from ember import Tensor, matmul, matmul_nt, matmul_into, matmul_nt_into
 from ember.ops.matmul import _matmul
 from test.utils.test_results import TensorTestResults
 
@@ -128,6 +128,49 @@ def check_matmul_nt(
     results.assert_close(Float64(bad), 0, "matmul_nt values")
 
 
+def _count_differences(got: Tensor[F32], want: Tensor[F32]) -> Int:
+    var bad = 0
+    for i in range(got.size):
+        if got.data.unsafe_load(i) != want.data.unsafe_load(i):
+            bad += 1
+    return bad
+
+
+def check_into(mut results: TensorTestResults) raises:
+    """`matmul_into` and `matmul_nt_into` must equal the allocating versions
+    exactly, overwrite old values in the output, and reject bad shapes."""
+    print("\nTest: matmul_into / matmul_nt_into")
+    var a = Tensor[F32](67, 129)
+    var b = Tensor[F32](129, 45)
+    var bt = Tensor[F32](45, 129)
+    a.rand()
+    b.rand()
+    bt.rand()
+    var c = Tensor[F32]([67, 45], fill=7.0)  # old values must be overwritten
+    matmul_into(c, a, b)
+    results.assert_close(
+        Float64(_count_differences(c, matmul(a, b))), 0, "matmul_into values"
+    )
+    c.fill(7.0)
+    matmul_nt_into(c, a, bt)
+    results.assert_close(
+        Float64(_count_differences(c, matmul_nt(a, bt))),
+        0,
+        "matmul_nt_into values",
+    )
+    var raised = 0
+    var wrong = Tensor[F32](67, 46)
+    try:
+        matmul_into(wrong, a, b)
+    except:
+        raised += 1
+    try:
+        matmul_nt_into(wrong, a, bt)
+    except:
+        raised += 1
+    results.assert_close(Float64(raised), 2, "into: wrong output shape raises")
+
+
 def matmul_test() raises:
     var results = TensorTestResults()
 
@@ -156,6 +199,7 @@ def matmul_test() raises:
     # Tile edges: K and N not multiples of the SIMD width or of nr.
     check_matmul_nt(results, 7, 37, 21)
     check_matmul_nt(results, 33, 95, 131)
+    check_into(results)
     print("\nTest: matmul_nt shape mismatch raises")
     var nt_raised = False
     try:

@@ -6,4 +6,11 @@ are in `ember.nn`.
 """
 
 from ember.tensor import DataPointer, LayoutTensor, Tensor
-from ember.ops import matmul, matmul_nt, relu, relu_backward
+from ember.ops import (
+    matmul,
+    matmul_nt,
+    matmul_into,
+    matmul_nt_into,
+    relu,
+    relu_backward,
+)

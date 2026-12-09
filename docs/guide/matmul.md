@@ -1,11 +1,13 @@
 # Matrix products
 
-Ember has two matrix product functions:
+Ember has these matrix product functions:
 
 - **`matmul(a, b)`** follows [`torch.matmul`](https://pytorch.org/docs/stable/generated/torch.matmul.html).
 - **`matmul_nt(a, b)`** calculates `a @ b.T` for 2D tensors, with no copy of `b.T`.
+- **`matmul_into(c, a, b)`** and **`matmul_nt_into(c, a, b)`** write a 2D product into an
+  existing tensor.
 
-Both return a new tensor and raise an error when the shapes do not fit.
+All raise an error when the shapes do not fit.
 
 ## Shape rules of `matmul`
 
@@ -33,6 +35,18 @@ must first make `W.T()`. That is a full single-threaded copy of `W`. For the fir
 
 `matmul_nt` reads `W` in its stored order while it packs the blocks for the kernel. The
 result is the same, bit for bit. `nn.Linear` uses `matmul_nt` for its forward pass.
+
+## Write into an existing tensor
+
+`matmul_into(c, a, b)` and `matmul_nt_into(c, a, b)` write the product of two 2D tensors
+into `c`. They do not allocate memory. Use them in a loop that uses the same output buffer
+again, for example in a training step.
+
+- The kernel overwrites `c` and does not read it first.
+- `c` must not share memory with `a` or `b`.
+- All three tensors must be contiguous.
+
+The Python package uses these functions on the memory of NumPy arrays.
 
 ## Precision
 
