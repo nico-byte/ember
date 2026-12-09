@@ -43,9 +43,17 @@ note = "A Python class that keeps its weights as NumPy arrays."
 status = "planned"
 note = "`ember.cross_entropy(logits, labels)` on NumPy arrays."
 
-["ember.optim.sgd_step"]
+["ember.optim.SGD"]
 status = "planned"
-note = "`ember.sgd_step(param, grad, lr)` that updates a NumPy array in place."
+note = "An `ember.SGD(params, lr)` class that updates NumPy arrays in place."
+
+["ember.optim.Optimizer"]
+status = "skip"
+note = "A Mojo trait. Python optimizers are plain classes."
+
+["ember.nn.ParamRef"]
+status = "skip"
+note = "Python optimizers get the NumPy arrays themselves."
 
 ["ember.interop.from_numpy"]
 status = "skip"

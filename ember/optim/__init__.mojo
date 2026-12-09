@@ -1,4 +1,5 @@
 """Optimizers that update parameters from their gradients.
 """
 
-from .sgd import sgd_step
+from .optimizer import Optimizer
+from .sgd import SGD

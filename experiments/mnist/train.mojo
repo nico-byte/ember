@@ -14,8 +14,8 @@ from std.time import perf_counter
 
 from ember import Tensor, relu, relu_backward
 from ember.interop import from_numpy
-from ember.nn import Linear, cross_entropy
-from ember.optim import sgd_step
+from ember.nn import Linear, ParamRef, cross_entropy
+from ember.optim import SGD
 
 comptime F32 = DType.float32
 comptime DATA_DIR = "data/mnist/"
@@ -57,8 +57,13 @@ struct MLP:
     def forward(self, x: Tensor[F32]) raises -> Tensor[F32]:
         return self.fc2.forward(relu(self.fc1.forward(x)))
 
+    def parameters(self) -> List[ParamRef[F32]]:
+        var params = self.fc1.parameters()
+        params.extend(self.fc2.parameters())
+        return params^
+
     def train_step(
-        mut self, x: Tensor[F32], labels: List[Int]
+        mut self, mut opt: SGD[F32], x: Tensor[F32], labels: List[Int]
     ) raises -> Float64:
         """One SGD step on a batch; returns the batch loss."""
         var h = relu(self.fc1.forward(x))
@@ -67,10 +72,8 @@ struct MLP:
         var g2 = self.fc2.backward(h, loss_grad[1])
         # The first layer needs no gradient w.r.t. the images.
         var g1 = self.fc1.backward_params(x, relu_backward(h, g2[0]))
-        sgd_step(self.fc2.weight, g2[1], LR)
-        sgd_step(self.fc2.bias, g2[2], LR)
-        sgd_step(self.fc1.weight, g1[0], LR)
-        sgd_step(self.fc1.bias, g1[1], LR)
+        # Update the parameters, in the order of `parameters()`.
+        opt.step(g1[0], g1[1], g2[1], g2[2])
         return loss_grad[0]
 
 
@@ -101,6 +104,7 @@ def main() raises:
     print("Train", train_x.layout.shape, "test", test_x.layout.shape)
 
     var model = MLP()
+    var opt = SGD[F32](model.parameters(), lr=LR)
     var batch_x = Tensor[F32](BATCH, 784)
     var batch_y = List[Int](length=BATCH, fill=0)
     var steps = n // BATCH  # drop the last partial batch
@@ -120,7 +124,7 @@ def main() raises:
                     count=784,
                 )
                 batch_y[i] = train_y[src]
-            total_loss += model.train_step(batch_x, batch_y)
+            total_loss += model.train_step(opt, batch_x, batch_y)
         var seconds = perf_counter() - start
         _ = order  # keep the permutation alive while `perm` is in use
         print(

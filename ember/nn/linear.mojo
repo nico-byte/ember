@@ -7,6 +7,7 @@ from std.sys import simd_width_of
 
 from ember.tensor import Tensor
 from ember.ops.matmul import matmul, matmul_nt
+from ember.nn.param import ParamRef
 
 
 struct Linear[dtype: DType](Writable):
@@ -150,6 +151,21 @@ struct Linear[dtype: DType](Writable):
 
             vectorize[Self.simd_width](cols, sum_rows)
         return grad_bias^
+
+    def parameters(self) -> List[ParamRef[Self.dtype]]:
+        """References to the trainable tensors, for an optimizer.
+
+        The order is the weight, then the bias if the layer has one. This is
+        the order in which `backward_params` returns the gradients.
+
+        Returns:
+            The weight and, if `has_bias`, the bias.
+        """
+        var params = List[ParamRef[Self.dtype]]()
+        params.append(ParamRef(self.weight))
+        if self.has_bias:
+            params.append(ParamRef(self.bias))
+        return params^
 
     def write_to(self, mut writer: Some[Writer]):
         """Write the layer as text, e.g. `Linear(784, 128)`.

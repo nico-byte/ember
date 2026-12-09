@@ -18,7 +18,7 @@ of the test.
 - **`matmul_nt`**: `a @ b.T` without a copy of `b.T`.
 - **`nn.Linear`, `relu`, `nn.cross_entropy`**: the parts of a multilayer perceptron, with
   backward functions.
-- **`optim.sgd_step`**: the SGD update of one parameter.
+- **`optim.SGD`**: an optimizer that updates the parameters of the layers.
 
 Ember does not have automatic differentiation yet. Each layer has a `backward` function that
 you call yourself. The [autograd proposal](design/autograd.md) describes the next step.

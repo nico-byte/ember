@@ -32,8 +32,18 @@ The functions return these values:
 | `layer.backward_params(input, grad_out)` | (d loss / d weight, d loss / d bias)            |
 | `relu_backward(output, grad_out)`     | d loss / d input of `relu`                         |
 
-`sgd_step(param, grad, lr)` from `ember.optim` then updates each parameter in place:
-`param -= lr * grad`. It raises an error if the two shapes differ.
+The optimizer then updates the parameters in place. Create it once, before the first step,
+from the parameters of the model:
+
+```mojo
+var model = MLP()
+var opt = SGD[F32](model.parameters(), lr=0.1)
+```
+
+`parameters()` returns references to the weight and the bias of each layer, not copies.
+`opt.step(...)` takes one gradient per parameter, in the same order: here
+`fc1.weight`, `fc1.bias`, `fc2.weight`, `fc2.bias`. It raises an error if the number of
+gradients or a shape does not match. The optimizer must not outlive the model.
 
 Each backward function needs a value from the forward pass. Thus `train_step` keeps `h`, the
 output of `relu`.

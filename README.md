@@ -30,7 +30,7 @@ The first import compiles the kernel for your CPU (about 4 s). See
 - `matmul` with `torch.matmul` semantics (1-D, 2-D, batched, broadcasting), and `matmul_nt`
   for `a @ b.T` without copying `b.T`.
 - `nn.Linear`, `relu` and `nn.cross_entropy`, with backward functions.
-  `optim.sgd_step` updates a parameter from its gradient.
+  `optim.SGD` updates the parameters from their gradients.
 
 ```mojo
 from ember import Tensor, matmul
