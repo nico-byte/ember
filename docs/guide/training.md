@@ -1,9 +1,9 @@
 # Training a network
 
 This page builds a 784-128-10 multilayer perceptron and trains it with SGD. The code comes
-from [`docs/snippets/training.mojo`](https://github.com/nico-byte/mojo-torch/blob/master/docs/snippets/training.mojo).
+from [`docs/snippets/training.mojo`](https://github.com/nico-byte/ember/blob/master/docs/snippets/training.mojo).
 The version that trains on real data is
-[`experiments/mnist/train.mojo`](https://github.com/nico-byte/mojo-torch/blob/master/experiments/mnist/train.mojo).
+[`experiments/mnist/train.mojo`](https://github.com/nico-byte/ember/blob/master/experiments/mnist/train.mojo).
 
 ## The model
 

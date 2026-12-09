@@ -16,8 +16,8 @@ your program imports it from the repository root with `-I .`.
 ## Steps
 
 ```sh
-git clone https://github.com/nico-byte/mojo-torch.git
-cd mojo-torch
+git clone https://github.com/nico-byte/ember.git
+cd ember
 uv sync          # Mojo, NumPy, PyTorch and the dev tools
 make test        # compare Ember with PyTorch
 ```
@@ -30,7 +30,7 @@ Put your file in the repository, or give the path to the repository with `-I`:
 
 ```sh
 uv run mojo run -I . my_program.mojo
-uv run mojo run -I /path/to/mojo-torch my_program.mojo
+uv run mojo run -I /path/to/ember my_program.mojo
 ```
 
 ## Make targets

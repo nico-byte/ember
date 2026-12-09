@@ -1,7 +1,7 @@
 # How the matmul works
 
 The 2D kernel in
-[`ember/ops/matmul.mojo`](https://github.com/nico-byte/mojo-torch/blob/master/ember/ops/matmul.mojo)
+[`ember/ops/matmul.mojo`](https://github.com/nico-byte/ember/blob/master/ember/ops/matmul.mojo)
 follows the BLIS design [^blis] [^goto]. It started from
 [YichengDWu/matmul.mojo](https://github.com/YichengDWu/matmul.mojo). Batched and 1D products
 call the same 2D kernel for each matrix.

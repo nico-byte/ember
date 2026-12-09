@@ -3,7 +3,7 @@
 A small PyTorch-style tensor library written in [Mojo](https://mojolang.org), built around a
 blocked, SIMD-vectorized and parallel matmul kernel.
 
-**Documentation: [nico-byte.github.io/mojo-torch](https://nico-byte.github.io/mojo-torch/)**
+**Documentation: [nico-byte.github.io/ember](https://nico-byte.github.io/ember/)**
 
 Requires **Mojo 1.2.0** (pinned in `pyproject.toml`) and Linux or macOS. On Windows, use WSL.
 
@@ -53,9 +53,9 @@ Mean GFLOP/s for square float32 matmuls on a Ryzen 7 9850X3D (Zen 5, 8 cores, AV
 | 2400-4000 |  1585 |             1375 |         1179 |           973 |
 
 A 16384-1024-10 MLP on 128 x 128 NIST SD19 digits trains at 5.2 s per epoch with Ember and
-12.9 s with PyTorch. See [Benchmarks](https://nico-byte.github.io/mojo-torch/performance/benchmarks/)
+12.9 s with PyTorch. See [Benchmarks](https://nico-byte.github.io/ember/performance/benchmarks/)
 for the method and a comparison with zentorch, and
-[How the matmul works](https://nico-byte.github.io/mojo-torch/performance/matmul-design/)
+[How the matmul works](https://nico-byte.github.io/ember/performance/matmul-design/)
 for the kernel.
 
 The GEMM kernel is adapted from [YichengDWu/matmul.mojo](https://github.com/YichengDWu/matmul.mojo).

@@ -1,7 +1,7 @@
 # API reference
 
 These pages come from the docstrings in the source. The documentation build runs
-`mojo doc` and then [`docs/gen_api.py`](https://github.com/nico-byte/mojo-torch/blob/master/docs/gen_api.py).
+`mojo doc` and then [`docs/gen_api.py`](https://github.com/nico-byte/ember/blob/master/docs/gen_api.py).
 To change a page, change the docstring.
 
 | Package                      | Contents                                                       |

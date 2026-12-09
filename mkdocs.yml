@@ -1,8 +1,8 @@
 site_name: Ember
 site_description: A small PyTorch-style tensor library in Mojo, built around a fast matmul.
-site_url: https://nico-byte.github.io/mojo-torch/
-repo_url: https://github.com/nico-byte/mojo-torch
-repo_name: nico-byte/mojo-torch
+site_url: https://nico-byte.github.io/ember/
+repo_url: https://github.com/nico-byte/ember
+repo_name: nico-byte/ember
 edit_uri: edit/master/docs/
 
 theme:

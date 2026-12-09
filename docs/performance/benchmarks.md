@@ -3,7 +3,7 @@
 ## Method
 
 `make bench` runs
-[`benchmark_matmul.mojo`](https://github.com/nico-byte/mojo-torch/blob/master/benchmark_matmul.mojo).
+[`benchmark_matmul.mojo`](https://github.com/nico-byte/ember/blob/master/benchmark_matmul.mojo).
 It multiplies square float32 matrices of sizes from 200 to 3973 and compares Ember with NumPy
 and PyTorch.
 

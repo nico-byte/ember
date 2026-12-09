@@ -69,4 +69,4 @@ memory of `t`, so:
 to the dtype of the tensor and to C order first. Then Ember copies it in one block.
 
 To get data out, the tests copy the memory into a NumPy array. See `_to_numpy` in
-[`test/nn_test.mojo`](https://github.com/nico-byte/mojo-torch/blob/master/test/nn_test.mojo).
+[`test/nn_test.mojo`](https://github.com/nico-byte/ember/blob/master/test/nn_test.mojo).
