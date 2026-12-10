@@ -46,6 +46,7 @@ def _matmul_impl[
     transpose_a: Bool = False,
     transpose_b: Bool = False,
     accumulate: Bool = False,
+    serial: Bool = False,
 ](mut C: Tensor[dtype], A: Tensor[dtype], B: Tensor[dtype], mc: Int, kc: Int,):
     """Parallel blocked GEMM with a single parallel region.
 
@@ -75,7 +76,7 @@ def _matmul_impl[
             for j in range(N):
                 C[i, j] = 0
         return
-    var workers = _choose_workers(M, N, K, num_logical_cores())
+    var workers = 1 if serial else _choose_workers(M, N, K, num_logical_cores())
 
     var grid = _split_grid(M, N, workers, mr, nr)
     var grid_rows = grid[0]
@@ -294,6 +295,7 @@ def gemm[
     transpose_a: Bool = False,
     transpose_b: Bool = False,
     accumulate: Bool = False,
+    serial: Bool = False,
 ](mut C: Tensor[dtype], A: Tensor[dtype], B: Tensor[dtype]):
     """Blocked GEMM: C = op(A) @ op(B), or C += op(A) @ op(B).
 
@@ -310,6 +312,8 @@ def gemm[
         transpose_a: If True, `A` is given as A^T, shape [K, M].
         transpose_b: If True, `B` is given as B^T, shape [N, K].
         accumulate: If True, add the product to C instead of overwriting it.
+        serial: If True, run on the calling thread, e.g. inside a task of
+            an outer parallel loop.
 
     Args:
         C: The output, shape [M, N].
@@ -325,6 +329,6 @@ def gemm[
     comptime forced_kc = get_defined_int["EMBER_KC", 0]()
     var mc = forced_mc if forced_mc > 0 else blocks[0]
     var kc = forced_kc if forced_kc > 0 else blocks[1]
-    _matmul_impl[mr, nr, transpose_a, transpose_b, accumulate](
+    _matmul_impl[mr, nr, transpose_a, transpose_b, accumulate, serial](
         C, A, B, _roundup(min(mc, m), mr), kc
     )

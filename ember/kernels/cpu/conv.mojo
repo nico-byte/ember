@@ -125,7 +125,8 @@ def im2col[
     first: Int,
     count: Int,
 ):
-    """Write the im2col matrix of images [first, first + count).
+    """Write the im2col matrix of images [first, first + count), on the
+    calling thread.
 
     Args:
         cols: The output, [patch, count * positions], contiguous.
@@ -189,7 +190,8 @@ def im2col[
             for ox in range(xs[1], ow):
                 d.unsafe_store(ox, 0)
 
-    parallel_for(g.patch() * count, p, fill)
+    for task in range(g.patch() * count):
+        fill(task)
 
 
 def col2im_add[
@@ -201,7 +203,8 @@ def col2im_add[
     first: Int,
     count: Int,
 ):
-    """Add an im2col-shaped gradient back onto images [first, first + count).
+    """Add an im2col-shaped gradient back onto images [first, first + count),
+    on the calling thread.
 
     The reverse of `im2col`: each element of `cols` adds to the input
     element it was read from.
@@ -221,8 +224,7 @@ def col2im_add[
     var row_len = count * p
     var plane = g.height * g.width
 
-    # One call per (image, channel) plane, so no two calls write the same
-    # element.
+    # One call per (image, channel) plane.
     def add_plane(
         task: Int,
     ) {
@@ -271,7 +273,8 @@ def col2im_add[
                                 j, d.unsafe_load(j) + s.unsafe_load(ox)
                             )
 
-    parallel_for(count * g.channels, g.patch() // g.channels * p, add_plane)
+    for task in range(count * g.channels):
+        add_plane(task)
 
 
 def max_pool[
@@ -297,6 +300,15 @@ def max_pool[
     def pool_plane(task: Int) {imm y, imm x, imm g, imm oh, imm ow, imm plane}:
         var src = x.unsafe_offset(task * plane)
         var dst = y.unsafe_offset(task * oh * ow)
+        if g.kernel_h == 2 and g.kernel_w == 2 and g.stride == 2:
+            for oy in range(oh):
+                _max_pool2_row(
+                    dst.unsafe_offset(oy * ow),
+                    src.unsafe_offset(2 * oy * g.width),
+                    g.width,
+                    ow,
+                )
+            return
         for oy in range(oh):
             for ox in range(ow):
                 var corner = src.unsafe_offset(
@@ -342,8 +354,22 @@ def max_pool_backward[
         var src = x.unsafe_offset(task * plane)
         var dst = dx.unsafe_offset(task * plane)
         var grad = dy.unsafe_offset(task * oh * ow)
-        for i in range(plane):
-            dst.unsafe_store(i, 0)
+        var fast = g.kernel_h == 2 and g.kernel_w == 2 and g.stride == 2
+        if not fast or g.height % 2 == 1 or g.width % 2 == 1:
+            # The 2x2 path writes every element that a window covers.
+            for i in range(plane):
+                dst.unsafe_store(i, 0)
+        if fast:
+            for oy in range(oh):
+                var at = 2 * oy * g.width
+                _max_pool2_grad_row(
+                    dst.unsafe_offset(at),
+                    src.unsafe_offset(at),
+                    grad.unsafe_offset(oy * ow),
+                    g.width,
+                    ow,
+                )
+            return
         for oy in range(oh):
             for ox in range(ow):
                 var corner = oy * g.stride * g.width + ox * g.stride
@@ -362,3 +388,102 @@ def max_pool_backward[
                 )
 
     parallel_for(g.batch * g.channels, plane, plane_grad)
+
+
+@always_inline
+def _max_pool2_row[
+    dtype: DType, //
+](
+    dst: MutPointer[Scalar[dtype], _],
+    r0: Pointer[Scalar[dtype], _],
+    width: Int,
+    count: Int,
+):
+    """One output row of 2x2 max pooling with stride 2, from the input row
+    at `r0` and the one below it."""
+    comptime w = simd_width_of[dtype]()
+    var r1 = r0.unsafe_offset(width)
+    var ox = 0
+    # Full vectors, then half and quarter vectors for short rows such as
+    # the 14 and 7 outputs of MNIST.
+    comptime for shift in range(3):
+        comptime v = max(1, w >> shift)
+        while ox + v <= count:
+            var m = max(
+                r0.unsafe_load[width=2 * v](2 * ox),
+                r1.unsafe_load[width=2 * v](2 * ox),
+            )
+            var pairs = m.deinterleave()
+            dst.unsafe_store(
+                ox, rebind[SIMD[dtype, v]](max(pairs[0], pairs[1]))
+            )
+            ox += v
+    while ox < count:
+        var j = 2 * ox
+        dst.unsafe_store(
+            ox,
+            max(
+                max(r0.unsafe_load(j), r0.unsafe_load(j + 1)),
+                max(r1.unsafe_load(j), r1.unsafe_load(j + 1)),
+            ),
+        )
+        ox += 1
+
+
+@always_inline
+def _max_pool2_grad_row[
+    dtype: DType, //
+](
+    d0: MutPointer[Scalar[dtype], _],
+    r0: Pointer[Scalar[dtype], _],
+    grad: Pointer[Scalar[dtype], _],
+    width: Int,
+    count: Int,
+):
+    """The input gradient of one output row of 2x2 max pooling with stride
+    2: each window's gradient goes to its first maximum, the other three
+    elements get 0. Writes the input row at `d0` and the one below it."""
+    comptime w = simd_width_of[dtype]()
+    var d1 = d0.unsafe_offset(width)
+    var r1 = r0.unsafe_offset(width)
+    var ox = 0
+    comptime for shift in range(3):
+        comptime v = max(1, w >> shift)
+        while ox + v <= count:
+            var top = r0.unsafe_load[width=2 * v](2 * ox).deinterleave()
+            var bottom = r1.unsafe_load[width=2 * v](2 * ox).deinterleave()
+            var a = rebind[SIMD[dtype, v]](top[0])
+            var b = rebind[SIMD[dtype, v]](top[1])
+            var c = rebind[SIMD[dtype, v]](bottom[0])
+            var d = rebind[SIMD[dtype, v]](bottom[1])
+            var m = max(max(a, b), max(c, d))
+            var gy = grad.unsafe_load[width=v](ox)
+            var zero = SIMD[dtype, v](0)
+            var is_a = a.eq(m)
+            var is_b = b.eq(m) & ~is_a
+            var taken = is_a | is_b
+            var is_c = c.eq(m) & ~taken
+            var is_d = ~(taken | is_c)
+            d0.unsafe_store(
+                2 * ox, is_a.select(gy, zero).interleave(is_b.select(gy, zero))
+            )
+            d1.unsafe_store(
+                2 * ox, is_c.select(gy, zero).interleave(is_d.select(gy, zero))
+            )
+            ox += v
+    while ox < count:
+        var j = 2 * ox
+        var a = r0.unsafe_load(j)
+        var b = r0.unsafe_load(j + 1)
+        var c = r1.unsafe_load(j)
+        var d = r1.unsafe_load(j + 1)
+        var m = max(max(a, b), max(c, d))
+        var gy = grad.unsafe_load(ox)
+        var zero = Scalar[dtype](0)
+        d0.unsafe_store(j, gy if a == m else zero)
+        d0.unsafe_store(j + 1, gy if b == m and a != m else zero)
+        d1.unsafe_store(j, gy if c == m and a != m and b != m else zero)
+        d1.unsafe_store(
+            j + 1, gy if d == m and a != m and b != m and c != m else zero
+        )
+        ox += 1

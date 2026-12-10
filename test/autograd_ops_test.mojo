@@ -202,6 +202,17 @@ def check_conv_ops(mut results: TensorTestResults) raises:
         _list(_randn(3, 2, 7, 9), _randn(5, 2, 3, 3), _randn(5)),
         [True, True, True],
     )
+    # 9 patch elements, 12 output channels: the transposed weight gradient.
+    check_op[_conv_pad1](
+        results,
+        "conv2d, one input channel",
+        ev(
+            "lambda x, w, b: __import__('torch').nn.functional.conv2d(x, w,"
+            " b, padding=1)"
+        ),
+        _list(_randn(3, 1, 7, 9), _randn(12, 1, 3, 3), _randn(12)),
+        [True, True, True],
+    )
     check_op[_conv_stride2](
         results,
         "conv2d, 3x3, stride 2, no bias",
@@ -232,8 +243,8 @@ def check_conv_ops(mut results: TensorTestResults) raises:
         _list(_randn(3, 2, 7, 9), _randn(5, 2, 3, 3), _randn(5)),
         [False, True, True],
     )
-    # (72 + 6) x 900 elements per image: chunks of 14 images, the last one
-    # smaller.
+    # A batch of 40 large images: several images per core, worked through
+    # in chunks.
     # Each weight gradient sums 36,000 products of about 190 in size, so
     # float32 rounding allows about 1e-3 where they cancel; torch's own
     # float32 result differs from float64 by as much.

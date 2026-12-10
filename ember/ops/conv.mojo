@@ -1,12 +1,16 @@
 """2D convolution and max pooling over NCHW images, without a tape.
 
-`conv2d` multiplies the weight with the im2col matrix of a few images at a
-time. A chunk's buffers hold at most `CONV_CHUNK_ELEMENTS` elements, so the extra
-memory does not grow with the batch, and the matrix stays in the cache.
+`conv2d` splits the batch into one range of images per core. Each core
+builds the im2col matrix of a few of its images at a time, at most
+`CONV_TASK_ELEMENTS` elements with the product, and multiplies it with the
+weight on its own thread. The extra memory does not grow with the batch,
+and each core's matrices stay in its cache.
 """
 
 from std.algorithm import vectorize
-from std.sys import simd_width_of
+from std.memory import unsafe_memset_zero
+from std.sys import num_logical_cores, num_physical_cores, simd_width_of
+from max.algorithm import parallelize
 
 from ember.kernels.cpu.conv import (
     ConvGeometry,
@@ -15,14 +19,16 @@ from ember.kernels.cpu.conv import (
     max_pool,
     max_pool_backward,
 )
-from ember.kernels.cpu.parallel import parallel_for
-from ember.ops.matmul import matmul_into, matmul_nt_into, matmul_tn_into
+from ember.kernels.cpu.gemm import gemm
+from ember.kernels.cpu.parallel import PARALLEL_GRAIN, parallel_for
 from ember.tensor import Tensor
 
 
-comptime CONV_CHUNK_ELEMENTS = 1 << 20
-"""The most elements of the two buffers of a chunk, its im2col matrix and
-its product: 4 MB as float32."""
+comptime CONV_TASK_ELEMENTS = 1 << 18
+"""The most elements of one core's two buffers, its im2col matrix and its
+product: 1 MB as float32."""
+
+comptime _SIZE_HINT = 4096
 
 
 def conv_geometry[
@@ -82,18 +88,134 @@ def conv_geometry[
     return g
 
 
-def chunk_images(g: ConvGeometry, out_channels: Int) -> Int:
-    """How many images one chunk holds.
+@fieldwise_init
+struct _Split(ImplicitlyCopyable):
+    """How a convolution splits the batch: `tasks` ranges of `per_task`
+    images, each worked through `chunk` images at a time."""
 
-    Args:
-        g: The sizes.
-        out_channels: The output channels.
+    var tasks: Int
+    var per_task: Int
+    var chunk: Int
 
-    Returns:
-        At least 1, at most the batch.
-    """
+
+def _split(g: ConvGeometry, out_channels: Int) -> _Split:
     var per_image = (g.patch() + out_channels) * g.positions()
-    return max(1, min(g.batch, CONV_CHUNK_ELEMENTS // per_image))
+    var tasks = max(
+        1,
+        min(
+            num_physical_cores(), g.batch, g.batch * per_image // PARALLEL_GRAIN
+        ),
+    )
+    var per_task = (g.batch + tasks - 1) // tasks
+    tasks = (g.batch + per_task - 1) // per_task
+    var chunk = max(1, min(per_task, CONV_TASK_ELEMENTS // per_image))
+    return _Split(tasks, per_task, chunk)
+
+
+def _conv2d[
+    dtype: DType
+](
+    x: Tensor[dtype],
+    weight: Tensor[dtype],
+    bias: Tensor[dtype],
+    has_bias: Bool,
+    stride: Int,
+    padding: Int,
+) raises -> Tensor[dtype]:
+    var g = conv_geometry(x, weight, stride, padding)
+    var oc = weight.layout.shape[0]
+    var p = g.positions()
+    var k = g.patch()
+    var y = Tensor[dtype].uninitialized([g.batch, oc, g.out_h(), g.out_w()])
+    var s = _split(g, oc)
+    var yp = y.unsafe_ptr()
+    var xp = x.unsafe_ptr()
+    var wp = weight.unsafe_ptr()
+    var bp = bias.unsafe_ptr()
+
+    def task(
+        t: Int,
+    ) {
+        imm yp,
+        imm xp,
+        imm wp,
+        imm bp,
+        imm has_bias,
+        imm g,
+        imm s,
+        imm oc,
+        imm p,
+        imm k,
+    }:
+        var cols_buf = Tensor[dtype].uninitialized([k * s.chunk * p])
+        var out_buf = Tensor[dtype].uninitialized([oc * s.chunk * p])
+        var w2 = Tensor[dtype].unsafe_from_pointer(wp, (oc, k))
+        var end = min(g.batch, (t + 1) * s.per_task)
+        for first in range(t * s.per_task, end, s.chunk):
+            var count = min(s.chunk, end - first)
+            var cols = Tensor[dtype].unsafe_from_pointer(
+                cols_buf.unsafe_ptr(), (k, count * p)
+            )
+            im2col(cols.unsafe_ptr(), xp, g, first, count)
+            var out = Tensor[dtype].unsafe_from_pointer(
+                out_buf.unsafe_ptr(), (oc, count * p)
+            )
+            gemm[_SIZE_HINT, _SIZE_HINT, _SIZE_HINT, serial=True](out, w2, cols)
+            # [oc, count * p] -> images [count, oc, p], adding the bias.
+            for img in range(count):
+                for c in range(oc):
+                    var d = yp.unsafe_offset(((first + img) * oc + c) * p)
+                    var src = out.unsafe_ptr().unsafe_offset(
+                        c * count * p + img * p
+                    )
+                    var shift = bp.unsafe_load(c) if has_bias else Scalar[
+                        dtype
+                    ](0)
+
+                    def add_bias[w: Int](i: Int) {imm d, imm src, imm shift}:
+                        d.unsafe_store(i, src.unsafe_load[width=w](i) + shift)
+
+                    vectorize[simd_width_of[dtype]()](p, add_bias)
+        _ = cols_buf^
+        _ = out_buf^
+
+    _parallel(s.tasks, task)
+    _ = x
+    _ = weight
+    _ = bias
+    return y^
+
+
+@always_inline
+def _parallel[func: def(Int) -> None, //](tasks: Int, task: func):
+    if tasks == 1:
+        task(0)
+    else:
+        parallelize(task, tasks, tasks)
+
+
+@always_inline
+def _gather_dy[
+    dtype: DType
+](
+    dst: MutPointer[Scalar[dtype], _],
+    dy: Pointer[Scalar[dtype], _],
+    oc: Int,
+    p: Int,
+    first: Int,
+    count: Int,
+):
+    """Images [first, first + count) of an NCHW gradient in the chunk layout
+    [oc, count * p]."""
+    for img in range(count):
+        for c in range(oc):
+            var d = dst.unsafe_offset(c * count * p + img * p)
+            var s = dy.unsafe_offset(((first + img) * oc + c) * p)
+
+            def copy[w: Int](i: Int) {imm d, imm s}:
+                d.unsafe_store(i, s.unsafe_load[width=w](i))
+
+            vectorize[simd_width_of[dtype]()](p, copy)
 
 
 def conv2d[
@@ -164,125 +286,6 @@ def conv2d[
     return _conv2d(x, weight, bias, True, stride, padding)
 
 
-def _conv2d[
-    dtype: DType
-](
-    x: Tensor[dtype],
-    weight: Tensor[dtype],
-    bias: Tensor[dtype],
-    has_bias: Bool,
-    stride: Int,
-    padding: Int,
-) raises -> Tensor[dtype]:
-    var g = conv_geometry(x, weight, stride, padding)
-    var oc = weight.layout.shape[0]
-    var p = g.positions()
-    var k = g.patch()
-    var y = Tensor[dtype].uninitialized([g.batch, oc, g.out_h(), g.out_w()])
-    var nc = chunk_images(g, oc)
-    var cols_buf = Tensor[dtype].uninitialized([k * nc * p])
-    var out_buf = Tensor[dtype].uninitialized([oc * nc * p])
-    var w2 = weight.view([oc, k])
-    for first in range(0, g.batch, nc):
-        var count = min(nc, g.batch - first)
-        var cols = cols_buf._prefix_view([k, count * p])
-        im2col(cols.unsafe_ptr(), x.unsafe_ptr(), g, first, count)
-        var out = out_buf._prefix_view([oc, count * p])
-        matmul_into(out, w2, cols)
-        scatter_chunk(y, out, bias, has_bias, first, count)
-    return y^
-
-
-def scatter_chunk[
-    dtype: DType
-](
-    mut y: Tensor[dtype],
-    chunk: Tensor[dtype],
-    bias: Tensor[dtype],
-    has_bias: Bool,
-    first: Int,
-    count: Int,
-):
-    """Copy a chunk's product [oc, count * p] into the NCHW output, adding
-    the bias.
-
-    Parameters:
-        dtype: The element type.
-
-    Args:
-        y: The output, [batch, oc, out_h, out_w].
-        chunk: The product of the chunk, [oc, count * positions].
-        bias: The bias, [oc]; ignored without `has_bias`.
-        has_bias: Whether to add the bias.
-        first: The first image of the chunk.
-        count: The images in the chunk.
-    """
-    var oc = y.layout.shape[1]
-    var p = y.layout.shape[2] * y.layout.shape[3]
-    var dst = y.unsafe_ptr()
-    var src = chunk.unsafe_ptr()
-    var b = bias.unsafe_ptr()
-
-    def copy(
-        task: Int,
-    ) {
-        imm dst,
-        imm src,
-        imm b,
-        imm has_bias,
-        imm oc,
-        imm p,
-        imm first,
-        imm count,
-    }:
-        var img = task // oc
-        var c = task % oc
-        var d = dst.unsafe_offset(((first + img) * oc + c) * p)
-        var s = src.unsafe_offset(c * count * p + img * p)
-        var shift = b.unsafe_load(c) if has_bias else Scalar[dtype](0)
-
-        def body[w: Int](i: Int) {imm d, imm s, imm shift}:
-            d.unsafe_store(i, s.unsafe_load[width=w](i) + shift)
-
-        vectorize[simd_width_of[dtype]()](p, body)
-
-    parallel_for(count * oc, p, copy)
-
-
-def gather_chunk[
-    dtype: DType
-](mut chunk: Tensor[dtype], dy: Tensor[dtype], first: Int, count: Int):
-    """Copy images of an NCHW gradient into the chunk layout
-    [oc, count * positions]; the reverse of `scatter_chunk`.
-
-    Parameters:
-        dtype: The element type.
-
-    Args:
-        chunk: The chunk, [oc, count * positions].
-        dy: The gradient, [batch, oc, out_h, out_w].
-        first: The first image of the chunk.
-        count: The images in the chunk.
-    """
-    var oc = dy.layout.shape[1]
-    var p = dy.layout.shape[2] * dy.layout.shape[3]
-    var dst = chunk.unsafe_ptr()
-    var src = dy.unsafe_ptr()
-
-    def copy(task: Int) {imm dst, imm src, imm oc, imm p, imm first, imm count}:
-        var img = task // oc
-        var c = task % oc
-        var d = dst.unsafe_offset(c * count * p + img * p)
-        var s = src.unsafe_offset(((first + img) * oc + c) * p)
-
-        def body[w: Int](i: Int) {imm d, imm s}:
-            d.unsafe_store(i, s.unsafe_load[width=w](i))
-
-        vectorize[simd_width_of[dtype]()](p, body)
-
-    parallel_for(count * oc, p, copy)
-
-
 def channel_sums[dtype: DType](dy: Tensor[dtype]) -> Tensor[dtype]:
     """The sum of an NCHW tensor over batch, height and width: the bias
     gradient of a convolution.
@@ -339,24 +342,62 @@ def conv2d_input_grad[
         The input gradient, [batch, channels, height, width].
 
     Raises:
-        An error if a matrix product fails.
+        An error if the gradient does not fit.
     """
     var oc = weight.layout.shape[0]
+    if (
+        dy.layout.shape != [g.batch, oc, g.out_h(), g.out_w()]
+        or not dy.is_contiguous()
+    ):
+        raise Error(
+            "conv2d: the output gradient ", dy.layout, " does not fit ", g
+        )
     var p = g.positions()
     var k = g.patch()
-    var nc = chunk_images(g, oc)
-    var dx = Tensor[dtype]([g.batch, g.channels, g.height, g.width], 0)
-    var dy_buf = Tensor[dtype].uninitialized([oc * nc * p])
-    var dcols_buf = Tensor[dtype].uninitialized([k * nc * p])
-    var w2 = weight.view([oc, k])
-    for first in range(0, g.batch, nc):
-        var count = min(nc, g.batch - first)
-        var dyc = dy_buf._prefix_view([oc, count * p])
-        gather_chunk(dyc, dy, first, count)
-        var dcols = dcols_buf._prefix_view([k, count * p])
-        # dcols = Wᵀ dy
-        matmul_tn_into(dcols, w2, dyc)
-        col2im_add(dx.unsafe_ptr(), dcols.unsafe_ptr(), g, first, count)
+    var plane = g.channels * g.height * g.width
+    var dx = Tensor[dtype].uninitialized(
+        [g.batch, g.channels, g.height, g.width]
+    )
+    var s = _split(g, oc)
+    var dxp = dx.unsafe_ptr()
+    var dyp = dy.unsafe_ptr()
+    var wp = weight.unsafe_ptr()
+
+    def task(
+        t: Int,
+    ) {imm dxp, imm dyp, imm wp, imm g, imm s, imm oc, imm p, imm k, imm plane}:
+        var dy_buf = Tensor[dtype].uninitialized([oc * s.chunk * p])
+        var dcols_buf = Tensor[dtype].uninitialized([k * s.chunk * p])
+        var w2 = Tensor[dtype].unsafe_from_pointer(wp, (oc, k))
+        var start = t * s.per_task
+        var end = min(g.batch, start + s.per_task)
+        unsafe_memset_zero(
+            dxp.unsafe_offset(start * plane), (end - start) * plane
+        )
+        for first in range(start, end, s.chunk):
+            var count = min(s.chunk, end - first)
+            var dyc = Tensor[dtype].unsafe_from_pointer(
+                dy_buf.unsafe_ptr(), (oc, count * p)
+            )
+            _gather_dy(dyc.unsafe_ptr(), dyp, oc, p, first, count)
+            var dcols = Tensor[dtype].unsafe_from_pointer(
+                dcols_buf.unsafe_ptr(), (k, count * p)
+            )
+            # dcols = Wᵀ dy
+            gemm[
+                _SIZE_HINT,
+                _SIZE_HINT,
+                _SIZE_HINT,
+                transpose_a=True,
+                serial=True,
+            ](dcols, w2, dyc)
+            col2im_add(dxp, dcols.unsafe_ptr(), g, first, count)
+        _ = dy_buf^
+        _ = dcols_buf^
+
+    _parallel(s.tasks, task)
+    _ = dy
+    _ = weight
     return dx^
 
 
@@ -373,8 +414,9 @@ def conv2d_weight_grad[
     """Write or add the gradient of a convolution with respect to its
     weight.
 
-    The im2col matrix is built again, a chunk at a time, instead of being
-    kept from the forward pass.
+    Each core sums the products of its own images into a private partial
+    gradient, building the im2col matrix again instead of keeping it from
+    the forward pass. The partial gradients are added at the end.
 
     Parameters:
         dtype: The element type.
@@ -388,23 +430,139 @@ def conv2d_weight_grad[
         accumulate: If True, add to `dw`; otherwise overwrite it.
 
     Raises:
-        An error if a matrix product fails.
+        An error if the gradients do not fit.
     """
     var oc = dw.layout.shape[0]
-    var p = g.positions()
     var k = g.patch()
-    var nc = chunk_images(g, oc)
-    var dy_buf = Tensor[dtype].uninitialized([oc * nc * p])
-    var cols_buf = Tensor[dtype].uninitialized([k * nc * p])
-    var dw2 = dw.view([oc, k])
-    for first in range(0, g.batch, nc):
-        var count = min(nc, g.batch - first)
-        var dyc = dy_buf._prefix_view([oc, count * p])
-        gather_chunk(dyc, dy, first, count)
-        var cols = cols_buf._prefix_view([k, count * p])
-        im2col(cols.unsafe_ptr(), x.unsafe_ptr(), g, first, count)
-        # dW (+)= dy colsᵀ
-        matmul_nt_into(dw2, dyc, cols, accumulate=accumulate or first > 0)
+    if dw.size != oc * k or not dw.is_contiguous():
+        raise Error(
+            "conv2d: the weight gradient ", dw.layout, " does not fit ", g
+        )
+    if (
+        dy.layout.shape != [g.batch, oc, g.out_h(), g.out_w()]
+        or not dy.is_contiguous()
+    ):
+        raise Error(
+            "conv2d: the output gradient ", dy.layout, " does not fit ", g
+        )
+    var p = g.positions()
+    var s = _split(g, oc)
+    # With fewer patch elements than output channels, as for a first layer
+    # on gray images (9 vs 32), the transposed product [k, oc] fills the
+    # GEMM's register tiles better.
+    var transposed = k < oc
+    var partials = Tensor[dtype].uninitialized([s.tasks * oc * k])
+    var pp = partials.unsafe_ptr()
+    var xp = x.unsafe_ptr()
+    var dyp = dy.unsafe_ptr()
+
+    def task(
+        t: Int,
+    ) {
+        imm pp,
+        imm xp,
+        imm dyp,
+        imm g,
+        imm s,
+        imm oc,
+        imm p,
+        imm k,
+        imm transposed,
+    }:
+        var dy_buf = Tensor[dtype].uninitialized([oc * s.chunk * p])
+        var cols_buf = Tensor[dtype].uninitialized([k * s.chunk * p])
+        var part = Tensor[dtype].unsafe_from_pointer(
+            pp.unsafe_offset(t * oc * k), (oc, k)
+        )
+        var part_t = Tensor[dtype].unsafe_from_pointer(
+            pp.unsafe_offset(t * oc * k), (k, oc)
+        )
+        var start = t * s.per_task
+        var end = min(g.batch, start + s.per_task)
+        for first in range(start, end, s.chunk):
+            var count = min(s.chunk, end - first)
+            var dyc = Tensor[dtype].unsafe_from_pointer(
+                dy_buf.unsafe_ptr(), (oc, count * p)
+            )
+            _gather_dy(dyc.unsafe_ptr(), dyp, oc, p, first, count)
+            var cols = Tensor[dtype].unsafe_from_pointer(
+                cols_buf.unsafe_ptr(), (k, count * p)
+            )
+            im2col(cols.unsafe_ptr(), xp, g, first, count)
+            if transposed:
+                # partᵀ (+)= cols dyᵀ
+                if first == start:
+                    gemm[
+                        _SIZE_HINT,
+                        _SIZE_HINT,
+                        _SIZE_HINT,
+                        transpose_b=True,
+                        serial=True,
+                    ](part_t, cols, dyc)
+                else:
+                    gemm[
+                        _SIZE_HINT,
+                        _SIZE_HINT,
+                        _SIZE_HINT,
+                        transpose_b=True,
+                        accumulate=True,
+                        serial=True,
+                    ](part_t, cols, dyc)
+            # part (+)= dy colsᵀ
+            elif first == start:
+                gemm[
+                    _SIZE_HINT,
+                    _SIZE_HINT,
+                    _SIZE_HINT,
+                    transpose_b=True,
+                    serial=True,
+                ](part, dyc, cols)
+            else:
+                gemm[
+                    _SIZE_HINT,
+                    _SIZE_HINT,
+                    _SIZE_HINT,
+                    transpose_b=True,
+                    accumulate=True,
+                    serial=True,
+                ](part, dyc, cols)
+        _ = dy_buf^
+        _ = cols_buf^
+
+    _parallel(s.tasks, task)
+
+    # dw (+)= the sum of the partial gradients.
+    var dst = dw.unsafe_ptr()
+    var size = oc * k
+    var tasks = s.tasks
+    if transposed:
+        for c in range(oc):
+            for j in range(k):
+                var acc = dst.unsafe_load(c * k + j) if accumulate else Scalar[
+                    dtype
+                ](0)
+                for t in range(tasks):
+                    acc += pp.unsafe_load(t * size + j * oc + c)
+                dst.unsafe_store(c * k + j, acc)
+        _ = partials^
+        _ = x
+        _ = dy
+        return
+
+    def reduce[
+        w: Int
+    ](i: Int) {imm dst, imm pp, imm size, imm tasks, imm accumulate}:
+        var acc = dst.unsafe_load[width=w](i) if accumulate else SIMD[dtype, w](
+            0
+        )
+        for t in range(tasks):
+            acc += pp.unsafe_load[width=w](t * size + i)
+        dst.unsafe_store(i, acc)
+
+    vectorize[simd_width_of[dtype]()](size, reduce)
+    _ = partials^
+    _ = x
+    _ = dy
 
 
 def pool_geometry[
