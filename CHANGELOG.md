@@ -2,6 +2,10 @@
 
 All changes to Ember, by version. `scripts/release.py` writes this file from the git history. Do not edit it by hand.
 
+## [0.2.1](https://github.com/nico-byte/ember/releases/tag/v0.2.1) - 2026-12-10
+
+- Scale the CPU paths: bands, skinny linear, huge pages, mmap data ([87b7ec2](https://github.com/nico-byte/ember/commit/87b7ec284cf60f93f999ba79de3c26f72d10e619))
+
 ## [0.2.0](https://github.com/nico-byte/ember/releases/tag/v0.2.0) - 2026-12-10
 
 - Add a Python training API and the Mojo layers it wraps ([8e39906](https://github.com/nico-byte/ember/commit/8e39906b2dd5b511f1907d9d85eeb188ad963e67))
