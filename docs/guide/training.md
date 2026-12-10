@@ -67,8 +67,16 @@ the memory of the parameters.
 
 ## The training loop
 
-The MNIST example copies a shuffled batch into fixed buffers and calls `train_step` for each
-batch. Reuse the buffers between steps. A new allocation for each batch costs time.
+The MNIST example keeps the images as bytes and calls `train_step` for each batch. For each
+step, `gather_rows` reads the shuffled rows, converts them to float32 and normalizes them into
+a fixed batch buffer:
+
+```mojo
+gather_rows(batch_x, train_x, rows, scale=SCALE, shift=SHIFT)
+```
+
+The dataset needs a quarter of the memory of float32, and the batch takes less time to build.
+Reuse the buffers between steps. A new allocation for each batch costs time.
 
 ```sh
 make mnist-data

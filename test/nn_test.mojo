@@ -2,6 +2,7 @@ from std.memory import unsafe_memcpy
 from std.python import Python, PythonObject
 
 from ember import Tensor, relu, relu_backward
+from ember.ops import gather_rows
 import ember.autograd as ag
 from ember.autograd import Tape
 from ember.interop import from_numpy, numpy_view
@@ -180,6 +181,75 @@ def check_view_lifetime(mut results: TensorTestResults) raises:
     results.assert_close(Float64(p.unsafe_load(2)), 6, "pointer keeps tensor")
 
 
+def check_constructors(mut results: TensorTestResults) raises:
+    """A list literal shape works with every kind of fill."""
+    print("\nTest: constructors with a list literal")
+    results.assert_shape_equal(
+        Tensor[F32]([4, 3], 0).layout.shape, [4, 3], "integer fill 0"
+    )
+    results.assert_shape_equal(
+        Tensor[F32]([4, 3], 1).layout.shape, [4, 3], "integer fill 1"
+    )
+    results.assert_close(Float64(Tensor[F32]([4, 3], 7)[3, 2]), 7, "fill value")
+    results.assert_shape_equal(
+        Tensor[F32]([4, 3], 2.5).layout.shape, [4, 3], "float fill"
+    )
+    results.assert_shape_equal(
+        Tensor[DType.uint8]([4, 3], 0).layout.shape, [4, 3], "byte tensor"
+    )
+    results.assert_shape_equal(
+        Tensor[F32]([4, 3]).layout.shape, [4, 3], "no fill"
+    )
+    results.assert_shape_equal(Tensor[F32](4, 3).layout.shape, [4, 3], "dims")
+
+
+def check_gather_rows(mut results: TensorTestResults) raises:
+    """gather_rows converts, normalizes and reorders rows."""
+    print("\nTest: gather_rows")
+    var src = Tensor[DType.uint8]([4, 3], 0)
+    for i in range(12):
+        src.store(i, UInt8(i * 10))
+    var dst = Tensor[F32]([3, 3], -1.0)
+    gather_rows(dst, src, [2, 0], scale=0.5, shift=1.0)
+    # Row 0 of dst is src row 2: 60, 70, 80 -> 31, 36, 41.
+    results.assert_close(Float64(dst[0, 0]), 31, "first row converted")
+    results.assert_close(Float64(dst[0, 2]), 41, "first row last column")
+    results.assert_close(Float64(dst[1, 1]), 6, "second row is src row 0")
+    results.assert_close(
+        Float64(dst[2, 0]), -1, "rows past the batch untouched"
+    )
+    # A batch large enough to run on several cores.
+    var big = Tensor[DType.uint8]([300, 4096], 0)
+    for r in range(300):
+        for c in range(4096):
+            big[r, c] = UInt8((r + c) % 256)
+    var rows = List[Int]()
+    for i in range(256):
+        rows.append(299 - i)
+    var batch = Tensor[F32](256, 4096)
+    gather_rows(batch, big, rows, scale=2.0)
+    var wrong = 0
+    for i in range(256):
+        for c in range(4096):
+            if batch[i, c] != Float32(((299 - i + c) % 256) * 2):
+                wrong += 1
+    results.assert_close(Float64(wrong), 0, "parallel gather")
+    var raised = 0
+    try:
+        gather_rows(dst, src, [4])
+    except:
+        raised += 1
+    try:
+        gather_rows(dst, src, [0, 1, 2, 3])
+    except:
+        raised += 1
+    try:
+        gather_rows(dst, Tensor[DType.uint8](4, 2), [0])
+    except:
+        raised += 1
+    results.assert_close(Float64(raised), 3, "bad rows and shapes raise")
+
+
 def check_transpose(mut results: TensorTestResults) raises:
     """T() and N-D transpose against numpy, including a strided view."""
     print("\nTest: transpose")
@@ -349,6 +419,8 @@ def nn_test() raises:
     check_elementwise(results)
     check_numpy_view(results)
     check_view_lifetime(results)
+    check_constructors(results)
+    check_gather_rows(results)
     check_transpose(results)
     check_grad_accumulation(results)
     check_cross_entropy_errors(results)

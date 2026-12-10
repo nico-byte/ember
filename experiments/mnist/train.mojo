@@ -15,25 +15,33 @@ from std.time import perf_counter
 from ember import Tensor, relu
 from ember.autograd import Tape, Value
 import ember.autograd as ag
-from ember.interop import from_numpy
+from ember.interop import numpy_view
+from ember.ops import gather_rows
 from ember.nn import Linear, Module, ParamRef
 from ember.optim import SGD
 
 comptime F32 = DType.float32
+comptime U8 = DType.uint8
 comptime DATA_DIR = "data/mnist/"
 comptime HIDDEN = 128
 comptime BATCH = 64
 comptime EPOCHS = get_defined_int["EPOCHS", 5]()
 comptime LR: Float32 = 0.1
 comptime SEED = 42
+comptime EVAL_BATCH = 1000
+# Normalize bytes b to (b / 255 - mean) / std, with the mean and standard
+# deviation of the MNIST training pixels, while gathering batches.
+comptime SCALE: Float32 = 1.0 / (255.0 * 0.3081)
+comptime SHIFT: Float32 = -0.1307 / 0.3081
 
 
-def load_images(np: PythonObject, name: String) raises -> Tensor[F32]:
-    """Load [N, 28, 28] uint8 images as [N, 784] float32, normalized."""
+def load_images(np: PythonObject, name: String) raises -> Tensor[U8]:
+    """Load [N, 28, 28] uint8 images as [N, 784] bytes, without a copy.
+
+    `gather_rows` converts and normalizes each batch.
+    """
     var raw = np.load(DATA_DIR + name + ".npy")
-    var x = raw.reshape(Int(py=raw.shape[0]), 784).astype(np.float32) / 255.0
-    # Mean and standard deviation of the MNIST training pixels.
-    return from_numpy[F32]((x - 0.1307) / 0.3081)
+    return numpy_view[U8](raw.reshape(Int(py=raw.shape[0]), 784))
 
 
 def load_labels(np: PythonObject, name: String) raises -> List[Int]:
@@ -89,17 +97,25 @@ struct MLP(Module):
         return value
 
 
-def accuracy(model: MLP, x: Tensor[F32], labels: List[Int]) raises -> Float64:
-    var logits = model.predict(x)
+def accuracy(model: MLP, x: Tensor[U8], labels: List[Int]) raises -> Float64:
+    """The share of correct predictions, converting EVAL_BATCH images at a
+    time."""
+    var batch = Tensor[F32](EVAL_BATCH, 784)
     var correct = 0
-    for i in range(len(labels)):
-        var row = logits.unsafe_ptr().unsafe_offset(i * 10)
-        var best = 0
-        for j in range(1, 10):
-            if row.unsafe_load(j) > row.unsafe_load(best):
-                best = j
-        if best == labels[i]:
-            correct += 1
+    for start in range(0, len(labels), EVAL_BATCH):
+        var count = min(EVAL_BATCH, len(labels) - start)
+        var rows = List[Int](capacity=count)
+        for i in range(count):
+            rows.append(start + i)
+        gather_rows(batch, x, rows, scale=SCALE, shift=SHIFT)
+        var logits = model.predict(batch.slice(0, 0, count, 784))
+        for i in range(count):
+            var best = 0
+            for j in range(1, 10):
+                if logits[i, j] > logits[i, best]:
+                    best = j
+            if best == labels[start + i]:
+                correct += 1
     return Float64(correct) / Float64(len(labels))
 
 
@@ -120,6 +136,7 @@ def main() raises:
     var tape = Tape[F32]()
     var batch_x = Tensor[F32](BATCH, 784)
     var batch_y = List[Int](length=BATCH, fill=0)
+    var rows = List[Int](length=BATCH, fill=0)
     var steps = n // BATCH  # drop the last partial batch
 
     for epoch in range(1, EPOCHS + 1):
@@ -130,13 +147,9 @@ def main() raises:
         for step in range(steps):
             # Gather the shuffled rows into the batch buffers.
             for i in range(BATCH):
-                var src = Int(perm.unsafe_load(step * BATCH + i))
-                unsafe_memcpy(
-                    dest=batch_x.unsafe_ptr().unsafe_offset(i * 784),
-                    src=train_x.unsafe_ptr().unsafe_offset(src * 784),
-                    count=784,
-                )
-                batch_y[i] = train_y[src]
+                rows[i] = Int(perm.unsafe_load(step * BATCH + i))
+                batch_y[i] = train_y[rows[i]]
+            gather_rows(batch_x, train_x, rows, scale=SCALE, shift=SHIFT)
             total_loss += model.train_step(opt, tape, batch_x, batch_y)
         var seconds = perf_counter() - start
         _ = order  # keep the permutation alive while `perm` is in use

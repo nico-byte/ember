@@ -121,6 +121,19 @@ struct Tensor[dtype: DType](Copyable):
         self = Self(shape)
         self.fill(fill)
 
+    def __init__(out self, shape: List[Int], fill: IntLiteral[_]):
+        """Allocate a row-major tensor filled with an integer literal.
+
+        Without this overload, Mojo would pick `Tensor(*dims)` for
+        `Tensor([4, 3], 0)` and turn the list literal into its first element,
+        which makes a [4, 0] tensor.
+
+        Args:
+            shape: The size of each dimension.
+            fill: The value of each element.
+        """
+        self = Self(shape, Scalar[Self.dtype](fill))
+
     def __init__(out self, *, copy: Self):
         """Deep copy: the result always owns a contiguous copy of the data.
 

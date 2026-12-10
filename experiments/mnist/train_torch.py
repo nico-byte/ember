@@ -16,14 +16,23 @@ HIDDEN = 128
 BATCH = 64
 LR = 0.1
 SEED = 42
+EVAL_BATCH = 1000
+# Normalize bytes b to (b / 255 - mean) / std, with the mean and standard
+# deviation of the MNIST training pixels, while gathering batches.
+SCALE = 1.0 / (255.0 * 0.3081)
+SHIFT = -0.1307 / 0.3081
 
 
 def load(split: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """The images as [N, 784] bytes, without a copy, and the labels."""
     images = np.load(DATA_DIR / f"{split}_images.npy")
-    x = images.reshape(len(images), 784).astype(np.float32) / 255.0
-    x = (x - 0.1307) / 0.3081
     y = np.load(DATA_DIR / f"{split}_labels.npy").astype(np.int64)
-    return torch.from_numpy(x), torch.from_numpy(y)
+    return torch.from_numpy(images.reshape(len(images), 784)), torch.from_numpy(y)
+
+
+def batch(images: torch.Tensor, idx: torch.Tensor | slice) -> torch.Tensor:
+    """Gather rows of byte images and normalize them as float32."""
+    return images[idx].float().mul_(SCALE).add_(SHIFT)
 
 
 def main() -> None:
@@ -51,15 +60,20 @@ def main() -> None:
         total_loss = 0.0
         for step in range(steps):
             idx = order[step * BATCH : (step + 1) * BATCH]
-            loss = F.cross_entropy(fc2(F.relu(fc1(train_x[idx]))), train_y[idx])
+            x = batch(train_x, idx)
+            loss = F.cross_entropy(fc2(F.relu(fc1(x))), train_y[idx])
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
             total_loss += loss.item()
         seconds = time.perf_counter() - start
+        correct = 0
         with torch.no_grad():
-            pred = fc2(F.relu(fc1(test_x))).argmax(dim=1)
-            accuracy = (pred == test_y).float().mean().item()
+            for i in range(0, len(test_y), EVAL_BATCH):
+                rows = slice(i, i + EVAL_BATCH)
+                pred = fc2(F.relu(fc1(batch(test_x, rows)))).argmax(dim=1)
+                correct += (pred == test_y[rows]).sum().item()
+        accuracy = correct / len(test_y)
         print(
             f"epoch {epoch} | loss {total_loss / steps:.4f} | test accuracy "
             f"{100 * accuracy:.2f} % | {seconds:.2f} s"

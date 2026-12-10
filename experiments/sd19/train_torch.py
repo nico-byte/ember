@@ -15,16 +15,25 @@ DATA_DIR = pathlib.Path(__file__).resolve().parents[2] / "data" / "sd19"
 INPUTS = 128 * 128
 LR = 0.01
 SEED = 42
+EVAL_BATCH = 512
 
 
-def load(split: str, mean: float, std: float) -> tuple[torch.Tensor, torch.Tensor]:
+def load(split: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """The images as [N, 16384] bytes, without a copy, and the labels.
+
+    The images stay bytes (1 GB for the training set, 4 GB as float32).
+    `batch` converts and normalizes each batch.
+    """
     images = np.load(DATA_DIR / f"{split}_images.npy")
-    # Normalize in place: the training set is ~4 GB as float32.
-    x = images.reshape(len(images), INPUTS).astype(np.float32)
-    np.multiply(x, 1.0 / (255.0 * std), out=x)
-    np.subtract(x, mean / std, out=x)
     y = np.load(DATA_DIR / f"{split}_labels.npy").astype(np.int64)
-    return torch.from_numpy(x), torch.from_numpy(y)
+    return torch.from_numpy(images.reshape(len(images), INPUTS)), torch.from_numpy(y)
+
+
+def batch(
+    images: torch.Tensor, idx: torch.Tensor | slice, scale: float, shift: float
+) -> torch.Tensor:
+    """Gather rows of byte images and normalize them as float32."""
+    return images[idx].float().mul_(scale).add_(shift)
 
 
 def main() -> None:
@@ -36,9 +45,11 @@ def main() -> None:
 
     torch.manual_seed(SEED)
     np.random.seed(SEED)
+    # Normalize bytes b to (b / 255 - mean) / std while gathering batches.
     mean, std = np.load(DATA_DIR / "stats.npy")
-    train_x, train_y = load("train", mean, std)
-    test_x, test_y = load("test", mean, std)
+    scale, shift = 1.0 / (255.0 * std), -mean / std
+    train_x, train_y = load("train")
+    test_x, test_y = load("test")
 
     # Same initialization as ember.nn.Linear: Xavier uniform, zero bias.
     fc1 = torch.nn.Linear(INPUTS, args.hidden)
@@ -59,15 +70,21 @@ def main() -> None:
         total_loss = 0.0
         for step in range(steps):
             idx = order[step * args.batch : (step + 1) * args.batch]
-            loss = F.cross_entropy(fc2(F.relu(fc1(train_x[idx]))), train_y[idx])
+            x = batch(train_x, idx, scale, shift)
+            loss = F.cross_entropy(fc2(F.relu(fc1(x))), train_y[idx])
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
             total_loss += loss.item()
         seconds = time.perf_counter() - start
+        correct = 0
         with torch.no_grad():
-            pred = fc2(F.relu(fc1(test_x))).argmax(dim=1)
-            accuracy = (pred == test_y).float().mean().item()
+            for i in range(0, len(test_y), EVAL_BATCH):
+                rows = slice(i, i + EVAL_BATCH)
+                x = batch(test_x, rows, scale, shift)
+                pred = fc2(F.relu(fc1(x))).argmax(dim=1)
+                correct += (pred == test_y[rows]).sum().item()
+        accuracy = correct / len(test_y)
         print(
             f"epoch {epoch} | loss {total_loss / steps:.4f} | test accuracy "
             f"{100 * accuracy:.2f} % | {seconds:.2f} s"

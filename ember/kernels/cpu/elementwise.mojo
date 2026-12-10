@@ -6,6 +6,7 @@ return SIMD vectors of any width, so the same formula serves every loop and,
 later, GPU kernels.
 """
 
+from std.algorithm import vectorize
 from std.sys import simd_width_of
 
 from ember.kernels.cpu.parallel import parallel_vectorize
@@ -165,6 +166,40 @@ def axpy[
         )
 
     parallel_vectorize[simd_width_of[dtype]()](size, body)
+
+
+@always_inline
+def cast_affine[
+    dst_dtype: DType, src_dtype: DType, //
+](
+    dst: MutPointer[Scalar[dst_dtype], _],
+    src: Pointer[Scalar[src_dtype], _],
+    scale: Scalar[dst_dtype],
+    shift: Scalar[dst_dtype],
+    size: Int,
+):
+    """Write dst[i] = dst_dtype(src[i]) * scale + shift, on one thread.
+
+    For example, bytes to normalized floats. The caller splits the work
+    over cores; see `ember.ops.gather_rows`.
+
+    Parameters:
+        dst_dtype: The element type of the output.
+        src_dtype: The element type of the input.
+
+    Args:
+        dst: The output.
+        src: The input.
+        scale: The factor.
+        shift: The value added after scaling.
+        size: The number of elements.
+    """
+
+    def body[w: Int](i: Int) {imm dst, imm src, imm scale, imm shift}:
+        var x = src.unsafe_load[width=w](i).cast[dst_dtype]()
+        dst.unsafe_store(i, x.fma(scale, shift))
+
+    vectorize[simd_width_of[dst_dtype]()](size, body)
 
 
 # ===----------------------------------------------------------------------=== #

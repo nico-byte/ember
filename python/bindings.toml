@@ -27,6 +27,10 @@ note = "As an `out=` argument of `ember.matmul`, to reuse an output array."
 status = "planned"
 note = "As an `out=` argument of `ember.matmul_nt`."
 
+["ember.ops.gather_rows"]
+status = "skip"
+note = "NumPy indexing does the same: `x[rows].astype(np.float32) * scale + shift`."
+
 ["ember.ops.matmul_tn"]
 status = "planned"
 note = "`ember.matmul_tn(a, b)` for `a.T @ b` on NumPy arrays, without a copy of `a.T`."

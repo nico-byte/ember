@@ -17,34 +17,31 @@ from std.time import perf_counter
 from ember import Tensor, relu
 from ember.autograd import Tape, Value
 import ember.autograd as ag
-from ember.interop import from_numpy
+from ember.interop import numpy_view
+from ember.ops import gather_rows
 from ember.nn import Linear, Module, ParamRef
 from ember.optim import SGD
 
 comptime F32 = DType.float32
+comptime U8 = DType.uint8
 comptime DATA_DIR = "data/sd19/"
 comptime INPUTS = 128 * 128
 comptime HIDDEN = get_defined_int["HIDDEN", 1024]()
 comptime BATCH = get_defined_int["BATCH", 128]()
 comptime EPOCHS = get_defined_int["EPOCHS", 5]()
+comptime EVAL_BATCH = 512
 comptime LR: Float32 = 0.01
 comptime SEED = 42
 
 
-def load_images(
-    np: PythonObject, name: String, stats: PythonObject
-) raises -> Tensor[F32]:
-    """Load [N, 128, 128] uint8 images as [N, 16384] float32, normalized.
+def load_images(np: PythonObject, name: String) raises -> Tensor[U8]:
+    """Load [N, 128, 128] uint8 images as [N, 16384] bytes, without a copy.
 
-    Normalizes in place: the training set is ~4 GB as float32.
+    The images stay bytes (1 GB for the training set, 4 GB as float32).
+    `gather_rows` converts and normalizes each batch.
     """
     var raw = np.load(DATA_DIR + name + ".npy")
-    var x = raw.reshape(Int(py=raw.shape[0]), INPUTS).astype(np.float32)
-    var scale = 1.0 / (255.0 * Float64(py=stats[1]))
-    var shift = Float64(py=stats[0]) / Float64(py=stats[1])
-    _ = np.multiply(x, scale, out=x)
-    _ = np.subtract(x, shift, out=x)
-    return from_numpy[F32](x)
+    return numpy_view[U8](raw.reshape(Int(py=raw.shape[0]), INPUTS))
 
 
 def load_labels(np: PythonObject, name: String) raises -> List[Int]:
@@ -100,17 +97,31 @@ struct MLP(Module):
         return value
 
 
-def accuracy(model: MLP, x: Tensor[F32], labels: List[Int]) raises -> Float64:
-    var logits = model.predict(x)
+def accuracy(
+    model: MLP,
+    x: Tensor[U8],
+    labels: List[Int],
+    scale: Float32,
+    shift: Float32,
+) raises -> Float64:
+    """The share of correct predictions, converting EVAL_BATCH images at a
+    time."""
+    var batch = Tensor[F32](EVAL_BATCH, INPUTS)
     var correct = 0
-    for i in range(len(labels)):
-        var row = logits.unsafe_ptr().unsafe_offset(i * 10)
-        var best = 0
-        for j in range(1, 10):
-            if row.unsafe_load(j) > row.unsafe_load(best):
-                best = j
-        if best == labels[i]:
-            correct += 1
+    for start in range(0, len(labels), EVAL_BATCH):
+        var count = min(EVAL_BATCH, len(labels) - start)
+        var rows = List[Int](capacity=count)
+        for i in range(count):
+            rows.append(start + i)
+        gather_rows(batch, x, rows, scale=scale, shift=shift)
+        var logits = model.predict(batch.slice(0, 0, count, INPUTS))
+        for i in range(count):
+            var best = 0
+            for j in range(1, 10):
+                if logits[i, j] > logits[i, best]:
+                    best = j
+            if best == labels[start + i]:
+                correct += 1
     return Float64(correct) / Float64(len(labels))
 
 
@@ -119,10 +130,13 @@ def main() raises:
     random.seed(SEED)
     np.random.seed(SEED)
 
+    # Normalize bytes b to (b / 255 - mean) / std while gathering batches.
     var stats = np.load(DATA_DIR + "stats.npy")
-    var train_x = load_images(np, "train_images", stats)
+    var scale = Float32(1.0 / (255.0 * Float64(py=stats[1])))
+    var shift = Float32(-Float64(py=stats[0]) / Float64(py=stats[1]))
+    var train_x = load_images(np, "train_images")
     var train_y = load_labels(np, "train_labels")
-    var test_x = load_images(np, "test_images", stats)
+    var test_x = load_images(np, "test_images")
     var test_y = load_labels(np, "test_labels")
     var n = len(train_y)
     print("Train", train_x.layout.shape, "test", test_x.layout.shape)
@@ -133,6 +147,7 @@ def main() raises:
     var tape = Tape[F32]()
     var batch_x = Tensor[F32](BATCH, INPUTS)
     var batch_y = List[Int](length=BATCH, fill=0)
+    var rows = List[Int](length=BATCH, fill=0)
     var steps = n // BATCH  # drop the last partial batch
 
     for epoch in range(1, EPOCHS + 1):
@@ -143,13 +158,9 @@ def main() raises:
         for step in range(steps):
             # Gather the shuffled rows into the batch buffers.
             for i in range(BATCH):
-                var src = Int(perm.unsafe_load(step * BATCH + i))
-                unsafe_memcpy(
-                    dest=batch_x.unsafe_ptr().unsafe_offset(i * INPUTS),
-                    src=train_x.unsafe_ptr().unsafe_offset(src * INPUTS),
-                    count=INPUTS,
-                )
-                batch_y[i] = train_y[src]
+                rows[i] = Int(perm.unsafe_load(step * BATCH + i))
+                batch_y[i] = train_y[rows[i]]
+            gather_rows(batch_x, train_x, rows, scale=scale, shift=shift)
             total_loss += model.train_step(opt, tape, batch_x, batch_y)
         var seconds = perf_counter() - start
         _ = order  # keep the permutation alive while `perm` is in use
@@ -159,7 +170,7 @@ def main() raises:
             "| loss",
             round(total_loss / Float64(steps), 4),
             "| test accuracy",
-            round(100.0 * accuracy(model, test_x, test_y), 2),
+            round(100.0 * accuracy(model, test_x, test_y, scale, shift), 2),
             "% |",
             round(seconds, 2),
             "s",

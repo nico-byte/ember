@@ -72,8 +72,8 @@ Mean GFLOP/s for square float32 matmuls on a Ryzen 7 9850X3D (Zen 5, 8 cores, AV
 | 1000-2400 |  1348 |             1029 |         1060 |           771 |
 | 2400-4000 |  1585 |             1375 |         1179 |           973 |
 
-A 16384-1024-10 MLP on 128 x 128 NIST SD19 digits trains at 4.7 s per epoch with Ember and
-12.9 s with PyTorch. See [Benchmarks](https://nico-byte.github.io/ember/performance/benchmarks/)
+A 16384-1024-10 MLP on 128 x 128 NIST SD19 digits trains at 4.5 s per epoch in 1.4 GB with
+Ember, and at 14.6 s in 1.7 GB with PyTorch. See [Benchmarks](https://nico-byte.github.io/ember/performance/benchmarks/)
 for the method and a comparison with zentorch, and
 [How the matmul works](https://nico-byte.github.io/ember/performance/matmul-design/)
 for the kernel.

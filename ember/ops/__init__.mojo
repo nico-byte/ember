@@ -1,4 +1,4 @@
-"""Tensor operations: matrix products and activations.
+"""Tensor operations: matrix products, activations and batch gathering.
 """
 
 from .matmul import (
@@ -10,3 +10,4 @@ from .matmul import (
     matmul_tn_into,
 )
 from .activation import relu, relu_backward, sigmoid, tanh
+from .gather import gather_rows
