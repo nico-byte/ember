@@ -5,12 +5,12 @@ strides are a `TensorLayout` from `ember.tensor.layout`.
 """
 
 from std.memory import ArcPointer, unsafe_memcpy, unsafe_memset_zero
-from std.memory.alloc import unsafe_alloc
 from std.python import PythonObject
 from std.sys import simd_width_of
 import std.random as random
 
 from ember.tensor._pointer import DataPointer
+from ember.tensor._alloc import alloc_data
 from ember.tensor.layout import TensorLayout
 from ember.kernels.cpu.elementwise import (
     BinaryFn,
@@ -165,7 +165,7 @@ struct Tensor[dtype: DType](Copyable):
     @staticmethod
     def _allocate(var layout: TensorLayout) -> Self:
         # Always allocate at least one element so scalar tensors work.
-        var ptr = unsafe_alloc[Scalar[Self.dtype]](max(layout.size(), 1))
+        var ptr = alloc_data[Self.dtype](max(layout.size(), 1))
         return Self(
             _data=ptr,
             _layout=layout^,

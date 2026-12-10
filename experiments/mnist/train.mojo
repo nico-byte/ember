@@ -36,11 +36,14 @@ comptime SHIFT: Float32 = -0.1307 / 0.3081
 
 
 def load_images(np: PythonObject, name: String) raises -> Tensor[U8]:
-    """Load [N, 28, 28] uint8 images as [N, 784] bytes, without a copy.
+    """Map [N, 28, 28] uint8 images as [N, 784] bytes, without a copy.
 
     `gather_rows` converts and normalizes each batch.
     """
-    var raw = np.load(DATA_DIR + name + ".npy")
+    # Memory-mapped: the file's pages are read on first use and stay in the
+    # page cache, which the system can reclaim, so a dataset larger than the
+    # RAM still trains.
+    var raw = np.load(DATA_DIR + name + ".npy", mmap_mode="r")
     return numpy_view[U8](raw.reshape(Int(py=raw.shape[0]), 784))
 
 

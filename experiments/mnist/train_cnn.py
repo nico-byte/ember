@@ -26,8 +26,8 @@ SHIFT = np.float32(-0.1307 / 0.3081)
 
 
 def load(split: str) -> tuple[np.ndarray, np.ndarray]:
-    """The images as [N, 1, 28, 28] bytes and the labels."""
-    images = np.load(DATA_DIR / f"{split}_images.npy")
+    """The images as [N, 1, 28, 28] bytes, memory-mapped, and the labels."""
+    images = np.load(DATA_DIR / f"{split}_images.npy", mmap_mode="r")
     labels = np.load(DATA_DIR / f"{split}_labels.npy").astype(np.int64)
     return images.reshape(len(images), 1, 28, 28), labels
 

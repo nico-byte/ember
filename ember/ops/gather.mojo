@@ -5,7 +5,7 @@ reads the rows of one batch, converts and normalizes them, and writes them
 into a reused batch buffer, so the dataset stays in its small storage type.
 """
 
-from std.sys import num_logical_cores
+from std.sys import num_physical_cores
 from max.algorithm import parallelize
 
 from ember.tensor import Tensor
@@ -93,7 +93,7 @@ def gather_rows[
         )
 
     var tasks = min(
-        num_logical_cores(), count, (count * cols) // PARALLEL_GRAIN
+        num_physical_cores(), count, (count * cols) // PARALLEL_GRAIN
     )
     if tasks <= 1:
         for i in range(count):

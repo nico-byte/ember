@@ -37,8 +37,11 @@ comptime EVAL_BATCH = 250
 
 
 def load_images(np: PythonObject, name: String) raises -> Tensor[U8]:
-    """Load [N, 128, 128] uint8 images as [N, 16384] bytes, without a copy."""
-    var raw = np.load(DATA_DIR + name + ".npy")
+    """Map [N, 128, 128] uint8 images as [N, 16384] bytes, without a copy."""
+    # Memory-mapped: the file's pages are read on first use and stay in the
+    # page cache, which the system can reclaim, so a dataset larger than the
+    # RAM still trains.
+    var raw = np.load(DATA_DIR + name + ".npy", mmap_mode="r")
     return numpy_view[U8](raw.reshape(Int(py=raw.shape[0]), INPUTS))
 
 

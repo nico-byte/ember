@@ -5,6 +5,13 @@ builds the im2col matrix of a few of its images at a time, at most
 `CONV_TASK_ELEMENTS` elements with the product, and multiplies it with the
 weight on its own thread. The extra memory does not grow with the batch,
 and each core's matrices stay in its cache.
+
+An image larger than that is split into bands of output rows, each band
+within the limit, so the memory does not grow with the image either. With
+fewer images than cores, as at batch 1, the forward pass also runs the
+bands of one image on different cores. The backward pass works through an
+image's bands one after another on one core: neighboring bands add to the
+same rows of the input gradient.
 """
 
 from std.algorithm import vectorize
@@ -20,13 +27,17 @@ from ember.kernels.cpu.conv import (
     max_pool_backward,
 )
 from ember.kernels.cpu.gemm import gemm
-from ember.kernels.cpu.parallel import PARALLEL_GRAIN, parallel_for
+from ember.kernels.cpu.parallel import parallel_for
 from ember.tensor import Tensor, TensorLayout
 
 
 comptime CONV_TASK_ELEMENTS = 1 << 18
 """The most elements of one core's two buffers, its im2col matrix and its
 product: 1 MB as float32."""
+
+comptime CONV_TASK_MACS = 1 << 21
+"""The fewest multiply-adds worth a task of their own: about 10 µs on one
+core, as long as starting a parallel region takes."""
 
 comptime _SIZE_HINT = 4096
 
@@ -90,26 +101,92 @@ def conv_geometry[
 
 @fieldwise_init
 struct _Split(ImplicitlyCopyable):
-    """How a convolution splits the batch: `tasks` ranges of `per_task`
-    images, each worked through `chunk` images at a time."""
+    """How a convolution splits its work.
+
+    Each image is cut into `bands` bands of `band_rows` output rows (the
+    last may be shorter). A unit of work is one band of one image, numbered
+    image * bands + band. There are `tasks` ranges of `per_task` units; a
+    task works through its range `chunk` images at a time if `bands` is 1,
+    else one band at a time.
+    """
 
     var tasks: Int
     var per_task: Int
     var chunk: Int
+    var bands: Int
+    var band_rows: Int
+
+    def units(self, batch: Int) -> Int:
+        return batch * self.bands
 
 
-def _split(g: ConvGeometry, out_channels: Int) -> _Split:
+def _split(g: ConvGeometry, out_channels: Int, split_images: Bool) -> _Split:
+    """Split a convolution into tasks.
+
+    Args:
+        g: The sizes.
+        out_channels: The output channels.
+        split_images: If True, the bands of one image may go to different
+            tasks, so that a batch smaller than the core count uses all
+            cores. Otherwise each task takes whole images.
+    """
+    var oh = g.out_h()
     var per_image = (g.patch() + out_channels) * g.positions()
-    var tasks = max(
-        1,
-        min(
-            num_physical_cores(), g.batch, g.batch * per_image // PARALLEL_GRAIN
-        ),
-    )
-    var per_task = (g.batch + tasks - 1) // tasks
-    tasks = (g.batch + per_task - 1) // per_task
-    var chunk = max(1, min(per_task, CONV_TASK_ELEMENTS // per_image))
-    return _Split(tasks, per_task, chunk)
+    var macs = g.batch * out_channels * g.patch() * g.positions()
+    var cores = max(1, min(num_physical_cores(), macs // CONV_TASK_MACS))
+    # Enough bands that one band's buffers stay within CONV_TASK_ELEMENTS,
+    # and, if allowed, that there is a unit of work for every core.
+    var bands = (per_image + CONV_TASK_ELEMENTS - 1) // CONV_TASK_ELEMENTS
+    if split_images and g.batch < cores:
+        bands = max(bands, (cores + g.batch - 1) // g.batch)
+    bands = max(1, min(bands, oh))
+    var band_rows = (oh + bands - 1) // bands
+    bands = (oh + band_rows - 1) // band_rows
+    if not split_images:
+        # Whole images per task: the units of one image stay together.
+        var tasks = max(1, min(cores, g.batch))
+        var per_image_task = (g.batch + tasks - 1) // tasks
+        tasks = (g.batch + per_image_task - 1) // per_image_task
+        var chunk = 1
+        if bands == 1:
+            chunk = max(1, min(per_image_task, CONV_TASK_ELEMENTS // per_image))
+        return _Split(tasks, per_image_task * bands, chunk, bands, band_rows)
+    var units = g.batch * bands
+    var tasks = max(1, min(cores, units))
+    var per_task = (units + tasks - 1) // tasks
+    tasks = (units + per_task - 1) // per_task
+    var chunk = 1
+    if bands == 1:
+        chunk = max(1, min(per_task, CONV_TASK_ELEMENTS // per_image))
+    return _Split(tasks, per_task, chunk, bands, band_rows)
+
+
+@fieldwise_init
+struct _Pass(ImplicitlyCopyable):
+    """One step of a task: images [first, first + count), output rows
+    [oy0, oy1) of each."""
+
+    var first: Int
+    var count: Int
+    var oy0: Int
+    var oy1: Int
+
+
+def _passes(s: _Split, g: ConvGeometry, t: Int) -> List[_Pass]:
+    """The steps of task `t`, in order."""
+    var out = List[_Pass]()
+    var start = t * s.per_task
+    var end = min(s.units(g.batch), start + s.per_task)
+    if s.bands == 1:
+        for first in range(start, end, s.chunk):
+            out.append(_Pass(first, min(s.chunk, end - first), 0, g.out_h()))
+        return out^
+    for u in range(start, end):
+        var oy0 = (u % s.bands) * s.band_rows
+        out.append(
+            _Pass(u // s.bands, 1, oy0, min(g.out_h(), oy0 + s.band_rows))
+        )
+    return out^
 
 
 def _conv2d[
@@ -127,7 +204,9 @@ def _conv2d[
     var p = g.positions()
     var k = g.patch()
     var y = Tensor[dtype].uninitialized([g.batch, oc, g.out_h(), g.out_w()])
-    var s = _split(g, oc)
+    var s = _split(g, oc, split_images=True)
+    var ow = g.out_w()
+    var band_p = s.chunk * min(g.out_h(), s.band_rows) * ow
     var yp = y.unsafe_ptr()
     var xp = x.unsafe_ptr()
     var wp = weight.unsafe_ptr()
@@ -146,27 +225,40 @@ def _conv2d[
         imm oc,
         imm p,
         imm k,
+        imm ow,
+        imm band_p,
     }:
-        var cols_buf = Tensor[dtype].uninitialized([k * s.chunk * p])
-        var out_buf = Tensor[dtype].uninitialized([oc * s.chunk * p])
+        var cols_buf = Tensor[dtype].uninitialized([k * band_p])
+        var out_buf = Tensor[dtype].uninitialized([oc * band_p])
         var w2 = Tensor[dtype].unsafe_from_pointer(wp, (oc, k))
-        var end = min(g.batch, (t + 1) * s.per_task)
-        for first in range(t * s.per_task, end, s.chunk):
-            var count = min(s.chunk, end - first)
+        for step in _passes(s, g, t):
+            var first = step.first
+            var count = step.count
+            var npos = (step.oy1 - step.oy0) * ow  # positions per image
             var cols = Tensor[dtype].unsafe_from_pointer(
-                cols_buf.unsafe_ptr(), (k, count * p)
+                cols_buf.unsafe_ptr(), (k, count * npos)
             )
-            im2col(cols.unsafe_ptr(), xp, g, first, count)
+            im2col(
+                cols.unsafe_ptr(),
+                xp,
+                g,
+                first,
+                count,
+                oy0=step.oy0,
+                oy1=step.oy1,
+            )
             var out = Tensor[dtype].unsafe_from_pointer(
-                out_buf.unsafe_ptr(), (oc, count * p)
+                out_buf.unsafe_ptr(), (oc, count * npos)
             )
             gemm[_SIZE_HINT, _SIZE_HINT, _SIZE_HINT, serial=True](out, w2, cols)
-            # [oc, count * p] -> images [count, oc, p], adding the bias.
+            # [oc, count * npos] -> images [count, oc, p], adding the bias.
             for img in range(count):
                 for c in range(oc):
-                    var d = yp.unsafe_offset(((first + img) * oc + c) * p)
+                    var d = yp.unsafe_offset(
+                        ((first + img) * oc + c) * p + step.oy0 * ow
+                    )
                     var src = out.unsafe_ptr().unsafe_offset(
-                        c * count * p + img * p
+                        c * count * npos + img * npos
                     )
                     var shift = bp.unsafe_load(c) if has_bias else Scalar[
                         dtype
@@ -175,7 +267,7 @@ def _conv2d[
                     def add_bias[w: Int](i: Int) {imm d, imm src, imm shift}:
                         d.unsafe_store(i, src.unsafe_load[width=w](i) + shift)
 
-                    vectorize[simd_width_of[dtype]()](p, add_bias)
+                    vectorize[simd_width_of[dtype]()](npos, add_bias)
         _ = cols_buf^
         _ = out_buf^
 
@@ -204,18 +296,21 @@ def _gather_dy[
     p: Int,
     first: Int,
     count: Int,
+    p0: Int,
+    bp: Int,
 ):
-    """Images [first, first + count) of an NCHW gradient in the chunk layout
-    [oc, count * p]."""
+    """Positions [p0, p0 + bp) of images [first, first + count) of an NCHW
+    gradient with `p` positions per plane, in the chunk layout
+    [oc, count * bp]."""
     for img in range(count):
         for c in range(oc):
-            var d = dst.unsafe_offset(c * count * p + img * p)
-            var s = dy.unsafe_offset(((first + img) * oc + c) * p)
+            var d = dst.unsafe_offset(c * count * bp + img * bp)
+            var s = dy.unsafe_offset(((first + img) * oc + c) * p + p0)
 
             def copy[w: Int](i: Int) {imm d, imm s}:
                 d.unsafe_store(i, s.unsafe_load[width=w](i))
 
-            vectorize[simd_width_of[dtype]()](p, copy)
+            vectorize[simd_width_of[dtype]()](bp, copy)
 
 
 def conv2d[
@@ -465,8 +560,12 @@ def _conv2d_grads[
     if input_grad and weight.size != oc * k:
         raise Error("conv2d: the weight ", weight.layout, " does not fit ", g)
     var p = g.positions()
+    var ow = g.out_w()
     var plane = g.channels * g.height * g.width
-    var s = _split(g, oc)
+    # Whole images per task: the bands of an image add to the same rows of
+    # the input gradient, so one task does them one after another.
+    var s = _split(g, oc, split_images=False)
+    var band_p = s.chunk * min(g.out_h(), s.band_rows) * ow
     var dx_shape: List[Int] = [0]
     if input_grad:
         dx_shape = [g.batch, g.channels, g.height, g.width]
@@ -506,30 +605,44 @@ def _conv2d_grads[
         imm transposed,
         imm part_w,
         imm part_b,
+        imm ow,
+        imm band_p,
     }:
-        var dy_buf = Tensor[dtype].uninitialized([oc * s.chunk * p])
-        var cols_buf = Tensor[dtype].uninitialized([k * s.chunk * p])
+        var dy_buf = Tensor[dtype].uninitialized([oc * band_p])
+        var cols_buf = Tensor[dtype].uninitialized([k * band_p])
         var mine = pp.unsafe_offset(t * (part_w + part_b))
         var part = Tensor[dtype].unsafe_from_pointer(mine, (oc, k))
         var part_t = Tensor[dtype].unsafe_from_pointer(mine, (k, oc))
         var bias_part = mine.unsafe_offset(part_w)
         var w2 = Tensor[dtype].unsafe_from_pointer(wp, (oc, k))
-        var start = t * s.per_task
-        var end = min(g.batch, start + s.per_task)
+        var steps = _passes(s, g, t)
+        if len(steps) == 0:
+            if weight_grad:
+                unsafe_memset_zero(mine, part_w)
+            if bias_grad:
+                unsafe_memset_zero(bias_part, oc)
+            return
+        var start = steps[0].first
+        var end = steps[len(steps) - 1].first + steps[len(steps) - 1].count
         if input_grad:
             unsafe_memset_zero(
                 dxp.unsafe_offset(start * plane), (end - start) * plane
             )
         if bias_grad:
             unsafe_memset_zero(bias_part, oc)
-        for first in range(start, end, s.chunk):
-            var count = min(s.chunk, end - first)
+        var fresh = True  # the first product overwrites the partial
+        for step in steps:
+            var first = step.first
+            var count = step.count
+            var bp = (step.oy1 - step.oy0) * ow
             var dyc = Tensor[dtype].unsafe_from_pointer(
-                dy_buf.unsafe_ptr(), (oc, count * p)
+                dy_buf.unsafe_ptr(), (oc, count * bp)
             )
-            _gather_dy(dyc.unsafe_ptr(), dyp, oc, p, first, count)
+            _gather_dy(
+                dyc.unsafe_ptr(), dyp, oc, p, first, count, step.oy0 * ow, bp
+            )
             var cols = Tensor[dtype].unsafe_from_pointer(
-                cols_buf.unsafe_ptr(), (k, count * p)
+                cols_buf.unsafe_ptr(), (k, count * bp)
             )
             if input_grad:
                 # dcols = Wᵀ dy, added back onto the images.
@@ -540,12 +653,28 @@ def _conv2d_grads[
                     transpose_a=True,
                     serial=True,
                 ](cols, w2, dyc)
-                col2im_add(dxp, cols.unsafe_ptr(), g, first, count)
+                col2im_add(
+                    dxp,
+                    cols.unsafe_ptr(),
+                    g,
+                    first,
+                    count,
+                    oy0=step.oy0,
+                    oy1=step.oy1,
+                )
             if weight_grad:
-                im2col(cols.unsafe_ptr(), xp, g, first, count)
+                im2col(
+                    cols.unsafe_ptr(),
+                    xp,
+                    g,
+                    first,
+                    count,
+                    oy0=step.oy0,
+                    oy1=step.oy1,
+                )
                 if transposed:
                     # partᵀ (+)= cols dyᵀ
-                    if first == start:
+                    if fresh:
                         gemm[
                             _SIZE_HINT,
                             _SIZE_HINT,
@@ -563,7 +692,7 @@ def _conv2d_grads[
                             serial=True,
                         ](part_t, cols, dyc)
                 # part (+)= dy colsᵀ
-                elif first == start:
+                elif fresh:
                     gemm[
                         _SIZE_HINT,
                         _SIZE_HINT,
@@ -580,8 +709,9 @@ def _conv2d_grads[
                         accumulate=True,
                         serial=True,
                     ](part, dyc, cols)
+                fresh = False
             if bias_grad:
-                var n = count * p
+                var n = count * bp
                 for c in range(oc):
                     var row = dyc.unsafe_ptr().unsafe_offset(c * n)
                     bias_part.unsafe_store(

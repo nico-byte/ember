@@ -298,6 +298,32 @@ def check_conv_ops(mut results: TensorTestResults) raises:
         [True, True, True],
         atol=1e-2,
     )
+    # Bands of output rows. One image with 16 -> 32 channels: the forward
+    # pass splits it across the cores, and the backward pass works through
+    # its bands on one core. Then images whose buffers exceed the
+    # 1 MB limit, with stride 2 (the general im2col path).
+    check_op[_conv_pad1](
+        results,
+        "conv2d, batch 1 in bands",
+        ev(
+            "lambda x, w, b: __import__('torch').nn.functional.conv2d(x, w,"
+            " b, padding=1)"
+        ),
+        _list(_randn(1, 16, 64, 61), _randn(32, 16, 3, 3), _randn(32)),
+        [True, True, True],
+        atol=1e-2,
+    )
+    check_op[_conv_stride2_pad2](
+        results,
+        "conv2d, stride 2 in bands",
+        ev(
+            "lambda x, w, b: __import__('torch').nn.functional.conv2d(x, w,"
+            " b, stride=2, padding=2)"
+        ),
+        _list(_randn(2, 12, 97, 90), _randn(16, 12, 5, 5), _randn(16)),
+        [True, True, True],
+        atol=1e-2,
+    )
     check_op[_pool2](
         results,
         "max_pool2d, 2x2, odd width",

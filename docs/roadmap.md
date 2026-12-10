@@ -1,7 +1,7 @@
 # Roadmap
 
 Ember has a tape-based autograd, [built in six stages](autograd/stages.md). This page lists the
-work since then and what comes next: CPU scaling, then a GPU backend.
+work since then and what comes next: a GPU backend.
 
 ## Done since autograd: convolutions and memory
 
@@ -20,23 +20,31 @@ sped up the convolution. The numbers are for one machine (8-core Ryzen 7 9850X3D
 Buffer reuse across steps was measured and dropped: Mojo's allocator already reuses the
 memory, so a step has almost no page faults, and the kernel's share of the CPU time is 2 to 5 %.
 
-## Next: CPU scaling
+## Done: CPU scaling
 
-The rest of the MNIST gap is in starting parallel work, not in the arithmetic. Mojo's
-`parallelize` wakes its workers one after another, about 11 µs each, so the last of 8 starts
-about 100 µs late, and each core runs about 30 % slower in these short regions than alone.
-Two limits of the convolution matter more on other machines and for inference.
+| Work | Result |
+| ---- | ------ |
+| Inference benchmark: `benchmark_inference.mojo` and `.py`, median µs per layer at any batch (`-D BATCH=n`) | Batch 1: MNIST CNN 70 µs against 80–112 µs for PyTorch, SD19 CNN 450 µs against 490–620 µs. |
+| Elementwise loops, `gather` and the conv split use the physical cores | A parallel region with 15 workers cost 300 µs even when empty, with 8 about 5–30 µs. SD19 batch 64: `relu3` 387 to 115 µs, `pool1` 701 to 323 µs. |
+| Linear layers with 1 to 4 rows use dot products split by columns, not the GEMM | Batch 1: `fc1` 66 to 11 µs (MNIST), 381 to 61 µs (SD19). |
+| Conv splits each image into bands of output rows when the batch has fewer images than cores, or when one image's im2col buffer is larger than 1 MB | Batch-1 conv uses all cores; SD19 `conv2` 210 to 124 µs. The scratch memory of a core no longer grows with the image. |
+| Tensors of 2 MiB or more ask Linux for transparent huge pages | The SD19 forward at batch 64 took 15.6–22.5 ms, depending on how many page faults the heap layout caused (80,000 to 1,000,000). Now 13.3–17 ms with about 6,000. A cache of freed buffers was slower (18.2 ms) and held 40 MB more. |
+| The trainers memory-map their image files (`mmap_mode="r"`) | The page cache holds the images, so the system can reclaim them and a dataset larger than the RAM trains. |
 
-| Step | Contents | Complete when |
-| ---- | -------- | ------------- |
-| 1. Split images too | Conv splits each image's output positions into chunks, as well as the batch. Batch 1 uses all cores. A core's scratch memory stays at 1 MB for any image size; now one 224 x 224 image with 64 channels needs about 128 MB per core. | Batch-1 conv uses all cores, and scratch memory does not grow with the image. |
-| 2. Inference benchmark | Batch-1 forward latency of both CNNs against PyTorch. | The gap is measured, by operation. |
-| 3. Thread pool | Workers that stay on their cores and spin for a short time between parallel regions, as OpenMP's do. `MODULAR_THREAD_BUSY_WAIT_US` does this for the runtime's pool, but it made the MNIST CNN 10 % faster and the SD19 CNN 10 % slower, and doubled the CPU time. | Starting a region costs a few µs. Neither CNN is slower. |
-| 4. Memory-mapped datasets | Open the image files with NumPy's `mmap_mode="r"`. | A dataset larger than the RAM trains. SD19 needs about 1 GB less resident memory. |
-| 5. Conv initialization | Ember's CNNs learn slower in the first epoch (SD19 loss 0.49 against 0.33). The gradients match torch, so the initialization is the first suspect. | The first epoch matches PyTorch. |
+Two planned steps turned out differently:
 
-The thread pool helps the CPU only. With a GPU, one host thread launches kernels and does not
-wait for them.
+- **Conv initialization.** The SD19 CNN's first epoch had a loss of 0.49 against 0.33 for
+  PyTorch. Started from the same weights on the same batches, Ember and PyTorch give the
+  same loss to four digits for the first steps, and the running mean after 300 steps
+  differs by 0.0003. The gap comes from the random initial weights: at this learning rate
+  the first steps spike (a loss of 40 at step 2), and how large the spikes get depends on
+  the draw.
+- **Thread pool.** Workers that spin between parallel regions need to call a region's
+  closure from a thread that already exists. Mojo 1.2 cannot turn a closure into a runtime
+  function pointer ("capturing closures cannot be materialized as runtime values"), so
+  this waits for the language. `parallelize` costs 5–30 µs per region on 8 cores, which
+  keeps small layers such as the MNIST ReLUs at batch 64 2.7 to 4 times slower than
+  PyTorch's.
 
 ## Later: a GPU backend
 
@@ -46,8 +54,8 @@ A GPU backend can keep most of the tape and none of the CPU kernels.
 | ---- | ---------- |
 | Tape, `keeps`, freeing in the backward pass, `relu_`, `take_grad`, `peak_bytes` | Kept. GPU memory is scarcer than RAM, so the freeing matters more. |
 | Byte images converted per batch | Kept. Copying bytes moves 4 times less data over PCIe than float32. |
-| The same graph at every step | Lets a step be captured once and replayed, which removes the launch cost of each kernel. This is the GPU counterpart of the thread pool. |
-| im2col, the cache-tuned GEMM, the split across cores, the thread pool | Not used. GPU kernels are new code. |
+| The same graph at every step | Lets a step be captured once and replayed, which removes the launch cost of each kernel. It does on the GPU what a CPU thread pool would do. |
+| im2col, the cache-tuned GEMM, the split across cores and bands | Not used. GPU kernels are new code. |
 
 The steps:
 

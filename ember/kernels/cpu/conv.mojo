@@ -151,20 +151,30 @@ def im2col[
     g: ConvGeometry,
     first: Int,
     count: Int,
+    *,
+    oy0: Int = 0,
+    oy1: Int = -1,
 ):
     """Write the im2col matrix of images [first, first + count), on the
-    calling thread.
+    calling thread: of all their output positions, or of the band of output
+    rows [oy0, oy1).
 
     Args:
-        cols: The output, [patch, count * positions], contiguous.
+        cols: The output, [patch, count * band positions], contiguous, where
+            the band has (oy1 - oy0) * out_w positions.
         x: The images, [batch, channels, height, width], contiguous.
         g: The sizes.
         first: The first image.
         count: The number of images.
+        oy0: The first output row of the band.
+        oy1: The end of the band; -1 means `out_h`.
     """
     var oh = g.out_h()
     var ow = g.out_w()
-    var p = oh * ow
+    var y1 = oh if oy1 < 0 else oy1
+    var p0 = oy0 * ow  # the band's positions are [p0, p1) of each image
+    var p1 = y1 * ow
+    var p = p1 - p0
     var kk = g.kernel_h * g.kernel_w
     var row_len = count * p
     var plane = g.height * g.width
@@ -178,8 +188,11 @@ def im2col[
         imm g,
         imm first,
         imm count,
-        imm oh,
+        imm oy0,
+        imm y1,
         imm ow,
+        imm p0,
+        imm p1,
         imm p,
         imm kk,
         imm row_len,
@@ -194,30 +207,30 @@ def im2col[
         var dst = cols.unsafe_offset(row * row_len + img * p)
         comptime w = simd_width_of[dtype]()
         if _keeps_size(g):
-            # One shifted copy of the whole plane, then zeros where the
-            # window reads the padding.
+            # One shifted copy of the band, then zeros where the window
+            # reads the padding. Position j of the image is dst[j - p0].
             var shift = (ky - g.padding) * g.width + (kx - g.padding)
-            var j0 = min(p, max(0, -shift))
-            var j1 = max(j0, min(p, plane - shift))
-            var s = src.unsafe_offset(shift)
+            var j0 = min(p1, max(p0, -shift))
+            var j1 = max(j0, min(p1, plane - shift))
+            var s = src.unsafe_offset(shift + p0)
 
-            def copy_flat[width: Int](i: Int) {imm dst, imm s, imm j0}:
-                var j = j0 + i
+            def copy_flat[width: Int](i: Int) {imm dst, imm s, imm j0, imm p0}:
+                var j = j0 - p0 + i
                 dst.unsafe_store(j, s.unsafe_load[width=width](j))
 
-            for j in range(j0):
-                dst.unsafe_store(j, 0)
+            for j in range(p0, j0):
+                dst.unsafe_store(j - p0, 0)
             vectorize[w](j1 - j0, copy_flat)
-            for j in range(j1, p):
-                dst.unsafe_store(j, 0)
+            for j in range(j1, p1):
+                dst.unsafe_store(j - p0, 0)
             var edge = _edge_columns(g, kx)
-            for oy in range(oh):
+            for oy in range(oy0, y1):
                 for ox in range(edge[0], edge[1]):
-                    dst.unsafe_store(oy * ow + ox, 0)
+                    dst.unsafe_store((oy - oy0) * ow + ox, 0)
             return
         var xs = _valid_range(g, kx, g.width, ow)
-        for oy in range(oh):
-            var d = dst.unsafe_offset(oy * ow)
+        for oy in range(oy0, y1):
+            var d = dst.unsafe_offset((oy - oy0) * ow)
             var iy = oy * g.stride - g.padding + ky
             if iy < 0 or iy >= g.height:
                 for ox in range(ow):
@@ -251,25 +264,36 @@ def col2im_add[
     g: ConvGeometry,
     first: Int,
     count: Int,
+    *,
+    oy0: Int = 0,
+    oy1: Int = -1,
 ):
     """Add an im2col-shaped gradient back onto images [first, first + count),
-    on the calling thread.
+    on the calling thread: of all their output positions, or of the band of
+    output rows [oy0, oy1).
 
     The reverse of `im2col`: each element of `cols` adds to the input
     element it was read from. Elements of `cols` that `im2col` read from the
-    padding may be set to zero.
+    padding may be set to zero. Neighboring bands add to the same input
+    rows, so the bands of one image must not run at the same time.
 
     Args:
         dx: The image gradient, [batch, channels, height, width],
             contiguous.
-        cols: The gradient of the im2col matrix, [patch, count * positions].
+        cols: The gradient of the im2col matrix, [patch, count * band
+            positions].
         g: The sizes.
         first: The first image.
         count: The number of images.
+        oy0: The first output row of the band.
+        oy1: The end of the band; -1 means `out_h`.
     """
     var oh = g.out_h()
     var ow = g.out_w()
-    var p = oh * ow
+    var y1 = oh if oy1 < 0 else oy1
+    var p0 = oy0 * ow
+    var p1 = y1 * ow
+    var p = p1 - p0
     var kk = g.kernel_h * g.kernel_w
     var row_len = count * p
     var plane = g.height * g.width
@@ -283,8 +307,11 @@ def col2im_add[
         imm g,
         imm first,
         imm count,
-        imm oh,
+        imm oy0,
+        imm y1,
         imm ow,
+        imm p0,
+        imm p1,
         imm p,
         imm kk,
         imm row_len,
@@ -300,32 +327,32 @@ def col2im_add[
                 var src = cols.unsafe_offset(row * row_len + img * p)
                 if _keeps_size(g):
                     # Zero what came from the padding, then one shifted add
-                    # over the whole plane.
+                    # over the band. Position j of the image is src[j - p0].
                     var edge = _edge_columns(g, kx)
-                    for oy in range(oh):
+                    for oy in range(oy0, y1):
                         for ox in range(edge[0], edge[1]):
-                            src.unsafe_store(oy * ow + ox, 0)
+                            src.unsafe_store((oy - oy0) * ow + ox, 0)
                     var shift = (ky - g.padding) * g.width + (kx - g.padding)
-                    var j0 = min(p, max(0, -shift))
-                    var j1 = max(j0, min(p, plane - shift))
-                    var d = dst.unsafe_offset(shift)
+                    var j0 = min(p1, max(p0, -shift))
+                    var j1 = max(j0, min(p1, plane - shift))
+                    var d = dst.unsafe_offset(shift + j0)
+                    var sj = src.unsafe_offset(j0 - p0)
 
-                    def add_flat[width: Int](i: Int) {imm d, imm src, imm j0}:
-                        var j = j0 + i
+                    def add_flat[width: Int](i: Int) {imm d, imm sj}:
                         d.unsafe_store(
-                            j,
-                            d.unsafe_load[width=width](j)
-                            + src.unsafe_load[width=width](j),
+                            i,
+                            d.unsafe_load[width=width](i)
+                            + sj.unsafe_load[width=width](i),
                         )
 
                     vectorize[w](j1 - j0, add_flat)
                     continue
                 var xs = _valid_range(g, kx, g.width, ow)
-                for oy in range(oh):
+                for oy in range(oy0, y1):
                     var iy = oy * g.stride - g.padding + ky
                     if iy < 0 or iy >= g.height:
                         continue
-                    var s = src.unsafe_offset(oy * ow)
+                    var s = src.unsafe_offset((oy - oy0) * ow)
                     var d = dst.unsafe_offset(iy * g.width - g.padding + kx)
                     if g.stride == 1:
 

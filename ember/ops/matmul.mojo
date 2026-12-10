@@ -8,6 +8,7 @@ and checks the operands. The blocked GEMM kernel that does the work is in
 
 from ember.tensor import Tensor
 from ember.kernels.cpu.gemm import gemm
+from ember.kernels.cpu.skinny import SKINNY_ROWS, skinny_nt
 
 comptime _SIZE_HINT = 4096
 """Problem-size hint for runtime-shaped matmuls; it only caps the `mc` block,
@@ -197,6 +198,23 @@ def matmul_nt_into[
             c.layout.shape[1],
             "]",
         )
+    if (
+        0 < m <= SKINNY_ROWS
+        and k > 0
+        and n > 0
+        and a.is_contiguous()
+        and b.is_contiguous()
+        and c.is_contiguous()
+    ):
+        # A few rows, e.g. a linear layer at batch 1: dot products read the
+        # weight once; the blocked GEMM would copy all of it into panels.
+        if accumulate:
+            skinny_nt[accumulate=True](
+                c.unsafe_ptr(), a.unsafe_ptr(), b.unsafe_ptr(), m, n, k
+            )
+        else:
+            skinny_nt(c.unsafe_ptr(), a.unsafe_ptr(), b.unsafe_ptr(), m, n, k)
+        return
     if accumulate:
         gemm[
             _SIZE_HINT,

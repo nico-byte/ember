@@ -253,6 +253,37 @@ def check_accumulate(mut results: TensorTestResults) raises:
     )
 
 
+def check_skinny_nt(
+    mut results: TensorTestResults, m: Int, n: Int, k: Int
+) raises:
+    """`matmul_nt` with 1 to `SKINNY_ROWS` rows runs dot products instead of
+    the blocked GEMM; compare it with a float64 reference, with and without
+    `accumulate`."""
+    print("\nTest: skinny matmul_nt", m, "x", k, "@ (", n, "x", k, ").T")
+    var a = Tensor[F32](m, k)
+    var b = Tensor[F32](n, k)
+    a.rand()
+    b.rand()
+    var want = Tensor[F32](m, n)
+    for i in range(m):
+        for j in range(n):
+            var s = 0.0
+            for q in range(k):
+                s += Float64(a[i, q]) * Float64(b[j, q])
+            want[i, j] = Float32(s)
+    var got = matmul_nt(a, b)
+    results.assert_close(
+        Float64(_count_not_close(got, want)), 0, "skinny matmul_nt values"
+    )
+    var c = Tensor[F32]([m, n], fill=7.0)
+    matmul_nt_into(c, a, b, accumulate=True)
+    results.assert_close(
+        Float64(_count_not_close(c, want + 7.0)),
+        0,
+        "skinny matmul_nt accumulate",
+    )
+
+
 def matmul_test() raises:
     var results = TensorTestResults()
 
@@ -275,6 +306,12 @@ def matmul_test() raises:
     check_overwrites_output(results)
     # Partial tiles, several K-blocks, and a size that runs in parallel.
     check_matmul_nt(results, 1, 1, 1)
+    check_skinny_nt(results, 1, 10, 3)
+    check_skinny_nt(results, 1, 128, 3136)
+    check_skinny_nt(results, 2, 33, 70)
+    check_skinny_nt(results, 3, 17, 129)
+    check_skinny_nt(results, 4, 128, 16384)  # split across cores
+    check_skinny_nt(results, 1, 10, 128)
     check_matmul_nt(results, 67, 129, 300)
     check_matmul_nt(results, 256, 530, 700)
     check_matmul_nt(results, 128, 1024, 2048)

@@ -1,7 +1,7 @@
 """Run a vectorized loop body on all cores."""
 
 from std.algorithm import vectorize
-from std.sys import num_logical_cores
+from std.sys import num_physical_cores
 from max.algorithm import parallelize
 
 comptime PARALLEL_GRAIN = 1 << 18
@@ -35,7 +35,7 @@ def parallel_vectorize[
         vectorize[simd_width](size, closure)
         return
     var tasks = min(
-        num_logical_cores(), (size + PARALLEL_GRAIN - 1) // PARALLEL_GRAIN
+        num_physical_cores(), (size + PARALLEL_GRAIN - 1) // PARALLEL_GRAIN
     )
     if tasks <= 1:
         vectorize[simd_width](size, closure)
@@ -77,7 +77,7 @@ def parallel_for[
         body: The loop body.
     """
     var tasks = min(
-        num_logical_cores(), count, (count * work_per_item) // PARALLEL_GRAIN
+        num_physical_cores(), count, (count * work_per_item) // PARALLEL_GRAIN
     )
     if tasks <= 1:
         for i in range(count):
