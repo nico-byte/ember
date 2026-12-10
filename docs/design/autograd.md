@@ -160,6 +160,23 @@ schedule ([Griewank and Walther, 2000](../bibliography.md#griewank-2000)).
 For this network the activations are small. For each batch, x is 8.4 MB and h is 0.5 MB. The
 67 MB weight gradient is the largest buffer.
 
+### Freeing during the backward pass
+
+Each operation names the values that its backward function reads (`keeps=`). The backward
+pass uses this to free memory, as PyTorch frees its saved tensors:
+
+- At the start, it frees the outputs that no backward function reads, for example the output
+  of a convolution that only ReLU uses.
+- After each node, it frees the gradient of the node's output, and the values that no later
+  node reads.
+- Inputs, leaves, parameters and the loss stay. `tape.retain(v)` keeps a value and its
+  gradient, as `retain_grad` does in PyTorch. `tape.shape(v)` gives the shape of a freed
+  value.
+
+Thus a backward function must read only the values that it keeps. For the SD19 CNN at batch
+128, the tape held 1.09 GB at the end of the backward pass before this change: 545 MB of
+values and 545 MB of gradients. Now the peak is 545 MB, at the end of the forward pass.
+
 ### Backward rules for the first operations
 
 | Operation               | Forward                         | Backward (VJP)                                      | Keeps      | Ember kernel                       |
@@ -409,6 +426,7 @@ browser.
 | Memory between steps       | An allocator cache. PyTorch makes and frees the graph at each step. | A tape reset keeps value and gradient buffers for the next step. |
 | Skipped gradients          | requires_grad propagation                                      | needs_grad propagation, the same method                               |
 | In-place safety            | Version counters raise an error                                | Rule: a recorded value does not change until the step ends            |
+| Freeing in backward        | Saved tensors and gradients go when the graph is freed          | Each value and gradient goes after the last node that reads it        |
 | Higher-order derivatives   | Yes, with `create_graph`                                       | Not planned                                                           |
 | Hooks                      | Tensor hooks and module hooks                                  | Later, as an optional callback for each node                          |
 | Fusion and memory planning | Through `torch.compile` and AOTAutograd                        | Fused operations, written by hand. Buffer reuse works because the shapes do not change. |

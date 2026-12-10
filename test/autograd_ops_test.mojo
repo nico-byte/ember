@@ -576,12 +576,65 @@ def check_param_lifetime(mut results: TensorTestResults) raises:
     results.assert_close(Float64(params[0].tensor().load(0)), 0.5, "value kept")
 
 
+def check_freeing(mut results: TensorTestResults) raises:
+    """The backward pass frees what it no longer needs and keeps the rest."""
+    print("\nTest: backward frees values and gradients")
+    var np = Python.import_module("numpy")
+    var x_np = _randn(6, 5)
+    var w1_np = _randn(8, 5)
+    var w2_np = _randn(3, 8)
+
+    var tape = Tape[F32]()
+    var x = tape.input(from_numpy[F32](x_np), name="x")
+    var w1 = tape.leaf(from_numpy[F32](w1_np), name="w1")
+    var w2 = tape.leaf(from_numpy[F32](w2_np), name="w2")
+    var z = linear(tape, x, w1)  # read by nothing in the backward pass
+    var h = relu(tape, z)  # kept by relu and by the second linear
+    var out = linear(tape, h, w2)
+    var kept = reshape(tape, out, [18])  # retained below
+    tape.retain(kept)
+    var loss = sum(tape, kept)
+    var made = tape.value_bytes()
+    tape.backward(loss)
+
+    results.assert_close(Float64(tape[z].size), 0, "unread value freed")
+    results.assert_close(Float64(tape[h].size), 0, "kept value freed")
+    results.assert_close(Float64(tape.has_grad(h)), 0, "gradient freed")
+    results.assert_shape_equal(tape.shape(h), [6, 8], "shape after free")
+    results.assert_close(Float64(tape[kept].size), 18, "retained value")
+    results.assert_close(Float64(tape.grad(kept).load(7)), 1, "retained grad")
+    results.assert_close(Float64(tape[loss].size), 1, "loss stays")
+    results.assert_close(Float64(tape[x].size), 30, "input stays")
+    results.assert_close(Float64(tape[w1].size), 40, "leaf stays")
+    results.assert_close(
+        Float64(tape.peak_bytes() < made + tape.grad_bytes()),
+        1,
+        "peak below all values and gradients",
+    )
+
+    # The leaf gradients are still right.
+    var param = Python.evaluate(
+        "lambda a: __import__('torch').tensor(a, requires_grad=True)"
+    )
+    var torch = Python.import_module("torch")
+    var F = Python.import_module("torch.nn.functional")
+    var tw1 = param(w1_np)
+    var tw2 = param(w2_np)
+    F.linear(
+        F.relu(F.linear(torch.from_numpy(x_np), tw1)), tw2
+    ).sum().backward()
+    check_tensor(results, "freeing: grad w1", tape.grad(w1), tw1.grad)
+    check_tensor(results, "freeing: grad w2", tape.grad(w2), tw2.grad)
+    _ = np
+
+
 def autograd_ops_test() raises:
     var results = TensorTestResults()
     check_graph_output(results)
     check_param_lifetime(results)
     check_all_ops(results)
     check_conv_ops(results)
+    check_freeing(results)
     check_mlp(results)
     check_shape_errors(results)
     results.print_summary()

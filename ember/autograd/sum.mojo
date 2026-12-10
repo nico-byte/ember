@@ -64,6 +64,4 @@ def _sum_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
     var y = tape.nodes[i].output
     var scale = tape.nodes[i].attrs[0]
     var dy = Float64(tape.grad(y).load(0))
-    tape.accumulate(
-        x, Tensor[dtype](tape[x].layout.shape, Scalar[dtype](dy * scale))
-    )
+    tape.accumulate(x, Tensor[dtype](tape.shape(x), Scalar[dtype](dy * scale)))

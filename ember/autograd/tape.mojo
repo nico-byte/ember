@@ -131,33 +131,51 @@ struct Tape[dtype: DType](Sized):
       one. An operation without such an input records no node, so the
       backward pass does not calculate gradients that nothing uses.
     - The gradients of a value that several operations use add together.
+    - The backward pass frees what it no longer needs, as PyTorch does: the
+      output of an operation once the last backward function that reads it
+      has run, and its gradient once its own backward function has run.
+      Inputs, leaves, parameters and the value that `backward` starts from
+      stay, and so does a value marked with `retain`. A freed value has no
+      elements and no gradient; `shape` still gives its shape.
 
     Parameters:
         dtype: The element type of all values.
     """
 
     var _values: List[Tensor[Self.dtype]]
+    var _shapes: List[List[Int]]
     var _grads: List[Tensor[Self.dtype]]
     var _has_grad: List[Bool]
+    var _got_grad: List[Bool]
     var _needs_grad: List[Bool]
     var _names: List[String]
     var _param_of: List[Int]
     var _params: List[ParamRef[Self.dtype]]
+    var _is_output: List[Bool]
+    var _retained: List[Bool]
     var nodes: List[Node[Self.dtype]]
     """The recorded operations, in the order they ran."""
     var _backward_done: Bool
+    var _held: Int
+    var _peak: Int
 
     def __init__(out self):
         """Create an empty tape."""
         self._values = List[Tensor[Self.dtype]]()
+        self._shapes = List[List[Int]]()
         self._grads = List[Tensor[Self.dtype]]()
         self._has_grad = List[Bool]()
+        self._got_grad = List[Bool]()
         self._needs_grad = List[Bool]()
         self._names = List[String]()
         self._param_of = List[Int]()
         self._params = List[ParamRef[Self.dtype]]()
+        self._is_output = List[Bool]()
+        self._retained = List[Bool]()
         self.nodes = List[Node[Self.dtype]]()
         self._backward_done = False
+        self._held = 0
+        self._peak = 0
 
     # ===------------------------------------------------------------------=== #
     # Values
@@ -166,13 +184,38 @@ struct Tape[dtype: DType](Sized):
     def _add_value(
         mut self, var tensor: Tensor[Self.dtype], needs_grad: Bool, name: String
     ) -> Value:
+        self._hold(tensor.size)
+        self._shapes.append(tensor.layout.shape.copy())
         self._values.append(tensor^)
         self._grads.append(Tensor[Self.dtype](TensorLayout([0])))
         self._has_grad.append(False)
+        self._got_grad.append(False)
         self._needs_grad.append(needs_grad)
         self._names.append(name)
         self._param_of.append(-1)
+        self._is_output.append(False)
+        self._retained.append(False)
         return Value(len(self._values) - 1)
+
+    def _hold(mut self, elements: Int):
+        self._held += elements
+        self._peak = max(self._peak, self._held)
+
+    def _free(mut self, v: Value):
+        """Drop the data of a value that no backward function reads again.
+
+        Its gradient stays until its own operation's backward function has
+        run: see `_free_grad`.
+        """
+        if self._values[v.id].size > 0:
+            self._held -= self._values[v.id].size
+            self._values[v.id] = Tensor[Self.dtype](TensorLayout([0]))
+
+    def _free_grad(mut self, v: Value):
+        if self._grads[v.id].size > 0:
+            self._held -= self._grads[v.id].size
+            self._grads[v.id] = Tensor[Self.dtype](TensorLayout([0]))
+        self._has_grad[v.id] = False
 
     def input(
         mut self, var tensor: Tensor[Self.dtype], *, name: String = ""
@@ -229,11 +272,17 @@ struct Tape[dtype: DType](Sized):
                     if self._param_of[v] == i:
                         return Value(v)
         self._values.append(p.tensor())
+        self._shapes.append(
+            self._values[len(self._values) - 1].layout.shape.copy()
+        )
         self._grads.append(p.grad_tensor())
         self._has_grad.append(p.has_grad())
+        self._got_grad.append(False)
         self._needs_grad.append(True)
         self._names.append(name)
         self._param_of.append(len(self._params))
+        self._is_output.append(False)
+        self._retained.append(False)
         self._params.append(p.copy())
         return Value(len(self._values) - 1)
 
@@ -249,6 +298,28 @@ struct Tape[dtype: DType](Sized):
             A reference to the tensor.
         """
         return self._values[v.id]
+
+    def shape(self, v: Value) -> ref[self._shapes[v.id]] List[Int]:
+        """The shape of a value, also after the backward pass freed it.
+
+        Args:
+            v: The value.
+
+        Returns:
+            A reference to the shape.
+        """
+        return self._shapes[v.id]
+
+    def retain(mut self, v: Value):
+        """Keep a value and its gradient after the backward pass.
+
+        Without this, the backward pass frees the outputs of operations
+        and their gradients once it no longer needs them.
+
+        Args:
+            v: The value.
+        """
+        self._retained[v.id] = True
 
     def needs_grad(self, v: Value) -> Bool:
         """Whether the backward pass calculates a gradient for a value.
@@ -315,9 +386,11 @@ struct Tape[dtype: DType](Sized):
             )
         if not self._has_grad[v.id] and self._param_of[v.id] < 0:
             if self._grads[v.id].size != self._values[v.id].size:
+                self._held -= self._grads[v.id].size
                 self._grads[v.id] = Tensor[Self.dtype].uninitialized(
-                    self._values[v.id].layout.shape
+                    self._shapes[v.id]
                 )
+                self._hold(self._grads[v.id].size)
         ref buf = self._grads[v.id]
         return buf.view()
 
@@ -330,6 +403,7 @@ struct Tape[dtype: DType](Sized):
             v: The value.
         """
         self._has_grad[v.id] = True
+        self._got_grad[v.id] = True
         if self._param_of[v.id] >= 0:
             self._params[self._param_of[v.id]].set_has_grad(True)
 
@@ -390,8 +464,10 @@ struct Tape[dtype: DType](Sized):
             backward: The backward function of the operation.
             attrs: Scalar settings for the backward function.
             int_attrs: Integer data for the backward function.
-            keeps: The input values whose data the backward function reads.
-                They only change the summary and the graph.
+            keeps: The values whose data the backward function reads. The
+                backward pass may free the outputs of operations that no
+                backward function keeps, so a backward function must not read
+                other values; their shapes stay available through `shape`.
             keep_output: True if the backward function reads the output,
                 as for `relu`.
 
@@ -409,6 +485,7 @@ struct Tape[dtype: DType](Sized):
         for v in inputs:
             needs = needs or self._needs_grad[v.id]
         var out = self._add_value(output^, needs, "")
+        self._is_output[out.id] = True
         if keep_output:
             keeps.append(out)
         if needs:
@@ -436,18 +513,21 @@ struct Tape[dtype: DType](Sized):
         """
         if not self._needs_grad[v.id]:
             return
-        if grad.layout.shape != self._values[v.id].layout.shape:
+        if grad.layout.shape != self._shapes[v.id]:
             raise Error(
                 "Tape.accumulate: gradient shape ",
                 grad.layout,
                 " does not match ",
                 self.name(v),
                 " with shape ",
-                self._values[v.id].layout,
+                TensorLayout(self._shapes[v.id]),
             )
         if not self._has_grad[v.id] and self._param_of[v.id] < 0:
+            self._held -= self._grads[v.id].size
+            self._hold(grad.size)
             self._grads[v.id] = grad^
             self._has_grad[v.id] = True
+            self._got_grad[v.id] = True
             return
         ref dst = self._grads[v.id]
         if self._has_grad[v.id]:
@@ -503,22 +583,49 @@ struct Tape[dtype: DType](Sized):
             )
         self.accumulate(output, seed^)
         self._backward_done = True
+        self._retained[output.id] = True
+        # The node that reads a kept value last in the backward pass: the
+        # first one in recording order.
+        var last_reader = List[Int](length=len(self._values), fill=-1)
+        for i in range(len(self.nodes)):
+            for v in self.nodes[i].keeps:
+                if last_reader[v.id] == -1:
+                    last_reader[v.id] = i
+        for v in range(len(self._values)):
+            if last_reader[v] == -1 and self._freeable(Value(v)):
+                self._free(Value(v))
         for i in reversed(range(len(self.nodes))):
-            if self._has_grad[self.nodes[i].output.id]:
+            var y = self.nodes[i].output
+            if self._has_grad[y.id]:
                 var f = self.nodes[i].backward
                 f(self, i)
+            if self._freeable(y):
+                self._free_grad(y)
+            var keeps = self.nodes[i].keeps.copy()
+            for v in keeps:
+                if last_reader[v.id] == i and self._freeable(v):
+                    self._free(v)
+
+    def _freeable(self, v: Value) -> Bool:
+        return self._is_output[v.id] and not self._retained[v.id]
 
     def reset(mut self):
         """Remove all values, gradients and nodes, for the next step."""
         self._values.clear()
+        self._shapes.clear()
         self._grads.clear()
         self._has_grad.clear()
+        self._got_grad.clear()
         self._needs_grad.clear()
         self._names.clear()
         self._param_of.clear()
         self._params.clear()
+        self._is_output.clear()
+        self._retained.clear()
         self.nodes.clear()
         self._backward_done = False
+        self._held = 0
+        self._peak = 0
 
     # ===------------------------------------------------------------------=== #
     # Summary
@@ -526,7 +633,7 @@ struct Tape[dtype: DType](Sized):
 
     def _shape_text(self, v: Value) -> String:
         var out = String("[")
-        ref shape = self._values[v.id].layout.shape
+        ref shape = self._shapes[v.id]
         for i in range(len(shape)):
             if i > 0:
                 out += ", "
@@ -555,6 +662,12 @@ struct Tape[dtype: DType](Sized):
             return "leaf"
         return "input"
 
+    def _elements(self, v: Int) -> Int:
+        var n = 1
+        for d in self._shapes[v]:
+            n *= d
+        return n
+
     def parameter_count(self) -> Int:
         """The number of elements in the parameters on the tape.
 
@@ -579,14 +692,28 @@ struct Tape[dtype: DType](Sized):
         var total = 0
         for v in range(len(self._values)):
             if kept[v] and self._param_of[v] < 0:
-                total += self._values[v].size
+                total += self._elements(v)
         return total * size_of[Scalar[Self.dtype]]()
 
-    def value_bytes(self) -> Int:
-        """The memory of all values on the tape, kept or not.
+    def peak_bytes(self) -> Int:
+        """The most memory that values and gradients took at once since the
+        last `reset`.
 
-        Parameters are not counted: they are memory of their layers. A view,
-        such as the output of `reshape`, counts as its own memory.
+        Parameters and their gradients are not counted: they are memory of
+        their layers. A view counts as its own memory.
+
+        Returns:
+            The bytes at the peak.
+        """
+        return self._peak * size_of[Scalar[Self.dtype]]()
+
+    def value_bytes(self) -> Int:
+        """The memory of all values recorded on the tape, kept or not.
+
+        This counts the values the step made, also after the backward pass
+        freed some of them. Parameters are not counted: they are memory of
+        their layers. A view, such as the output of `reshape`, counts as its
+        own memory.
 
         Returns:
             The bytes of the values.
@@ -594,19 +721,22 @@ struct Tape[dtype: DType](Sized):
         var total = 0
         for v in range(len(self._values)):
             if self._param_of[v] < 0:
-                total += self._values[v].size
+                total += self._elements(v)
         return total * size_of[Scalar[Self.dtype]]()
 
     def grad_bytes(self) -> Int:
         """The memory of the gradients that the backward pass wrote.
+
+        This counts every gradient of the step, also those that the backward
+        pass freed again. `peak_bytes` gives the most memory held at once.
 
         Returns:
             The bytes of the gradients, including those of the parameters.
         """
         var total = 0
         for v in range(len(self._values)):
-            if self._has_grad[v]:
-                total += self._values[v].size
+            if self._got_grad[v]:
+                total += self._elements(v)
         return total * size_of[Scalar[Self.dtype]]()
 
     def summary(self) -> String:
@@ -775,7 +905,7 @@ struct Tape[dtype: DType](Sized):
                 '", "kept": ',
                 "true" if kept[v] else "false",
                 ', "has_grad": ',
-                "true" if self._has_grad[v] else "false",
+                "true" if self._got_grad[v] else "false",
                 "}",
             )
         out += '], "nodes": ['

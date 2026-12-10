@@ -129,6 +129,8 @@ def profile_step(
 
     The tape counts its values and gradients; the process memory does not
     show them, because the allocator keeps freed memory for the next step.
+    The backward pass frees values and gradients once it no longer needs
+    them, so the peak is less than all of them together.
     """
     opt.zero_grad()
     var loss = ag.cross_entropy(tape, model(tape, tape.input(x.view())), labels)
@@ -136,13 +138,14 @@ def profile_step(
     var kept = tape.kept_bytes()
     tape.backward(loss)
     var grads = tape.grad_bytes()
+    var peak = tape.peak_bytes()
     opt.step()
     tape.reset()
     print("Memory of one step, batch", BATCH, "(MB):")
     print("  after forward: values on the tape  ", _mb(values))
     print("    of which the backward pass reads ", _mb(kept))
     print("  backward: gradients written        ", _mb(grads))
-    print("  end of backward: values + gradients", _mb(values + grads))
+    print("  peak held at once                  ", _mb(peak))
 
 
 def accuracy(

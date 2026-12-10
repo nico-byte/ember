@@ -73,11 +73,11 @@ def _add_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
     var b = tape.nodes[i].inputs[1]
     var y = tape.nodes[i].output
     if tape.needs_grad(b):
-        if tape[b].layout.shape == tape[y].layout.shape:
+        if tape.shape(b) == tape.shape(y):
             tape.accumulate(b, tape.grad(y).copy())
         else:
             # The forward pass added b to each row: sum the rows.
-            var db = Tensor[dtype].uninitialized(tape[b].layout.shape)
+            var db = Tensor[dtype].uninitialized(tape.shape(b))
             ref dy = tape.grad(y)
             sum_rows(
                 db.unsafe_ptr(),

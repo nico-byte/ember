@@ -95,7 +95,7 @@ def _linear_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
     if has_bias:
         var bias = tape.nodes[i].inputs[2]
         if tape.needs_grad(bias):
-            var db = Tensor[dtype].uninitialized(tape[bias].layout.shape)
+            var db = Tensor[dtype].uninitialized(tape.shape(bias))
             ref dy = tape.grad(y)
             sum_rows(
                 db.unsafe_ptr(),

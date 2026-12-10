@@ -22,14 +22,16 @@ def _mul_backward(mut tape: Tape[F32], i: Int) raises:
 
 def mul(mut tape: Tape[F32], a: Value, b: Value) raises -> Value:
     """Elementwise product a * b."""
-    return tape.record("mul", [a, b], tape[a] * tape[b], _mul_backward)
+    return tape.record(
+        "mul", [a, b], tape[a] * tape[b], _mul_backward, keeps=[a, b]
+    )
 
 
 def _sum_backward(mut tape: Tape[F32], i: Int) raises:
     var x = tape.nodes[i].inputs[0]
     var y = tape.nodes[i].output
     var dy = tape.grad(y).load(0)
-    tape.accumulate(x, Tensor[F32](tape[x].layout.shape, dy))
+    tape.accumulate(x, Tensor[F32](tape.shape(x), dy))
 
 
 def sum(mut tape: Tape[F32], x: Value) raises -> Value:
