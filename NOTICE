@@ -1,0 +1,7 @@
+Ember
+Copyright 2026 nico-byte
+
+This product includes software adapted from matmul.mojo
+(https://github.com/YichengDWu/matmul.mojo), licensed under the Apache
+License, Version 2.0. The blocked GEMM kernel in ember/kernels/cpu/gemm.mojo,
+pack.mojo and tuning.mojo is based on it.

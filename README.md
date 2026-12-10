@@ -79,3 +79,8 @@ for the method and a comparison with zentorch, and
 for the kernel.
 
 The GEMM kernel is adapted from [YichengDWu/matmul.mojo](https://github.com/YichengDWu/matmul.mojo).
+
+## License
+
+Ember is licensed under the [Apache License 2.0](LICENSE). Copyright 2026 nico-byte. The
+[NOTICE](NOTICE) file credits the code it adapts.

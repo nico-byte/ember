@@ -56,3 +56,7 @@ Mean GFLOP/s for square float32 matrices on a Ryzen 7 9850X3D (8 cores, AVX-512)
 | 2400-4000 |  1585 |             1375 |           973 |
 
 The [documentation](https://nico-byte.github.io/ember/) gives the method and more results.
+
+## License
+
+Apache License 2.0. See [LICENSE](https://github.com/nico-byte/ember/blob/master/LICENSE).

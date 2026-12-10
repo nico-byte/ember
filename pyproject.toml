@@ -3,6 +3,8 @@ name = "ember-mojo"
 version = "0.1.0"
 description = "Fast matrix products for NumPy, written in Mojo"
 readme = "python/README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.10,<3.15"
 dependencies = [
     # The Mojo compiler: the first import compiles the kernel for this CPU.
