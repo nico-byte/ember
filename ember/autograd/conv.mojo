@@ -7,11 +7,11 @@ indices for max pooling: twice the memory of a float32 output.
 """
 
 from ember.autograd.tape import Tape, Value
+from ember.tensor import Tensor, TensorLayout
 from ember.ops.conv import (
+    _conv2d_grads,
     channel_sums,
     conv2d as conv2d_eager,
-    conv2d_input_grad,
-    conv2d_weight_grad,
     conv_geometry,
     max_pool2d as max_pool2d_eager,
     max_pool2d_backward,
@@ -108,18 +108,45 @@ def _conv2d_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
         tape.nodes[i].int_attrs[0],
         tape.nodes[i].int_attrs[1],
     )
-    if tape.needs_grad(weight):
-        # Straight into the gradient buffer, as for `linear`.
-        var add_to = tape.has_grad(weight)
-        var dw = tape.grad_buffer(weight)
-        conv2d_weight_grad(dw, tape[x], tape.grad(y), g, accumulate=add_to)
-        tape.set_has_grad(weight)
+    # All gradients in one pass over the batch. The weight gradient goes
+    # straight into its buffer, as for `linear`. The bias gradient comes
+    # from the same pass only when it can be overwritten or added to in the
+    # same way as the weight's.
+    var none = Tensor[dtype](TensorLayout([0]))
+    var dw = none.copy()
+    var db = none.copy()
+    var add_to = False
+    var want_w = tape.needs_grad(weight)
+    if want_w:
+        add_to = tape.has_grad(weight)
+        dw = tape.grad_buffer(weight)
+    var bias = Value(-1)
+    var want_b = False
     if len(tape.nodes[i].inputs) == 3:
-        var bias = tape.nodes[i].inputs[2]
-        if tape.needs_grad(bias):
-            tape.accumulate(bias, channel_sums(tape.grad(y)))
-    if tape.needs_grad(x):
-        tape.accumulate(x, conv2d_input_grad(tape.grad(y), tape[weight], g))
+        bias = tape.nodes[i].inputs[2]
+        want_b = tape.needs_grad(bias)
+    var fused_b = want_b and want_w and tape.has_grad(bias) == add_to
+    if fused_b:
+        db = tape.grad_buffer(bias)
+    var want_x = tape.needs_grad(x)
+    var dx = _conv2d_grads(
+        tape.grad(y),
+        tape[x],
+        tape[weight],
+        g,
+        input_grad=want_x,
+        dw=dw,
+        db=db,
+        accumulate=add_to,
+    )
+    if want_w:
+        tape.set_has_grad(weight)
+    if fused_b:
+        tape.set_has_grad(bias)
+    elif want_b:
+        tape.accumulate(bias, channel_sums(tape.grad(y)))
+    if want_x:
+        tape.accumulate(x, dx^)
 
 
 def max_pool2d[

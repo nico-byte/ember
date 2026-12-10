@@ -116,6 +116,33 @@ def _valid_range(
     return (lo, max(lo, hi))
 
 
+@always_inline
+def _keeps_size(g: ConvGeometry) -> Bool:
+    """Whether the output has the input's height and width, at stride 1.
+
+    Then a row of the im2col matrix is the input plane shifted by a fixed
+    offset, except at the left and right edges, where the window reads the
+    padding.
+    """
+    return (
+        g.stride == 1
+        and g.out_h() == g.height
+        and g.out_w() == g.width
+        and g.padding < g.width
+    )
+
+
+@always_inline
+def _edge_columns(g: ConvGeometry, kx: Int) -> Tuple[Int, Int]:
+    """For a `_keeps_size` window column `kx`: the output columns [lo, hi)
+    whose input lies in the left or right padding, or (0, 0)."""
+    if kx < g.padding:
+        return (0, g.padding - kx)
+    if kx > g.padding:
+        return (g.width - (kx - g.padding), g.width)
+    return (0, 0)
+
+
 def im2col[
     dtype: DType, //
 ](
@@ -165,6 +192,29 @@ def im2col[
         var kx = row % g.kernel_w
         var src = x.unsafe_offset(((first + img) * g.channels + ci) * plane)
         var dst = cols.unsafe_offset(row * row_len + img * p)
+        comptime w = simd_width_of[dtype]()
+        if _keeps_size(g):
+            # One shifted copy of the whole plane, then zeros where the
+            # window reads the padding.
+            var shift = (ky - g.padding) * g.width + (kx - g.padding)
+            var j0 = min(p, max(0, -shift))
+            var j1 = max(j0, min(p, plane - shift))
+            var s = src.unsafe_offset(shift)
+
+            def copy_flat[width: Int](i: Int) {imm dst, imm s, imm j0}:
+                var j = j0 + i
+                dst.unsafe_store(j, s.unsafe_load[width=width](j))
+
+            for j in range(j0):
+                dst.unsafe_store(j, 0)
+            vectorize[w](j1 - j0, copy_flat)
+            for j in range(j1, p):
+                dst.unsafe_store(j, 0)
+            var edge = _edge_columns(g, kx)
+            for oy in range(oh):
+                for ox in range(edge[0], edge[1]):
+                    dst.unsafe_store(oy * ow + ox, 0)
+            return
         var xs = _valid_range(g, kx, g.width, ow)
         for oy in range(oh):
             var d = dst.unsafe_offset(oy * ow)
@@ -177,7 +227,6 @@ def im2col[
             for ox in range(xs[0]):
                 d.unsafe_store(ox, 0)
             if g.stride == 1:
-                comptime w = simd_width_of[dtype]()
 
                 def copy[width: Int](i: Int) {imm d, imm s, imm xs}:
                     var j = xs[0] + i
@@ -198,7 +247,7 @@ def col2im_add[
     dtype: DType, //
 ](
     dx: MutPointer[Scalar[dtype], _],
-    cols: Pointer[Scalar[dtype], _],
+    cols: MutPointer[Scalar[dtype], _],
     g: ConvGeometry,
     first: Int,
     count: Int,
@@ -207,7 +256,8 @@ def col2im_add[
     on the calling thread.
 
     The reverse of `im2col`: each element of `cols` adds to the input
-    element it was read from.
+    element it was read from. Elements of `cols` that `im2col` read from the
+    padding may be set to zero.
 
     Args:
         dx: The image gradient, [batch, channels, height, width],
@@ -243,10 +293,33 @@ def col2im_add[
         var img = task // g.channels
         var ci = task % g.channels
         var dst = dx.unsafe_offset(((first + img) * g.channels + ci) * plane)
+        comptime w = simd_width_of[dtype]()
         for ky in range(g.kernel_h):
             for kx in range(g.kernel_w):
                 var row = ci * kk + ky * g.kernel_w + kx
                 var src = cols.unsafe_offset(row * row_len + img * p)
+                if _keeps_size(g):
+                    # Zero what came from the padding, then one shifted add
+                    # over the whole plane.
+                    var edge = _edge_columns(g, kx)
+                    for oy in range(oh):
+                        for ox in range(edge[0], edge[1]):
+                            src.unsafe_store(oy * ow + ox, 0)
+                    var shift = (ky - g.padding) * g.width + (kx - g.padding)
+                    var j0 = min(p, max(0, -shift))
+                    var j1 = max(j0, min(p, plane - shift))
+                    var d = dst.unsafe_offset(shift)
+
+                    def add_flat[width: Int](i: Int) {imm d, imm src, imm j0}:
+                        var j = j0 + i
+                        d.unsafe_store(
+                            j,
+                            d.unsafe_load[width=width](j)
+                            + src.unsafe_load[width=width](j),
+                        )
+
+                    vectorize[w](j1 - j0, add_flat)
+                    continue
                 var xs = _valid_range(g, kx, g.width, ow)
                 for oy in range(oh):
                     var iy = oy * g.stride - g.padding + ky
@@ -255,7 +328,6 @@ def col2im_add[
                     var s = src.unsafe_offset(oy * ow)
                     var d = dst.unsafe_offset(iy * g.width - g.padding + kx)
                     if g.stride == 1:
-                        comptime w = simd_width_of[dtype]()
 
                         def acc[width: Int](i: Int) {imm d, imm s, imm xs}:
                             var j = xs[0] + i

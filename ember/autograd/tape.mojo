@@ -424,7 +424,7 @@ struct Tape[dtype: DType](Sized):
                 "Tape.grad_buffer: ", self.name(v), " needs no gradient"
             )
         if not self._has_grad[v.id] and self._param_of[v.id] < 0:
-            if self._grads[v.id].size != self._values[v.id].size:
+            if self._grads[v.id].size != self._elements(v.id):
                 self._held -= self._grads[v.id].size
                 self._grads[v.id] = Tensor[Self.dtype].uninitialized(
                     self._shapes[v.id]

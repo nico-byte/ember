@@ -21,7 +21,7 @@ from ember.kernels.cpu.conv import (
 )
 from ember.kernels.cpu.gemm import gemm
 from ember.kernels.cpu.parallel import PARALLEL_GRAIN, parallel_for
-from ember.tensor import Tensor
+from ember.tensor import Tensor, TensorLayout
 
 
 comptime CONV_TASK_ELEMENTS = 1 << 18
@@ -344,61 +344,18 @@ def conv2d_input_grad[
     Raises:
         An error if the gradient does not fit.
     """
-    var oc = weight.layout.shape[0]
-    if (
-        dy.layout.shape != [g.batch, oc, g.out_h(), g.out_w()]
-        or not dy.is_contiguous()
-    ):
-        raise Error(
-            "conv2d: the output gradient ", dy.layout, " does not fit ", g
-        )
-    var p = g.positions()
-    var k = g.patch()
-    var plane = g.channels * g.height * g.width
-    var dx = Tensor[dtype].uninitialized(
-        [g.batch, g.channels, g.height, g.width]
+    var dw = Tensor[dtype](TensorLayout([0]))
+    var db = Tensor[dtype](TensorLayout([0]))
+    return _conv2d_grads(
+        dy,
+        Tensor[dtype](TensorLayout([0])),
+        weight,
+        g,
+        input_grad=True,
+        dw=dw,
+        db=db,
+        accumulate=False,
     )
-    var s = _split(g, oc)
-    var dxp = dx.unsafe_ptr()
-    var dyp = dy.unsafe_ptr()
-    var wp = weight.unsafe_ptr()
-
-    def task(
-        t: Int,
-    ) {imm dxp, imm dyp, imm wp, imm g, imm s, imm oc, imm p, imm k, imm plane}:
-        var dy_buf = Tensor[dtype].uninitialized([oc * s.chunk * p])
-        var dcols_buf = Tensor[dtype].uninitialized([k * s.chunk * p])
-        var w2 = Tensor[dtype].unsafe_from_pointer(wp, (oc, k))
-        var start = t * s.per_task
-        var end = min(g.batch, start + s.per_task)
-        unsafe_memset_zero(
-            dxp.unsafe_offset(start * plane), (end - start) * plane
-        )
-        for first in range(start, end, s.chunk):
-            var count = min(s.chunk, end - first)
-            var dyc = Tensor[dtype].unsafe_from_pointer(
-                dy_buf.unsafe_ptr(), (oc, count * p)
-            )
-            _gather_dy(dyc.unsafe_ptr(), dyp, oc, p, first, count)
-            var dcols = Tensor[dtype].unsafe_from_pointer(
-                dcols_buf.unsafe_ptr(), (k, count * p)
-            )
-            # dcols = Wᵀ dy
-            gemm[
-                _SIZE_HINT,
-                _SIZE_HINT,
-                _SIZE_HINT,
-                transpose_a=True,
-                serial=True,
-            ](dcols, w2, dyc)
-            col2im_add(dxp, dcols.unsafe_ptr(), g, first, count)
-        _ = dy_buf^
-        _ = dcols_buf^
-
-    _parallel(s.tasks, task)
-    _ = dy
-    _ = weight
-    return dx^
 
 
 def conv2d_weight_grad[
@@ -432,12 +389,64 @@ def conv2d_weight_grad[
     Raises:
         An error if the gradients do not fit.
     """
-    var oc = dw.layout.shape[0]
+    var db = Tensor[dtype](TensorLayout([0]))
+    _ = _conv2d_grads(
+        dy,
+        x,
+        Tensor[dtype](TensorLayout([0])),
+        g,
+        input_grad=False,
+        dw=dw,
+        db=db,
+        accumulate=accumulate,
+    )
+
+
+def _conv2d_grads[
+    dtype: DType
+](
+    dy: Tensor[dtype],
+    x: Tensor[dtype],
+    weight: Tensor[dtype],
+    g: ConvGeometry,
+    *,
+    input_grad: Bool,
+    mut dw: Tensor[dtype],
+    mut db: Tensor[dtype],
+    accumulate: Bool,
+) raises -> Tensor[dtype]:
+    """The gradients of a convolution in one pass over the batch.
+
+    Each core takes a range of images and works through it a chunk at a
+    time: it gathers the chunk's output gradient once, adds `Wᵀ dy` back
+    onto the input gradient with col2im, then builds the im2col matrix in
+    the same buffer and adds `dy colsᵀ` to its private partial weight
+    gradient, and the row sums of `dy` to its partial bias gradient. The
+    partial gradients are added at the end.
+
+    Parameters:
+        dtype: The element type.
+
+    Args:
+        dy: The output gradient, [batch, oc, out_h, out_w], contiguous.
+        x: The input of the forward pass; empty if `dw` is.
+        weight: The weight; empty if `input_grad` is False.
+        g: The sizes of the forward pass.
+        input_grad: Whether to return the input gradient.
+        dw: The weight gradient to write or add to, [oc, channels, kernel_h,
+            kernel_w] and contiguous, or an empty tensor for none.
+        db: The bias gradient to write or add to, [oc], or an empty tensor
+            for none.
+        accumulate: If True, add to `dw` and `db`; otherwise overwrite them.
+
+    Returns:
+        The input gradient, or an empty tensor if `input_grad` is False.
+
+    Raises:
+        An error if the gradients do not fit.
+    """
+    var oc = dy.layout.shape[1] if dy.rank() == 4 else 0
     var k = g.patch()
-    if dw.size != oc * k or not dw.is_contiguous():
-        raise Error(
-            "conv2d: the weight gradient ", dw.layout, " does not fit ", g
-        )
     if (
         dy.layout.shape != [g.batch, oc, g.out_h(), g.out_w()]
         or not dy.is_contiguous()
@@ -445,40 +454,74 @@ def conv2d_weight_grad[
         raise Error(
             "conv2d: the output gradient ", dy.layout, " does not fit ", g
         )
+    var weight_grad = dw.size > 0
+    var bias_grad = db.size > 0
+    if weight_grad and (dw.size != oc * k or not dw.is_contiguous()):
+        raise Error(
+            "conv2d: the weight gradient ", dw.layout, " does not fit ", g
+        )
+    if bias_grad and (db.size != oc or not db.is_contiguous()):
+        raise Error("conv2d: the bias gradient ", db.layout, " does not fit")
+    if input_grad and weight.size != oc * k:
+        raise Error("conv2d: the weight ", weight.layout, " does not fit ", g)
     var p = g.positions()
+    var plane = g.channels * g.height * g.width
     var s = _split(g, oc)
+    var dx_shape: List[Int] = [0]
+    if input_grad:
+        dx_shape = [g.batch, g.channels, g.height, g.width]
+    var dx = Tensor[dtype].uninitialized(dx_shape)
     # With fewer patch elements than output channels, as for a first layer
     # on gray images (9 vs 32), the transposed product [k, oc] fills the
     # GEMM's register tiles better.
     var transposed = k < oc
-    var partials = Tensor[dtype].uninitialized([s.tasks * oc * k])
+    var part_w = oc * k if weight_grad else 0
+    var part_b = oc if bias_grad else 0
+    var partials = Tensor[dtype].uninitialized(
+        [max(1, s.tasks * (part_w + part_b))]
+    )
     var pp = partials.unsafe_ptr()
+    var dxp = dx.unsafe_ptr()
     var xp = x.unsafe_ptr()
     var dyp = dy.unsafe_ptr()
+    var wp = weight.unsafe_ptr()
 
     def task(
         t: Int,
     ) {
         imm pp,
+        imm dxp,
         imm xp,
         imm dyp,
+        imm wp,
         imm g,
         imm s,
         imm oc,
         imm p,
         imm k,
+        imm plane,
+        imm input_grad,
+        imm weight_grad,
+        imm bias_grad,
         imm transposed,
+        imm part_w,
+        imm part_b,
     }:
         var dy_buf = Tensor[dtype].uninitialized([oc * s.chunk * p])
         var cols_buf = Tensor[dtype].uninitialized([k * s.chunk * p])
-        var part = Tensor[dtype].unsafe_from_pointer(
-            pp.unsafe_offset(t * oc * k), (oc, k)
-        )
-        var part_t = Tensor[dtype].unsafe_from_pointer(
-            pp.unsafe_offset(t * oc * k), (k, oc)
-        )
+        var mine = pp.unsafe_offset(t * (part_w + part_b))
+        var part = Tensor[dtype].unsafe_from_pointer(mine, (oc, k))
+        var part_t = Tensor[dtype].unsafe_from_pointer(mine, (k, oc))
+        var bias_part = mine.unsafe_offset(part_w)
+        var w2 = Tensor[dtype].unsafe_from_pointer(wp, (oc, k))
         var start = t * s.per_task
         var end = min(g.batch, start + s.per_task)
+        if input_grad:
+            unsafe_memset_zero(
+                dxp.unsafe_offset(start * plane), (end - start) * plane
+            )
+        if bias_grad:
+            unsafe_memset_zero(bias_part, oc)
         for first in range(start, end, s.chunk):
             var count = min(s.chunk, end - first)
             var dyc = Tensor[dtype].unsafe_from_pointer(
@@ -488,17 +531,46 @@ def conv2d_weight_grad[
             var cols = Tensor[dtype].unsafe_from_pointer(
                 cols_buf.unsafe_ptr(), (k, count * p)
             )
-            im2col(cols.unsafe_ptr(), xp, g, first, count)
-            if transposed:
-                # partᵀ (+)= cols dyᵀ
-                if first == start:
+            if input_grad:
+                # dcols = Wᵀ dy, added back onto the images.
+                gemm[
+                    _SIZE_HINT,
+                    _SIZE_HINT,
+                    _SIZE_HINT,
+                    transpose_a=True,
+                    serial=True,
+                ](cols, w2, dyc)
+                col2im_add(dxp, cols.unsafe_ptr(), g, first, count)
+            if weight_grad:
+                im2col(cols.unsafe_ptr(), xp, g, first, count)
+                if transposed:
+                    # partᵀ (+)= cols dyᵀ
+                    if first == start:
+                        gemm[
+                            _SIZE_HINT,
+                            _SIZE_HINT,
+                            _SIZE_HINT,
+                            transpose_b=True,
+                            serial=True,
+                        ](part_t, cols, dyc)
+                    else:
+                        gemm[
+                            _SIZE_HINT,
+                            _SIZE_HINT,
+                            _SIZE_HINT,
+                            transpose_b=True,
+                            accumulate=True,
+                            serial=True,
+                        ](part_t, cols, dyc)
+                # part (+)= dy colsᵀ
+                elif first == start:
                     gemm[
                         _SIZE_HINT,
                         _SIZE_HINT,
                         _SIZE_HINT,
                         transpose_b=True,
                         serial=True,
-                    ](part_t, cols, dyc)
+                    ](part, dyc, cols)
                 else:
                     gemm[
                         _SIZE_HINT,
@@ -507,34 +579,73 @@ def conv2d_weight_grad[
                         transpose_b=True,
                         accumulate=True,
                         serial=True,
-                    ](part_t, cols, dyc)
-            # part (+)= dy colsᵀ
-            elif first == start:
-                gemm[
-                    _SIZE_HINT,
-                    _SIZE_HINT,
-                    _SIZE_HINT,
-                    transpose_b=True,
-                    serial=True,
-                ](part, dyc, cols)
-            else:
-                gemm[
-                    _SIZE_HINT,
-                    _SIZE_HINT,
-                    _SIZE_HINT,
-                    transpose_b=True,
-                    accumulate=True,
-                    serial=True,
-                ](part, dyc, cols)
+                    ](part, dyc, cols)
+            if bias_grad:
+                var n = count * p
+                for c in range(oc):
+                    var row = dyc.unsafe_ptr().unsafe_offset(c * n)
+                    bias_part.unsafe_store(
+                        c, bias_part.unsafe_load(c) + _row_sum(row, n)
+                    )
         _ = dy_buf^
         _ = cols_buf^
 
     _parallel(s.tasks, task)
+    if weight_grad:
+        _reduce_weight_grad(
+            dw.unsafe_ptr(),
+            pp,
+            oc,
+            k,
+            s.tasks,
+            part_w + part_b,
+            transposed,
+            accumulate,
+        )
+    if bias_grad:
+        var dst = db.unsafe_ptr()
+        for c in range(oc):
+            var acc = dst.unsafe_load(c) if accumulate else Scalar[dtype](0)
+            for t in range(s.tasks):
+                acc += pp.unsafe_load(t * (part_w + part_b) + part_w + c)
+            dst.unsafe_store(c, acc)
+    _ = partials^
+    _ = x
+    _ = dy
+    _ = weight
+    return dx^
 
-    # dw (+)= the sum of the partial gradients.
-    var dst = dw.unsafe_ptr()
+
+@always_inline
+def _row_sum[
+    dtype: DType
+](row: Pointer[Scalar[dtype], _], n: Int) -> Scalar[dtype]:
+    comptime w = simd_width_of[dtype]()
+    var acc = SIMD[dtype, w](0)
+    var main = n // w * w
+    for i in range(0, main, w):
+        acc += row.unsafe_load[width=w](i)
+    var total = acc.reduce_add()
+    for i in range(main, n):
+        total += row.unsafe_load(i)
+    return total
+
+
+def _reduce_weight_grad[
+    dtype: DType
+](
+    dst: MutPointer[Scalar[dtype], _],
+    pp: Pointer[Scalar[dtype], _],
+    oc: Int,
+    k: Int,
+    tasks: Int,
+    stride: Int,
+    transposed: Bool,
+    accumulate: Bool,
+):
+    """dst (+)= the sum of the tasks' partial weight gradients, which start
+    `stride` elements apart and are [k, oc] if `transposed`."""
     var size = oc * k
-    var tasks = s.tasks
     if transposed:
         for c in range(oc):
             for j in range(k):
@@ -542,27 +653,21 @@ def conv2d_weight_grad[
                     dtype
                 ](0)
                 for t in range(tasks):
-                    acc += pp.unsafe_load(t * size + j * oc + c)
+                    acc += pp.unsafe_load(t * stride + j * oc + c)
                 dst.unsafe_store(c * k + j, acc)
-        _ = partials^
-        _ = x
-        _ = dy
         return
 
     def reduce[
         w: Int
-    ](i: Int) {imm dst, imm pp, imm size, imm tasks, imm accumulate}:
+    ](i: Int) {imm dst, imm pp, imm tasks, imm stride, imm accumulate}:
         var acc = dst.unsafe_load[width=w](i) if accumulate else SIMD[dtype, w](
             0
         )
         for t in range(tasks):
-            acc += pp.unsafe_load[width=w](t * size + i)
+            acc += pp.unsafe_load[width=w](t * stride + i)
         dst.unsafe_store(i, acc)
 
     vectorize[simd_width_of[dtype]()](size, reduce)
-    _ = partials^
-    _ = x
-    _ = dy
 
 
 def pool_geometry[

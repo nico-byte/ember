@@ -164,6 +164,14 @@ def _conv_pad1(mut t: Tape[F32], v: List[Value]) raises -> Value:
     return conv2d(t, v[0], v[1], v[2], padding=1)
 
 
+def _conv_pad2(mut t: Tape[F32], v: List[Value]) raises -> Value:
+    return conv2d(t, v[0], v[1], v[2], padding=2)
+
+
+def _conv_1x1(mut t: Tape[F32], v: List[Value]) raises -> Value:
+    return conv2d(t, v[0], v[1], v[2])
+
+
 def _conv_stride2(mut t: Tape[F32], v: List[Value]) raises -> Value:
     return conv2d(t, v[0], v[1], stride=2)
 
@@ -243,6 +251,36 @@ def check_conv_ops(mut results: TensorTestResults) raises:
         ),
         _list(_randn(3, 2, 7, 9), _randn(5, 2, 3, 3), _randn(5)),
         [False, True, True],
+    )
+    # Size-keeping convolutions take the shifted-plane path of im2col and
+    # col2im: two padding columns on each side, images narrower than the
+    # kernel, and a 1x1 kernel.
+    check_op[_conv_pad2](
+        results,
+        "conv2d, 5x5, padding 2",
+        ev(
+            "lambda x, w, b: __import__('torch').nn.functional.conv2d(x, w,"
+            " b, padding=2)"
+        ),
+        _list(_randn(2, 3, 6, 7), _randn(4, 3, 5, 5), _randn(4)),
+        [True, True, True],
+    )
+    check_op[_conv_pad1](
+        results,
+        "conv2d, 3x3, padding 1, 2 pixels wide",
+        ev(
+            "lambda x, w, b: __import__('torch').nn.functional.conv2d(x, w,"
+            " b, padding=1)"
+        ),
+        _list(_randn(2, 2, 5, 2), _randn(3, 2, 3, 3), _randn(3)),
+        [True, True, True],
+    )
+    check_op[_conv_1x1](
+        results,
+        "conv2d, 1x1",
+        ev("lambda x, w, b: __import__('torch').nn.functional.conv2d(x, w, b)"),
+        _list(_randn(2, 4, 5, 6), _randn(3, 4, 1, 1), _randn(3)),
+        [True, True, True],
     )
     # A batch of 40 large images: several images per core, worked through
     # in chunks.
