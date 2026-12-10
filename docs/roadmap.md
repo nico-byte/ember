@@ -99,6 +99,8 @@ The steps:
    backward. Elementwise kernels use 16-byte loads when every pointer is 16-byte aligned,
    as new buffers are; misaligned views fall back to 4-byte loads.
 
+   [How the GPU kernels work](performance/gpu-kernels.md) describes them in detail.
+
    Step 3 is complete for these operations. The tape, the layers and the optimizers still
    read host memory: they run on the GPU once the matmul and convolution of step 4 do.
 4. **Matmul and convolution, as structured kernels.** Modular's

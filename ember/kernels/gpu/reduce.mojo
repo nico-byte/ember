@@ -57,12 +57,14 @@ def _partial_sums_kernel[
         while v + (_UNROLL - 1) * step < vectors:
             var part = SIMD[part_dtype, _WIDTH](0)
             comptime for u in range(_UNROLL):
-                part += src.unsafe_load[width=_WIDTH, alignment=align]((v + u * step) * _WIDTH
+                part += src.unsafe_load[width=_WIDTH, alignment=align](
+                    (v + u * step) * _WIDTH
                 ).cast[part_dtype]()
             acc += part.cast[DType.float64]()
             v += _UNROLL * step
         while v < vectors:
-            acc += src.unsafe_load[width=_WIDTH, alignment=align](v * _WIDTH
+            acc += src.unsafe_load[width=_WIDTH, alignment=align](
+                v * _WIDTH
             ).cast[DType.float64]()
             v += step
         var tail = vectors * _WIDTH + Int(global_idx.x)

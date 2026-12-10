@@ -80,6 +80,7 @@ nav:
       - NIST SD19 digits: experiments/sd19.md
   - Performance:
       - How the matmul works: performance/matmul-design.md
+      - How the GPU kernels work: performance/gpu-kernels.md
       - Benchmarks: performance/benchmarks.md
       - Tuning: performance/tuning.md
   - Autograd:
