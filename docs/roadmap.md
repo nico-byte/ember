@@ -117,6 +117,17 @@ The steps:
    [a portable kernel and specializing it](https://www.modular.com/blog/structured-mojo-kernels-part-4-portability-and-the-road-ahead)
    for each GPU family. Ember follows the same order: first a portable kernel with the same
    three-part split, then specialized parts where a profile shows the need.
+
+   Status: `matmul` and the three passes of `conv2d` run on the GPU with Ember's own float32
+   SIMT kernels. One tiled kernel serves both: operand types say where each element is (the
+   copies, TileIO), a `cp.async` pipeline of 2 to 6 stages overlaps them with the
+   multiplications (TilePipeline), and each thread multiplies an 8 x 16 or smaller block of
+   results (TileOp). Convolutions with 1 to 4 input channels use direct kernels for the passes
+   whose products have too few rows or columns. On an RTX 5060 Ti the measured matrix products
+   take at most 5.1% longer than cuBLAS (with TF32 off), and the measured convolution passes at
+   most 1.1% longer than cuDNN, most of them 20 to 55% less;
+   [How the GPU kernels work](performance/gpu-kernels.md#matrix-product) has the numbers.
+   Tensor-core kernels (TF32, BF16) are not written yet.
 5. **Step capture**, after the operations work.
 
 Limits of the series for Ember:
@@ -144,7 +155,9 @@ Limits of the series for Ember:
 - Elementwise operators do not broadcast and do not check shapes.
 - `copy()`, `reshape()` and the elementwise operators do not support strided views.
 - Only stride-1 convolutions that keep the image size use the fast im2col.
-- On the GPU, only the elementwise operations, `sum`, `sum_rows` and max pooling run; the
-  others stop the process with a message. Only float types were tested.
+- On the GPU, the elementwise operations, `sum`, `sum_rows`, max pooling, `matmul` and
+  `conv2d` run; the others stop the process with a message. Only float types were tested,
+  and the fast matrix and convolution kernels need 4-byte elements (float32): other types
+  use the slower kernel that stages tiles in registers.
 - `ember.ops.sum` of a large tensor on the CPU is a single-threaded Float64 loop (7 ms for
   16.8 million elements).

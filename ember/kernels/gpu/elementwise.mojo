@@ -20,7 +20,7 @@ from std.math import ceildiv
 from std.sys import size_of
 
 from max.gpu import global_idx
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceAttribute, DeviceContext
 
 from ember.kernels.cpu.elementwise import BinaryFn, UnaryFn
 
@@ -48,6 +48,22 @@ def _blocks(size: Int) -> Int:
 
 
 @always_inline
+def sm_count(ctx: DeviceContext) raises -> Int:
+    """The streaming multiprocessors of the GPU of `ctx`; launches size their
+    grids and splits by it.
+
+    Args:
+        ctx: The context of the GPU.
+
+    Returns:
+        The number of multiprocessors.
+
+    Raises:
+        An error if the driver does not answer.
+    """
+    return Int(ctx.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT))
+
+
 def _aligned[dtype: DType](a: GpuPointer[dtype], b: GpuPointer[dtype]) -> Bool:
     """Whether both pointers are aligned to a full vector."""
     return (Int(a) | Int(b)) % _ALIGNED[dtype] == 0

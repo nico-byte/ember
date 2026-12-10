@@ -2,11 +2,16 @@
 forms.
 
 This module has the shape rules (1D, 2D and batched inputs, broadcasting)
-and checks the operands. The blocked GEMM kernel that does the work is in
-`ember.kernels.cpu`.
+and checks the operands. The blocked GEMM kernel that does the work on the
+CPU is in `ember.kernels.cpu`; on the GPU, the tiled kernel of
+`ember.kernels.gpu.gemm`.
 """
 
+from std.sys import has_accelerator, size_of
+
 from ember.tensor import Tensor
+from ember.tensor._gpu import gpu_context
+import ember.kernels.gpu.gemm as gpu_gemm
 from ember.kernels.cpu.gemm import gemm
 from ember.kernels.cpu.skinny import SKINNY_ROWS, skinny_nt
 
@@ -46,6 +51,8 @@ def matmul[
 
     if a_rank == 0 or b_rank == 0:
         raise Error("matmul: both arguments need at least 1 dimension")
+    if input._on_gpu() or other._on_gpu():
+        return _gpu_matmul(input, other)
 
     if a_rank == 1 and b_rank == 1:
         return _dot(input, other)
@@ -83,7 +90,9 @@ def matmul_nt[
     """
     if a.rank() != 2 or b.rank() != 2:
         raise Error("matmul_nt: both arguments must be 2D")
-    var c = Tensor[dtype].uninitialized([a.layout.shape[0], b.layout.shape[0]])
+    var c = Tensor[dtype].uninitialized(
+        [a.layout.shape[0], b.layout.shape[0]], a.device()
+    )
     matmul_nt_into(c, a, b)
     return c^
 
@@ -140,6 +149,12 @@ def matmul_into[
             c.layout.shape[1],
             "]",
         )
+    if c._on_gpu() or a._on_gpu() or b._on_gpu():
+        if accumulate:
+            _gpu_product[False, False, True](c, a, b, m, n, k, "matmul_into")
+        else:
+            _gpu_product[False, False, False](c, a, b, m, n, k, "matmul_into")
+        return
     if accumulate:
         gemm[_SIZE_HINT, _SIZE_HINT, _SIZE_HINT, accumulate=True](c, a, b)
     else:
@@ -198,6 +213,12 @@ def matmul_nt_into[
             c.layout.shape[1],
             "]",
         )
+    if c._on_gpu() or a._on_gpu() or b._on_gpu():
+        if accumulate:
+            _gpu_product[False, True, True](c, a, b, m, n, k, "matmul_nt")
+        else:
+            _gpu_product[False, True, False](c, a, b, m, n, k, "matmul_nt")
+        return
     if (
         0 < m <= SKINNY_ROWS
         and k > 0
@@ -250,7 +271,9 @@ def matmul_tn[
     """
     if a.rank() != 2 or b.rank() != 2:
         raise Error("matmul_tn: both arguments must be 2D")
-    var c = Tensor[dtype].uninitialized([a.layout.shape[1], b.layout.shape[1]])
+    var c = Tensor[dtype].uninitialized(
+        [a.layout.shape[1], b.layout.shape[1]], a.device()
+    )
     matmul_tn_into(c, a, b)
     return c^
 
@@ -307,6 +330,12 @@ def matmul_tn_into[
             c.layout.shape[1],
             "]",
         )
+    if c._on_gpu() or a._on_gpu() or b._on_gpu():
+        if accumulate:
+            _gpu_product[True, False, True](c, a, b, m, n, k, "matmul_tn")
+        else:
+            _gpu_product[True, False, False](c, a, b, m, n, k, "matmul_tn")
+        return
     if accumulate:
         gemm[
             _SIZE_HINT,
@@ -483,3 +512,198 @@ def _batched_matmul[
             final_shape.append(n)
         return result.reshape(final_shape)
     return result^
+
+
+def _gpu_product[
+    dtype: DType,
+    //,
+    transpose_a: Bool,
+    transpose_b: Bool,
+    accumulate: Bool,
+](
+    c: Tensor[dtype],
+    a: Tensor[dtype],
+    b: Tensor[dtype],
+    m: Int,
+    n: Int,
+    k: Int,
+    name: StaticString,
+    batches: Int = 1,
+    a_batch: Int = 0,
+    b_batch: Int = 0,
+) raises:
+    """Queue c = a @ b (or c += a @ b) on the GPU that holds all three.
+
+    `a` is [m, k], or [k, m] with `transpose_a`; `b` is [k, n], or [n, k]
+    with `transpose_b`; `c` is [m, n]. With several batches, the matrices
+    of `a` and `b` lie `a_batch` and `b_batch` elements apart (0 to reuse
+    one matrix), and those of `c` follow each other.
+    """
+    var device = c.device()
+    if a.device() != device or b.device() != device:
+        raise Error(
+            name,
+            ": the operands are on ",
+            a.device(),
+            " and ",
+            b.device(),
+            ", the output on ",
+            device,
+        )
+    if not (a.is_contiguous() and b.is_contiguous() and c.is_contiguous()):
+        raise Error(name, ": on the GPU, the tensors must be contiguous")
+    comptime if not has_accelerator():
+        raise Error(name, ": Ember was compiled without GPU support")
+    else:
+        var ga = gpu_gemm.Geometry(0)
+        var gb = gpu_gemm.Geometry(0)
+        var gc = gpu_gemm.Geometry(0)
+        # A(m, k) and B(n, k), as the kernel reads them: [0] the stride of
+        # the row or column, [1] the stride of k, [2] the batch stride.
+        comptime if transpose_a:
+            ga[0] = 1
+            ga[1] = Int64(m)
+        else:
+            ga[0] = Int64(k)
+            ga[1] = 1
+        comptime if transpose_b:
+            gb[0] = Int64(k)
+            gb[1] = 1
+        else:
+            gb[0] = 1
+            gb[1] = Int64(n)
+        ga[2] = Int64(a_batch)
+        gb[2] = Int64(b_batch)
+        gc[0] = Int64(n)
+        gc[1] = Int64(m * n)
+        # 16-byte loads and stores need every row of every operand to start
+        # on a 16-byte boundary.
+        comptime vector_bytes = 4 * size_of[dtype]()
+        var lead_a = m if transpose_a else k
+        var lead_b = k if transpose_b else n
+        var vector = (
+            Int(a._gpu_ptr()) | Int(b._gpu_ptr()) | Int(c._gpu_ptr())
+        ) % vector_bytes == 0 and (
+            lead_a | lead_b | n | a_batch | b_batch
+        ) % 4 == 0
+        var ctx = gpu_context(device)
+        comptime A = gpu_gemm.Strided[not transpose_a, True]
+        comptime B = gpu_gemm.Strided[transpose_b, True]
+        comptime A_ = gpu_gemm.Strided[not transpose_a, False]
+        comptime B_ = gpu_gemm.Strided[transpose_b, False]
+        if vector:
+            gpu_gemm.gemm[A, B, gpu_gemm.StridedOutput[True], accumulate](
+                ctx,
+                c._gpu_ptr(),
+                a._gpu_ptr(),
+                b._gpu_ptr(),
+                ga,
+                gb,
+                gc,
+                m,
+                n,
+                k,
+                batches,
+            )
+        else:
+            gpu_gemm.gemm[A_, B_, gpu_gemm.StridedOutput[False], accumulate](
+                ctx,
+                c._gpu_ptr(),
+                a._gpu_ptr(),
+                b._gpu_ptr(),
+                ga,
+                gb,
+                gc,
+                m,
+                n,
+                k,
+                batches,
+            )
+
+
+def _gpu_matmul[
+    dtype: DType
+](input: Tensor[dtype], other: Tensor[dtype]) raises -> Tensor[dtype]:
+    """`matmul` for operands on a GPU, with the same shape rules.
+
+    Batched operands must have the same batch shape, or one of them a batch
+    shape of only ones; general broadcasting of batches runs on the CPU only.
+    """
+    var device = input.device()
+    if other.device() != device:
+        raise Error(
+            "matmul: the operands are on ",
+            device,
+            " and ",
+            other.device(),
+            ": move one with .to() first",
+        )
+    var a_rank = input.rank()
+    var b_rank = other.rank()
+    # 1D operands act as a row (left) or a column (right).
+    var m = 1 if a_rank == 1 else input.layout.shape[a_rank - 2]
+    var k = input.layout.shape[a_rank - 1]
+    var kb = (
+        other.layout.shape[0] if b_rank == 1 else other.layout.shape[b_rank - 2]
+    )
+    var n = 1 if b_rank == 1 else other.layout.shape[b_rank - 1]
+    if k != kb:
+        raise Error(
+            "matmul: inner dimensions ", k, " and ", kb, " do not match"
+        )
+    var a_batch_shape = List[Int]()
+    for d in range(max(0, a_rank - 2)):
+        a_batch_shape.append(input.layout.shape[d])
+    var b_batch_shape = List[Int]()
+    for d in range(max(0, b_rank - 2)):
+        b_batch_shape.append(other.layout.shape[d])
+    var batch_shape = _broadcast_batch_shape(a_batch_shape, b_batch_shape)
+    var batches = 1
+    for d in batch_shape:
+        batches *= d
+
+    var a_batch = _gpu_batch_stride(a_batch_shape, batch_shape, m * k)
+    var b_batch = _gpu_batch_stride(b_batch_shape, batch_shape, k * n)
+
+    var shape = batch_shape.copy()
+    if a_rank != 1:
+        shape.append(m)
+    if b_rank != 1:
+        shape.append(n)
+    var c = Tensor[dtype].uninitialized(shape, device)
+    _gpu_product[False, False, False](
+        c,
+        input,
+        other,
+        m,
+        n,
+        k,
+        "matmul",
+        batches,
+        a_batch,
+        b_batch,
+    )
+    return c^
+
+
+def _gpu_batch_stride(
+    shape: List[Int], batch_shape: List[Int], matrix: Int
+) raises -> Int:
+    """The distance between an operand's matrices on the GPU: `matrix` if
+    its batch shape is the result's (missing leading dimensions are 1 in
+    the result), 0 if it is all ones."""
+    var ones = True
+    for d in shape:
+        if d != 1:
+            ones = False
+    if ones:
+        return 0
+    var skip = len(batch_shape) - len(shape)
+    for i in range(len(batch_shape)):
+        var d = shape[i - skip] if i >= skip else 1
+        if d != batch_shape[i]:
+            raise Error(
+                "matmul: on the GPU, batch dimensions broadcast only between"
+                " equal shapes and shapes of ones"
+            )
+    return matrix

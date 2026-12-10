@@ -21,7 +21,7 @@ from max.gpu import block_dim, block_idx, global_idx, grid_dim, thread_idx
 from max.gpu.host import DeviceContext
 import max.gpu.primitives.block as block
 
-from ember.kernels.gpu.elementwise import GpuPointer
+from ember.kernels.gpu.elementwise import GpuPointer, sm_count
 
 comptime _BLOCK = 256
 """Threads per block."""
@@ -237,4 +237,110 @@ def sum_rows[
         Int64(chunks),
         grid_dim=(col_blocks, 1),
         block_dim=threads,
+    )
+
+
+def _channel_partials_kernel[
+    dtype: DType
+](
+    partials: GpuPointer[DType.float64],
+    src: GpuPointer[dtype],
+    batch: Int64,
+    channels: Int64,
+    plane: Int64,
+    per_chunk: Int64,
+):
+    """Block (channel, chunk): the sum of the channel over the images of
+    the chunk, in Float64."""
+    var c = Int(block_idx.x)
+    var chunk = Int(block_idx.y)
+    var first = chunk * Int(per_chunk)
+    var last = min(Int(batch), first + Int(per_chunk))
+    var acc = Float64(0)
+    for img in range(first, last):
+        var base = (img * Int(channels) + c) * Int(plane)
+        var q = Int(thread_idx.x)
+        while q < Int(plane):
+            acc += Float64(src.unsafe_load(base + q))
+            q += _BLOCK
+    var total = block.sum[block_size=_BLOCK, broadcast=False](acc)
+    if thread_idx.x == 0:
+        partials.unsafe_store(chunk * Int(channels) + c, total)
+
+
+def _channel_total_kernel[
+    dtype: DType, accumulate: Bool
+](
+    dst: GpuPointer[dtype],
+    partials: GpuPointer[DType.float64],
+    channels: Int64,
+    chunks: Int64,
+):
+    var c = Int(global_idx.x)
+    if c >= Int(channels):
+        return
+    var acc = Float64(0)
+    for j in range(Int(chunks)):
+        acc += partials.unsafe_load(j * Int(channels) + c)
+    comptime if accumulate:
+        acc += Float64(dst.unsafe_load(c))
+    dst.unsafe_store(c, acc.cast[dtype]())
+
+
+def channel_sums[
+    dtype: DType, //, accumulate: Bool = False
+](
+    ctx: DeviceContext,
+    dst: GpuPointer[dtype],
+    src: GpuPointer[dtype],
+    batch: Int,
+    channels: Int,
+    plane: Int,
+) raises:
+    """Queue dst[c] = (or +=) the sum of channel c of an NCHW tensor: the
+    bias gradient of a convolution.
+
+    Blocks add a channel over a chunk of images in Float64, and one thread
+    per channel adds the chunks in order: no atomics.
+
+    Parameters:
+        dtype: The element type.
+        accumulate: Whether to add to `dst` instead of overwriting it.
+
+    Args:
+        ctx: The context of the GPU that holds the memory.
+        dst: The sums, [channels].
+        src: The tensor, [batch, channels, plane], contiguous.
+        batch: Images.
+        channels: Channels.
+        plane: Elements per channel and image.
+
+    Raises:
+        An error if a launch fails.
+    """
+    if channels == 0:
+        return
+    # About four blocks per SM, whole images per block.
+    var chunks = max(1, min(batch, ceildiv(4 * sm_count(ctx), channels)))
+    var per_chunk = ceildiv(max(batch, 1), chunks)
+    chunks = max(1, ceildiv(batch, per_chunk))
+    var partials = ctx.enqueue_create_buffer[DType.float64](chunks * channels)
+    var p = partials.unsafe_ptr()
+    ctx.enqueue_function[_channel_partials_kernel[dtype]](
+        p,
+        src,
+        Int64(batch),
+        Int64(channels),
+        Int64(plane),
+        Int64(per_chunk),
+        grid_dim=(channels, chunks),
+        block_dim=_BLOCK,
+    )
+    ctx.enqueue_function[_channel_total_kernel[dtype, accumulate]](
+        dst,
+        p,
+        Int64(channels),
+        Int64(chunks),
+        grid_dim=ceildiv(channels, _BLOCK),
+        block_dim=_BLOCK,
     )

@@ -1,5 +1,9 @@
-from ember import Device, Tensor, gpu_count, relu, relu_
+from ember import Device, Tensor, gpu_count, matmul, relu, relu_
 from ember.ops import (
+    conv2d,
+    matmul_nt,
+    matmul_tn,
+    matmul_tn_into,
     max_pool2d,
     max_pool2d_backward,
     relu_backward,
@@ -7,6 +11,12 @@ from ember.ops import (
     sum,
     sum_rows,
     tanh,
+)
+from ember.ops.conv import (
+    channel_sums,
+    conv2d_input_grad,
+    conv2d_weight_grad,
+    conv_geometry,
 )
 from test.utils.test_results import TensorTestResults
 
@@ -262,6 +272,174 @@ def check_gpu_pooling(mut results: TensorTestResults) raises:
     results.assert_close(Float64(Int(raised)), 1, "mixed devices refused")
 
 
+def _rand(shape: List[Int]) raises -> Tensor[F32]:
+    var t = Tensor[F32](shape)
+    t.rand()
+    return t^
+
+
+def check_gpu_matmul(mut results: TensorTestResults) raises:
+    if gpu_count() == 0:
+        print("\nSkipped: GPU matmul (no GPU)")
+        return
+    print("\nTest: matmul on the GPU")
+    # [m, n, k]: one element, sizes off the tiles and the 4-wide loads,
+    # few rows, and a long k that splits.
+    var shapes: List[List[Int]] = [
+        [1, 1, 1],
+        [5, 7, 3],
+        [33, 65, 129],
+        [130, 140, 150],
+        [16, 3000, 9],
+        [7, 9, 20000],
+    ]
+    for s in shapes:
+        var m = s[0]
+        var n = s[1]
+        var k = s[2]
+        var a = _rand([m, k])
+        var b = _rand([k, n])
+        var bt = _rand([n, k])
+        var at = _rand([k, m])
+        var tag = String(" ", m, "x", n, "x", k)
+        results.assert_close(
+            _max_relative(matmul(a, b), matmul(a.gpu(), b.gpu())),
+            0,
+            "matmul" + tag,
+            atol=1e-5,
+        )
+        results.assert_close(
+            _max_relative(matmul_nt(a, bt), matmul_nt(a.gpu(), bt.gpu())),
+            0,
+            "matmul_nt" + tag,
+            atol=1e-5,
+        )
+        var c = _rand([m, n])
+        var cg = c.gpu()
+        matmul_tn_into(c, at, b, accumulate=True)
+        matmul_tn_into(cg, at.gpu(), b.gpu(), accumulate=True)
+        results.assert_close(
+            _max_relative(c, cg), 0, "matmul_tn accumulate" + tag, atol=1e-5
+        )
+    var v = _rand([300])
+    var w = _rand([300])
+    var mv = _rand([5, 300])
+    var vm = _rand([300, 7])
+    results.assert_close(
+        _max_relative(matmul(v, w), matmul(v.gpu(), w.gpu())),
+        0,
+        "dot",
+        atol=1e-5,
+    )
+    results.assert_close(
+        _max_relative(matmul(mv, v), matmul(mv.gpu(), v.gpu())),
+        0,
+        "mat @ vec",
+        atol=1e-5,
+    )
+    results.assert_close(
+        _max_relative(matmul(v, vm), matmul(v.gpu(), vm.gpu())),
+        0,
+        "vec @ mat",
+        atol=1e-5,
+    )
+    var x = _rand([2, 3, 17, 33])
+    var y = _rand([2, 3, 33, 9])
+    var y1 = _rand([33, 9])
+    results.assert_close(
+        _max_relative(matmul(x, y), matmul(x.gpu(), y.gpu())),
+        0,
+        "batched",
+        atol=1e-5,
+    )
+    results.assert_close(
+        _max_relative(matmul(x, y1), matmul(x.gpu(), y1.gpu())),
+        0,
+        "batched, one matrix",
+        atol=1e-5,
+    )
+    var raised = False
+    try:
+        _ = matmul(x.gpu(), y)
+    except:
+        raised = True
+    results.assert_close(Float64(Int(raised)), 1, "mixed devices refused")
+
+
+def check_gpu_conv(mut results: TensorTestResults) raises:
+    if gpu_count() == 0:
+        print("\nSkipped: GPU convolution (no GPU)")
+        return
+    print("\nTest: convolution on the GPU")
+    # [batch, channels, height, width, out channels, kernel, stride,
+    # padding]: one input channel, stride 2 without padding, a 5x5 kernel
+    # with odd sizes, a 1x1 kernel, and 4-wide planes.
+    var cases: List[List[Int]] = [
+        [2, 1, 12, 12, 8, 3, 1, 1],
+        [2, 3, 9, 7, 5, 3, 2, 0],
+        [3, 4, 11, 13, 6, 5, 2, 2],
+        [1, 2, 5, 5, 3, 1, 1, 0],
+        [2, 8, 8, 8, 16, 3, 1, 1],
+    ]
+    for c in cases:
+        var x = _rand([c[0], c[1], c[2], c[3]])
+        var w = _rand([c[4], c[1], c[5], c[5]])
+        var b = _rand([c[4]])
+        var tag = String(
+            " ",
+            c[1],
+            "x",
+            c[2],
+            "x",
+            c[3],
+            " k=",
+            c[5],
+            " s=",
+            c[6],
+            " p=",
+            c[7],
+        )
+        var y = conv2d(x, w, b, stride=c[6], padding=c[7])
+        results.assert_close(
+            _max_relative(
+                y, conv2d(x.gpu(), w.gpu(), b.gpu(), stride=c[6], padding=c[7])
+            ),
+            0,
+            "conv2d" + tag,
+            atol=1e-5,
+        )
+        var g = conv_geometry(x, w, c[6], c[7])
+        var dy = _rand(y.layout.shape)
+        results.assert_close(
+            _max_relative(
+                conv2d_input_grad(dy, w, g),
+                conv2d_input_grad(dy.gpu(), w.gpu(), g),
+            ),
+            0,
+            "conv2d_input_grad" + tag,
+            atol=1e-5,
+        )
+        var dw = _rand(w.layout.shape)
+        var dwg = dw.gpu()
+        conv2d_weight_grad(dw, x, dy, g, accumulate=True)
+        conv2d_weight_grad(dwg, x.gpu(), dy.gpu(), g, accumulate=True)
+        results.assert_close(
+            _max_relative(dw, dwg), 0, "conv2d_weight_grad" + tag, atol=1e-5
+        )
+        results.assert_close(
+            _max_relative(channel_sums(dy), channel_sums(dy.gpu())),
+            0,
+            "channel_sums" + tag,
+            atol=1e-5,
+        )
+    var raised = False
+    try:
+        _ = conv2d(_rand([1, 1, 5, 5]).gpu(), _rand([2, 1, 3, 3]))
+    except:
+        raised = True
+    results.assert_close(Float64(Int(raised)), 1, "mixed devices refused")
+
+
 def device_test() raises:
     var results = TensorTestResults()
     check_device_type(results)
@@ -270,6 +448,8 @@ def device_test() raises:
     check_gpu_elementwise(results)
     check_gpu_reductions(results)
     check_gpu_pooling(results)
+    check_gpu_matmul(results)
+    check_gpu_conv(results)
     results.print_summary()
     if results.failed > 0:
         raise Error(String(results.failed) + " device checks failed")

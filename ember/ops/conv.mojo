@@ -16,6 +16,7 @@ same rows of the input gradient.
 
 from std.algorithm import vectorize
 from std.memory import unsafe_memset_zero
+from std.os import abort
 from std.sys import (
     has_accelerator,
     num_logical_cores,
@@ -33,9 +34,12 @@ from ember.kernels.cpu.conv import (
 )
 from ember.kernels.cpu.gemm import gemm
 from ember.tensor._gpu import gpu_context
+import ember.kernels.gpu.conv as gpu_conv
 import ember.kernels.gpu.pool as gpu_pool
+import ember.kernels.gpu.reduce as gpu_reduce
+from ember.kernels.gpu.elementwise import GpuPointer
 from ember.kernels.cpu.parallel import parallel_for
-from ember.tensor import Tensor, TensorLayout
+from ember.tensor import Device, Tensor, TensorLayout
 
 
 comptime CONV_TASK_ELEMENTS = 1 << 18
@@ -207,6 +211,8 @@ def _conv2d[
     padding: Int,
 ) raises -> Tensor[dtype]:
     var g = conv_geometry(x, weight, stride, padding)
+    if x._on_gpu() or weight._on_gpu() or (has_bias and bias._on_gpu()):
+        return _conv2d_gpu(x, weight, bias, has_bias, g)
     var oc = weight.layout.shape[0]
     var p = g.positions()
     var k = g.patch()
@@ -404,6 +410,23 @@ def channel_sums[dtype: DType](dy: Tensor[dtype]) -> Tensor[dtype]:
     var n = dy.layout.shape[0]
     var oc = dy.layout.shape[1]
     var p = dy.layout.shape[2] * dy.layout.shape[3]
+    if dy._on_gpu():
+        comptime if not has_accelerator():
+            abort("channel_sums: Ember was compiled without GPU support")
+        else:
+            try:
+                var sums = Tensor[dtype].uninitialized([oc], dy.device())
+                gpu_reduce.channel_sums(
+                    gpu_context(dy.device()),
+                    sums._gpu_ptr(),
+                    dy._gpu_ptr(),
+                    n,
+                    oc,
+                    p,
+                )
+                return sums^
+            except e:
+                abort(String("channel_sums on the GPU failed: ", e))
     var db = Tensor[dtype].uninitialized([oc])
     var dst = db.unsafe_ptr()
     var src = dy.unsafe_ptr()
@@ -566,6 +589,17 @@ def _conv2d_grads[
         raise Error("conv2d: the bias gradient ", db.layout, " does not fit")
     if input_grad and weight.size != oc * k:
         raise Error("conv2d: the weight ", weight.layout, " does not fit ", g)
+    if dy._on_gpu():
+        return _conv2d_grads_gpu(
+            dy,
+            x,
+            weight,
+            g,
+            input_grad=input_grad,
+            dw=dw,
+            db=db,
+            accumulate=accumulate,
+        )
     var p = g.positions()
     var ow = g.out_w()
     var plane = g.channels * g.height * g.width
@@ -949,3 +983,128 @@ def _pool_shape(g: ConvGeometry) -> gpu_pool.PoolShape:
         g.out_h(),
         g.out_w(),
     )
+
+
+def _conv_shape(g: ConvGeometry, out_channels: Int) -> gpu_conv.ConvShape:
+    return gpu_conv.ConvShape(
+        g.batch,
+        g.channels,
+        g.height,
+        g.width,
+        g.kernel_h,
+        g.kernel_w,
+        g.stride,
+        g.padding,
+        g.out_h(),
+        g.out_w(),
+        out_channels,
+    )
+
+
+def _same_device[
+    dtype: DType
+](what: StaticString, device: Device, t: Tensor[dtype]) raises:
+    if t.device() != device:
+        raise Error(
+            "conv2d: ", what, " is on ", t.device(), ", the input on ", device
+        )
+
+
+def _conv2d_gpu[
+    dtype: DType
+](
+    x: Tensor[dtype],
+    weight: Tensor[dtype],
+    bias: Tensor[dtype],
+    has_bias: Bool,
+    g: ConvGeometry,
+) raises -> Tensor[dtype]:
+    """The forward pass on the GPU that holds `x`."""
+    var device = x.device()
+    _same_device("the weight", device, weight)
+    if has_bias:
+        _same_device("the bias", device, bias)
+        if not bias.is_contiguous():
+            raise Error("conv2d: the bias must be contiguous")
+    comptime if not has_accelerator():
+        raise Error("conv2d: Ember was compiled without GPU support")
+    else:
+        var oc = weight.layout.shape[0]
+        var y = Tensor[dtype].uninitialized(
+            [g.batch, oc, g.out_h(), g.out_w()], device
+        )
+        var b = Optional[GpuPointer[dtype]](None)
+        if has_bias:
+            b = bias._gpu_ptr()
+        gpu_conv.conv2d(
+            gpu_context(device),
+            y._gpu_ptr(),
+            x._gpu_ptr(),
+            weight._gpu_ptr(),
+            b,
+            _conv_shape(g, oc),
+        )
+        return y^
+
+
+def _conv2d_grads_gpu[
+    dtype: DType
+](
+    dy: Tensor[dtype],
+    x: Tensor[dtype],
+    weight: Tensor[dtype],
+    g: ConvGeometry,
+    *,
+    input_grad: Bool,
+    mut dw: Tensor[dtype],
+    mut db: Tensor[dtype],
+    accumulate: Bool,
+) raises -> Tensor[dtype]:
+    """`_conv2d_grads` on the GPU that holds `dy`; the caller has checked
+    the shapes."""
+    var device = dy.device()
+    var weight_grad = dw.size > 0
+    var bias_grad = db.size > 0
+    if input_grad:
+        _same_device("the weight", device, weight)
+    if weight_grad:
+        _same_device("the forward input", device, x)
+        _same_device("the weight gradient", device, dw)
+        if not x.is_contiguous():
+            raise Error("conv2d: the forward input must be contiguous")
+    if bias_grad:
+        _same_device("the bias gradient", device, db)
+    comptime if not has_accelerator():
+        raise Error("conv2d: Ember was compiled without GPU support")
+    else:
+        var ctx = gpu_context(device)
+        var oc = dy.layout.shape[1]
+        var s = _conv_shape(g, oc)
+        var dx = Tensor[dtype].uninitialized([0])
+        if input_grad:
+            dx = Tensor[dtype].uninitialized(
+                [g.batch, g.channels, g.height, g.width], device
+            )
+            gpu_conv.conv2d_input_grad(
+                ctx, dx._gpu_ptr(), dy._gpu_ptr(), weight._gpu_ptr(), s
+            )
+        if weight_grad:
+            if accumulate:
+                gpu_conv.conv2d_weight_grad[True](
+                    ctx, dw._gpu_ptr(), x._gpu_ptr(), dy._gpu_ptr(), s
+                )
+            else:
+                gpu_conv.conv2d_weight_grad[False](
+                    ctx, dw._gpu_ptr(), x._gpu_ptr(), dy._gpu_ptr(), s
+                )
+        if bias_grad:
+            var plane = g.out_h() * g.out_w()
+            if accumulate:
+                gpu_reduce.channel_sums[True](
+                    ctx, db._gpu_ptr(), dy._gpu_ptr(), g.batch, oc, plane
+                )
+            else:
+                gpu_reduce.channel_sums[False](
+                    ctx, db._gpu_ptr(), dy._gpu_ptr(), g.batch, oc, plane
+                )
+        return dx^
