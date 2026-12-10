@@ -1,12 +1,12 @@
 """Activation functions and their backward functions.
 
 The formulas are in `ember.kernels.cpu.activation`; these functions make
-the output tensor and run a formula over every element.
+the output tensor and run a formula over every element, on the device of
+the input: the CPU, or a GPU.
 """
 
 from ember.tensor import Tensor
 from ember.kernels.cpu import activation
-from ember.kernels.cpu.elementwise import binary, unary, unary_inplace
 
 
 def relu[dtype: DType](x: Tensor[dtype]) -> Tensor[dtype]:
@@ -21,11 +21,7 @@ def relu[dtype: DType](x: Tensor[dtype]) -> Tensor[dtype]:
     Returns:
         A new tensor with the same shape.
     """
-    var output = Tensor[dtype].uninitialized(x.layout.shape)
-    unary[activation.relu[dtype, ...]](
-        output.unsafe_ptr(), x.unsafe_ptr(), x.size
-    )
-    return output^
+    return x._map[activation.relu[dtype, ...]]()
 
 
 def relu_[dtype: DType](mut x: Tensor[dtype]) raises:
@@ -42,7 +38,7 @@ def relu_[dtype: DType](mut x: Tensor[dtype]) raises:
     """
     if not x.is_contiguous():
         raise Error("relu_: the tensor is not contiguous")
-    unary_inplace[activation.relu[dtype, ...]](x.unsafe_ptr(), x.size)
+    x._map_inplace[activation.relu[dtype, ...]]()
 
 
 def relu_backward[
@@ -60,14 +56,7 @@ def relu_backward[
     Returns:
         The gradient with respect to the input of `relu`.
     """
-    var grad_input = Tensor[dtype].uninitialized(grad_output.layout.shape)
-    binary[activation.relu_grad[dtype, ...]](
-        grad_input.unsafe_ptr(),
-        output.unsafe_ptr(),
-        grad_output.unsafe_ptr(),
-        grad_output.size,
-    )
-    return grad_input^
+    return output._zip[activation.relu_grad[dtype, ...]](grad_output)
 
 
 def sigmoid[dtype: DType](x: Tensor[dtype]) -> Tensor[dtype]:
@@ -82,11 +71,7 @@ def sigmoid[dtype: DType](x: Tensor[dtype]) -> Tensor[dtype]:
     Returns:
         A new tensor with the same shape.
     """
-    var output = Tensor[dtype].uninitialized(x.layout.shape)
-    unary[activation.sigmoid[dtype, ...]](
-        output.unsafe_ptr(), x.unsafe_ptr(), x.size
-    )
-    return output^
+    return x._map[activation.sigmoid[dtype, ...]]()
 
 
 def tanh[dtype: DType](x: Tensor[dtype]) -> Tensor[dtype]:
@@ -101,8 +86,4 @@ def tanh[dtype: DType](x: Tensor[dtype]) -> Tensor[dtype]:
     Returns:
         A new tensor with the same shape.
     """
-    var output = Tensor[dtype].uninitialized(x.layout.shape)
-    unary[activation.tanh[dtype, ...]](
-        output.unsafe_ptr(), x.unsafe_ptr(), x.size
-    )
-    return output^
+    return x._map[activation.tanh[dtype, ...]]()

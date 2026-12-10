@@ -14,11 +14,13 @@ from ember.tensor._pointer import DataPointer
 from ember.tensor._alloc import alloc_data
 from ember.tensor._gpu import gpu_context
 from ember.tensor.device import Device
+import ember.kernels.gpu.elementwise as gpu_elementwise
 
 from max.gpu.host import DeviceBuffer, DeviceContext
 from ember.tensor.layout import TensorLayout
 from ember.kernels.cpu.elementwise import (
     BinaryFn,
+    UnaryFn,
     add,
     binary,
     binary_scalar,
@@ -26,6 +28,8 @@ from ember.kernels.cpu.elementwise import (
     mul,
     pow,
     sub,
+    unary,
+    unary_inplace,
 )
 from ember.kernels.cpu.transpose import copy_strided, transpose_2d
 
@@ -735,19 +739,148 @@ struct Tensor[dtype: DType](Copyable):
     # Elementwise arithmetic
     # ===------------------------------------------------------------------=== #
 
+    # Each elementwise operation runs on the device of its tensors: the CPU
+    # loop, or a GPU kernel with the same formula. These are not `raises`,
+    # so a GPU error, or tensors on two devices, stop the process.
+
+    @always_inline
+    def _map[f: UnaryFn[Self.dtype]](self) -> Self:
+        """f(x) for each element, into a new tensor on the same device."""
+        if not self._on_gpu():
+            var result = Self.uninitialized(self.layout.shape)
+            unary[f](result._data, self._data, self.size)
+            return result^
+        return self._map_gpu[f]()
+
+    @always_inline
+    def _map_inplace[f: UnaryFn[Self.dtype]](mut self):
+        """x = f(x) for each element, on the tensor's device."""
+        if not self._on_gpu():
+            unary_inplace[f](self._data, self.size)
+            return
+        self._map_inplace_gpu[f]()
+
+    @always_inline
+    def _zip[f: BinaryFn[Self.dtype]](self, rhs: Self) -> Self:
+        """f(a, b) for each pair of elements, into a new tensor."""
+        if not self._on_gpu() and not rhs._on_gpu():
+            var result = Self.uninitialized(self.layout.shape)
+            binary[f](result._data, self._data, rhs._data, self.size)
+            return result^
+        return self._zip_gpu[f](rhs)
+
+    @always_inline
+    def _zip_scalar[
+        f: BinaryFn[Self.dtype]
+    ](self, rhs: Scalar[Self.dtype]) -> Self:
+        """f(a, rhs) for each element, into a new tensor."""
+        if not self._on_gpu():
+            var result = Self.uninitialized(self.layout.shape)
+            binary_scalar[f](result._data, self._data, rhs, self.size)
+            return result^
+        return self._zip_scalar_gpu[f](rhs)
+
+    @no_inline
+    def _map_gpu[f: UnaryFn[Self.dtype]](self) -> Self:
+        comptime if not has_accelerator():
+            abort(_NO_GPU)
+        else:
+            try:
+                var device = self.device()
+                var result = Self._allocate_on(
+                    TensorLayout(self.layout.shape), device
+                )
+                gpu_elementwise.unary[f](
+                    gpu_context(device),
+                    result._gpu_ptr(),
+                    self._gpu_ptr(),
+                    self.size,
+                )
+                return result^
+            except e:
+                abort(String("GPU elementwise operation failed: ", e))
+
+    @no_inline
+    def _map_inplace_gpu[f: UnaryFn[Self.dtype]](mut self):
+        comptime if not has_accelerator():
+            abort(_NO_GPU)
+        else:
+            try:
+                var ptr = self._gpu_ptr()
+                gpu_elementwise.unary[f](
+                    gpu_context(self.device()), ptr, ptr, self.size
+                )
+            except e:
+                abort(String("GPU elementwise operation failed: ", e))
+
+    @no_inline
+    def _zip_gpu[f: BinaryFn[Self.dtype]](self, rhs: Self) -> Self:
+        var device = self.device()
+        if rhs.device() != device:
+            abort(
+                String(
+                    "elementwise operation on tensors on ",
+                    device,
+                    " and ",
+                    rhs.device(),
+                    ": move one with .to() first",
+                )
+            )
+        comptime if not has_accelerator():
+            abort(_NO_GPU)
+        else:
+            try:
+                var result = Self._allocate_on(
+                    TensorLayout(self.layout.shape), device
+                )
+                gpu_elementwise.binary[f](
+                    gpu_context(device),
+                    result._gpu_ptr(),
+                    self._gpu_ptr(),
+                    rhs._gpu_ptr(),
+                    self.size,
+                )
+                return result^
+            except e:
+                abort(String("GPU elementwise operation failed: ", e))
+
+    @no_inline
+    def _zip_scalar_gpu[
+        f: BinaryFn[Self.dtype]
+    ](self, rhs: Scalar[Self.dtype]) -> Self:
+        comptime if not has_accelerator():
+            abort(_NO_GPU)
+        else:
+            try:
+                var device = self.device()
+                var result = Self._allocate_on(
+                    TensorLayout(self.layout.shape), device
+                )
+                gpu_elementwise.binary_scalar[f](
+                    gpu_context(device),
+                    result._gpu_ptr(),
+                    self._gpu_ptr(),
+                    rhs,
+                    self.size,
+                )
+                return result^
+            except e:
+                abort(String("GPU elementwise operation failed: ", e))
+
+    @always_inline
+    def _gpu_ptr(self) -> MutPointer[Scalar[Self.dtype], MutAnyOrigin]:
+        """The data pointer, as GPU kernels take it."""
+        return self._data.unsafe_origin_cast[MutAnyOrigin]()
+
     @always_inline
     def _binary[f: BinaryFn[Self.dtype]](self, rhs: Self) -> Self:
-        var result = Self.uninitialized(self.layout.shape)
-        binary[f](result._data, self._host(), rhs._host(), self.size)
-        return result^
+        return self._zip[f](rhs)
 
     @always_inline
     def _binary_scalar[
         f: BinaryFn[Self.dtype]
     ](self, rhs: Scalar[Self.dtype]) -> Self:
-        var result = Self.uninitialized(self.layout.shape)
-        binary_scalar[f](result._data, self._host(), rhs, self.size)
-        return result^
+        return self._zip_scalar[f](rhs)
 
     def __add__(self, rhs: Self) -> Self:
         """Add elementwise. Both tensors must have the same number of

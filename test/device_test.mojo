@@ -1,4 +1,5 @@
-from ember import Device, Tensor, gpu_count
+from ember import Device, Tensor, gpu_count, relu, relu_
+from ember.ops import relu_backward, sigmoid, tanh
 from test.utils.test_results import TensorTestResults
 
 comptime F32 = DType.float32
@@ -96,11 +97,92 @@ def check_gpu_tensors(mut results: TensorTestResults) raises:
     results.assert_close(Float64(Int(raised)), 1, "missing GPU refused")
 
 
+def _max_relative(cpu: Tensor[F32], gpu: Tensor[F32]) raises -> Float64:
+    """The largest |cpu - gpu| / max(1, |cpu|) over the elements."""
+    var back = gpu.cpu()
+    var worst = 0.0
+    for i in range(cpu.size):
+        var x = Float64(cpu.load(i))
+        worst = max(worst, abs(x - Float64(back.load(i))) / max(1.0, abs(x)))
+    return worst
+
+
+def check_gpu_elementwise(mut results: TensorTestResults) raises:
+    if gpu_count() == 0:
+        print("\nSkipped: GPU elementwise operations (no GPU)")
+        return
+    print("\nTest: elementwise operations on the GPU")
+    # Sizes around the 4 elements per thread, and more than one block.
+    for n in [1, 3, 4, 7, 1001, 70001]:
+        var a = Tensor[F32]([n])
+        a.rand()
+        a = a - 0.5
+        var b = Tensor[F32]([n])
+        b.rand()
+        b = b + 0.1
+        var ga = a.gpu()
+        var gb = b.gpu()
+        var tag = String(" n=", n)
+        results.assert_close(_max_relative(a + b, ga + gb), 0, "add" + tag)
+        results.assert_close(_max_relative(a - b, ga - gb), 0, "sub" + tag)
+        results.assert_close(_max_relative(a * b, ga * gb), 0, "mul" + tag)
+        results.assert_close(
+            _max_relative(a / b, ga / gb), 0, "div" + tag, atol=1e-6
+        )
+        results.assert_close(
+            _max_relative(b**a, gb**ga), 0, "pow" + tag, atol=1e-5
+        )
+        results.assert_close(
+            _max_relative(a * 3, ga * 3), 0, "mul scalar" + tag
+        )
+        results.assert_close(_max_relative(relu(a), relu(ga)), 0, "relu" + tag)
+        results.assert_close(
+            _max_relative(sigmoid(a), sigmoid(ga)),
+            0,
+            "sigmoid" + tag,
+            atol=1e-5,
+        )
+        results.assert_close(
+            _max_relative(tanh(a), tanh(ga)), 0, "tanh" + tag, atol=1e-5
+        )
+        results.assert_close(
+            _max_relative(
+                relu_backward(relu(a), b), relu_backward(relu(ga), gb)
+            ),
+            0,
+            "relu_backward" + tag,
+        )
+        var c = a.copy()
+        relu_(c)
+        var gc = ga.copy()
+        relu_(gc)
+        results.assert_close(_max_relative(c, gc), 0, "relu_" + tag)
+        results.assert_close(
+            Float64(Int((ga + gb).device() == Device.gpu())),
+            1,
+            "result on the GPU" + tag,
+        )
+
+    # A row of a slice starts one element in: not 16-byte aligned.
+    var m = Tensor[F32]([3, 33])
+    m.rand()
+    var row = m.slice(1, 1, 1, 32)
+    var expected = Tensor[F32]([1, 32])
+    for j in range(32):
+        expected[0, j] = row[0, j] * 2
+    results.assert_close(
+        _max_relative(expected, m.gpu().slice(1, 1, 1, 32) * 2),
+        0,
+        "misaligned view",
+    )
+
+
 def device_test() raises:
     var results = TensorTestResults()
     check_device_type(results)
     check_cpu_tensors(results)
     check_gpu_tensors(results)
+    check_gpu_elementwise(results)
     results.print_summary()
     if results.failed > 0:
         raise Error(String(results.failed) + " device checks failed")

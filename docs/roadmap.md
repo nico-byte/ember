@@ -71,7 +71,14 @@ The steps:
    kernels run asynchronously, so a buffer goes back only after the kernels that use it are
    done.
 3. **Elementwise kernels, reductions and pooling.** Simple and memory-bound; a first test of
-   the device dispatch.
+   the device dispatch. Elementwise kernels are in (`ember.kernels.gpu.elementwise`): the
+   tensor operators (`+ - * / **`, with a tensor or a scalar), `relu`, `relu_`,
+   `relu_backward`, `sigmoid` and `tanh` run on the device of their input. They apply the
+   CPU's SIMD formulas, 4 elements per thread, and agree with the CPU to 2.4e-6 relative
+   (`tanh`) or better. On the RTX 5060 Ti a large `add` moves 340-350 GB/s, 78 % of the
+   memory's 448 GB/s; a small one costs about 15 µs, mostly allocating the output, which
+   step 2 addresses. Tensors on two devices, or a failed launch, stop the process: these
+   operators cannot raise. Left: reductions and pooling.
 4. **Matmul and convolution, as structured kernels.** Modular's
    [Structured Mojo Kernels](https://www.modular.com/blog/structured-mojo-kernels-part-1-peak-performance-half-the-code)
    series (four parts, March to April 2026) splits a GPU kernel into three parts with fixed
@@ -113,5 +120,5 @@ Limits of the series for Ember:
 - Elementwise operators do not broadcast and do not check shapes.
 - `copy()`, `reshape()` and the elementwise operators do not support strided views.
 - Only stride-1 convolutions that keep the image size use the fast im2col.
-- Operations run on the CPU only; GPU tensors can be created, filled and copied. Only float
-  types were tested.
+- On the GPU, only the elementwise operations run; the others stop the process with a
+  message. Only float types were tested.
