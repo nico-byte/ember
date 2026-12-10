@@ -3,7 +3,7 @@
 from ember.autograd.tape import Tape, Value
 from ember.kernels.cpu import activation
 from ember.kernels.cpu.elementwise import binary_inplace_right, unary_inplace
-from ember.ops.activation import relu as relu_eager
+from ember.ops.activation import relu as relu_eager, relu_ as relu_inplace
 
 
 def relu[dtype: DType, //](mut tape: Tape[dtype], x: Value) raises -> Value:
@@ -73,9 +73,7 @@ def relu_[dtype: DType, //](mut tape: Tape[dtype], x: Value) raises -> Value:
         raise Error(
             "relu_: ", tape.name(x), " shares its memory with another tensor"
         )
-    unary_inplace[activation.relu[dtype, ...]](
-        tape._values[x.id].unsafe_ptr(), tape._values[x.id].size
-    )
+    relu_inplace(tape._values[x.id])
     var y = tape._values[x.id].view()
     tape._free(x)
     return tape.record(
@@ -87,7 +85,10 @@ def _relu_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
     var x = tape.nodes[i].inputs[0]
     var y = tape.nodes[i].output
     var dx = tape.take_grad(y)
-    binary_inplace_right[activation.relu_grad[dtype, ...]](
-        dx.unsafe_ptr(), tape[y].unsafe_ptr(), dx.size
-    )
+    if dx.device().is_gpu():
+        dx = tape[y]._zip[activation.relu_grad[dtype, ...]](dx)
+    else:
+        binary_inplace_right[activation.relu_grad[dtype, ...]](
+            dx.unsafe_ptr(), tape[y].unsafe_ptr(), dx.size
+        )
     tape.accumulate(x, dx^)

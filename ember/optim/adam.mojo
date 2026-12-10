@@ -1,11 +1,15 @@
 """The Adam optimizer."""
 
 from std.math import sqrt
+from std.os import abort
+from std.sys import has_accelerator
 
 from ember.kernels.cpu.optim import adam_update
+import ember.kernels.gpu.train as gpu_train
 from ember.nn.param import ParamRef
 from ember.optim.optimizer import Optimizer
-from ember.tensor import Tensor
+from ember.tensor import Device, Tensor
+from ember.tensor._gpu import gpu_context
 
 
 struct Adam[dtype_: DType](Optimizer):
@@ -45,6 +49,9 @@ struct Adam[dtype_: DType](Optimizer):
     """The number of steps taken so far."""
     var _m: List[Tensor[Self.dtype]]
     var _v: List[Tensor[Self.dtype]]
+    var _counts: List[Tensor[DType.float64]]
+    """Per GPU used, the step count and bias corrections on that GPU: a
+    captured step must not take them from the host."""
 
     def __init__(
         out self,
@@ -68,9 +75,17 @@ struct Adam[dtype_: DType](Optimizer):
         """
         self._m = List[Tensor[Self.dtype]]()
         self._v = List[Tensor[Self.dtype]]()
-        for p in params:
-            self._m.append(Tensor[Self.dtype](p.shape()))
-            self._v.append(Tensor[Self.dtype](p.shape()))
+        self._counts = List[Tensor[DType.float64]]()
+        try:
+            for p in params:
+                self._m.append(Tensor[Self.dtype].zeros(p.shape(), p.device()))
+                self._v.append(Tensor[Self.dtype].zeros(p.shape(), p.device()))
+                if p.device().is_gpu() and len(self._counts) == 0:
+                    self._counts.append(
+                        Tensor[DType.float64].zeros([3], p.device())
+                    )
+        except e:
+            abort(String("Adam: cannot allocate its state: ", e))
         self.params = params^
         self.lr = lr
         self.beta1 = beta1
@@ -86,9 +101,11 @@ struct Adam[dtype_: DType](Optimizer):
         gradient in every step.
 
         Raises:
-            Never; the trait allows optimizers that can fail.
+            If a kernel cannot be launched for a parameter on the GPU.
         """
         self.steps += 1
+        if len(self._counts) > 0:
+            self._step_gpu()
         # The bias corrections in Float64, as torch computes them in Python.
         var t = Float64(self.steps)
         var correction1 = 1 - Float64(self.beta1) ** t
@@ -98,7 +115,7 @@ struct Adam[dtype_: DType](Optimizer):
 
         for i in range(len(self.params)):
             ref p = self.params[i]
-            if not p.has_grad():
+            if not p.has_grad() or p.device().is_gpu():
                 continue
             adam_update(
                 p.unsafe_ptr(),
@@ -112,6 +129,39 @@ struct Adam[dtype_: DType](Optimizer):
                 step_size,
                 correction2_sqrt,
             )
+
+    def _step_gpu(mut self) raises:
+        """The update of the parameters on the GPU, with the step count
+        kept there."""
+        comptime if has_accelerator():
+            var device = self._counts[0].device()
+            var ctx = gpu_context(device)
+            var counts = self._counts[0]._gpu_ptr()
+            gpu_train.adam_count(
+                ctx,
+                counts,
+                Float64(self.lr),
+                Float64(self.beta1),
+                Float64(self.beta2),
+            )
+            for i in range(len(self.params)):
+                ref p = self.params[i]
+                if not p.has_grad() or p.device().is_cpu():
+                    continue
+                if p.device() != device:
+                    raise Error("Adam: parameters on two GPUs")
+                gpu_train.adam_update(
+                    ctx,
+                    p._value._gpu_ptr(),
+                    p._grad._gpu_ptr(),
+                    self._m[i]._gpu_ptr(),
+                    self._v[i]._gpu_ptr(),
+                    p.size(),
+                    self.beta1,
+                    self.beta2,
+                    self.eps,
+                    counts,
+                )
 
     def zero_grad(mut self):
         """Forget the gradients of all parameters."""

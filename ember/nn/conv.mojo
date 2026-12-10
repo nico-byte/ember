@@ -6,9 +6,10 @@ import std.random as random
 from ember.autograd import conv2d
 from ember.autograd.tape import Tape, Value
 from ember.nn.module import Module
+from ember.nn.linear import _on
 from ember.nn.param import Parameter, ParamRef
 from ember.ops.conv import conv2d as conv2d_eager
-from ember.tensor import Tensor
+from ember.tensor import Device, Tensor
 
 
 struct Conv2d[dtype_: DType](Module, Writable):
@@ -59,6 +60,7 @@ struct Conv2d[dtype_: DType](Module, Writable):
         padding: Int = 0,
         bias: Bool = True,
         name: String = "",
+        device: Device = Device.cpu(),
     ):
         """Create a layer with He-uniform weights and a zero bias.
 
@@ -71,6 +73,8 @@ struct Conv2d[dtype_: DType](Module, Writable):
             bias: If True, the layer adds a learned bias.
             name: The name in summaries and graphs. The parameters show as
                 `<name>.weight` and `<name>.bias`.
+            device: Where the parameters are. The weights are drawn on the
+                CPU, from the same random numbers, and copied there.
         """
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -86,8 +90,8 @@ struct Conv2d[dtype_: DType](Module, Writable):
             [out_channels, in_channels, kernel, kernel]
         )
         random.rand(weight.unsafe_ptr(), weight.size, min=-bound, max=bound)
-        self.weight = Parameter(weight^)
-        self.bias = Parameter(Tensor[Self.dtype]([out_channels]))
+        self.weight = Parameter(_on(weight^, device))
+        self.bias = Parameter(_on(Tensor[Self.dtype]([out_channels]), device))
 
     def __call__(self, mut tape: Tape[Self.dtype], x: Value) raises -> Value:
         """Apply the layer on a tape.

@@ -1,9 +1,13 @@
 """Plain stochastic gradient descent."""
 
+from std.sys import has_accelerator
+
 from ember.kernels.cpu.elementwise import axpy
+import ember.kernels.gpu.train as gpu_train
 from ember.nn.param import ParamRef
 from ember.optim.optimizer import Optimizer
 from ember.tensor import Tensor
+from ember.tensor._gpu import gpu_context
 
 
 struct SGD[dtype_: DType](Optimizer):
@@ -48,11 +52,22 @@ struct SGD[dtype_: DType](Optimizer):
         """Update every parameter that has a gradient: param -= lr * grad.
 
         Raises:
-            Never; the trait allows optimizers that can fail.
+            If a kernel cannot be launched for a parameter on the GPU.
         """
         for ref p in self.params:
-            if p.has_grad():
+            if not p.has_grad():
+                continue
+            if p.device().is_cpu():
                 axpy(p.unsafe_ptr(), p.grad_ptr(), -self.lr, p.size())
+                continue
+            comptime if has_accelerator():
+                gpu_train.axpy(
+                    gpu_context(p.device()),
+                    p._value._gpu_ptr(),
+                    p._grad._gpu_ptr(),
+                    -self.lr,
+                    p.size(),
+                )
 
     def zero_grad(mut self):
         """Forget the gradients of all parameters."""

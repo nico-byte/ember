@@ -1,6 +1,8 @@
 """Mean squared error on the tape."""
 
 from ember.autograd.tape import Tape, Value
+from ember.ops.reduce import sum as sum_on_device
+from ember.ops.scale import scale_by
 from ember.tensor import Tensor
 
 
@@ -29,6 +31,15 @@ def mse[
     ref t = tape[target]
     if p.layout.shape != t.layout.shape:
         raise Error("mse: shapes ", p.layout, " and ", t.layout, " differ")
+    if p.device().is_gpu():
+        var d = p - t
+        return tape.record(
+            "mse",
+            [prediction, target],
+            sum_on_device(d * d) * Scalar[dtype](1 / Float64(p.size)),
+            _mse_backward[dtype],
+            keeps=[prediction, target],
+        )
     var total = Float64(0)
     for k in range(p.size):
         var d = Float64(p.load(k)) - Float64(t.load(k))
@@ -48,9 +59,8 @@ def _mse_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
     var t = tape.nodes[i].inputs[1]
     var y = tape.nodes[i].output
     var n = tape[p].size
-    var scale = 2 * Float64(tape.grad(y).load(0)) / Float64(n)
-    # d loss / d prediction = 2 (prediction - target) / n
-    var dp = (tape[p] - tape[t]) * Scalar[dtype](scale)
+    # d loss / d prediction = 2 (prediction - target) dy / n
+    var dp = scale_by(tape[p] - tape[t], tape.grad(y), 2 / Float64(n))
     if tape.needs_grad(t):
         tape.accumulate(t, dp * Scalar[dtype](-1))
     tape.accumulate(p, dp^)

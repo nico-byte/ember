@@ -2,8 +2,9 @@
 
 from std.memory import ArcPointer
 from std.memory.alloc import unsafe_alloc
+from std.os import abort
 
-from ember.tensor import Tensor
+from ember.tensor import Device, Tensor
 
 comptime _Flag = Scalar[DType.bool]
 comptime _FlagPointer = MutPointer[_Flag, MutUntrackedOrigin]
@@ -55,7 +56,7 @@ struct Parameter[dtype: DType](Copyable):
         Args:
             value: The initial values.
         """
-        self.grad = Tensor[Self.dtype](value.layout.shape)
+        self.grad = _zeros_like(value)
         self.value = value^
         self._flag = ArcPointer(_GradFlag(False))
 
@@ -160,6 +161,25 @@ struct ParamRef[dtype: DType](Copyable):
         """
         return self._value.layout.shape.copy()
 
+    def device(self) -> Device:
+        """Where the parameter's memory is.
+
+        Returns:
+            The device of the value and the gradient.
+        """
+        return self._value.device()
+
+    def same_as(self, other: Self) -> Bool:
+        """Whether both refer to the same parameter.
+
+        Args:
+            other: The reference to compare with.
+
+        Returns:
+            True if the values share their first element.
+        """
+        return self._value._data == other._value._data
+
     def size(self) -> Int:
         """The number of elements.
 
@@ -189,3 +209,11 @@ struct ParamRef[dtype: DType](Copyable):
                 is used.
         """
         return self._grad.unsafe_ptr()
+
+
+def _zeros_like[dtype: DType](value: Tensor[dtype]) -> Tensor[dtype]:
+    """Zeros with the shape of `value`, on its device."""
+    try:
+        return Tensor[dtype].zeros(value.layout.shape, value.device())
+    except e:
+        abort(String("cannot allocate a gradient on ", value.device(), ": ", e))

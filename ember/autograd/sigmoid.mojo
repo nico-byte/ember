@@ -35,7 +35,10 @@ def _sigmoid_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
     var x = tape.nodes[i].inputs[0]
     var y = tape.nodes[i].output
     var dx = tape.take_grad(y)
-    binary_inplace_right[activation.sigmoid_grad[dtype, ...]](
-        dx.unsafe_ptr(), tape[y].unsafe_ptr(), dx.size
-    )
+    if dx.device().is_gpu():
+        dx = tape[y]._zip[activation.sigmoid_grad[dtype, ...]](dx)
+    else:
+        binary_inplace_right[activation.sigmoid_grad[dtype, ...]](
+            dx.unsafe_ptr(), tape[y].unsafe_ptr(), dx.size
+        )
     tape.accumulate(x, dx^)

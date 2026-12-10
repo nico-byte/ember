@@ -12,7 +12,7 @@ import std.random as random
 
 from ember.tensor._pointer import DataPointer
 from ember.tensor._alloc import alloc_data
-from ember.tensor._gpu import gpu_context
+from ember.tensor._gpu import gpu_context, is_recording
 from ember.tensor.device import Device
 import ember.kernels.gpu.elementwise as gpu_elementwise
 
@@ -23,6 +23,7 @@ from ember.kernels.cpu.elementwise import (
     UnaryFn,
     add,
     binary,
+    binary_inplace,
     binary_scalar,
     div,
     mul,
@@ -433,6 +434,11 @@ struct Tensor[dtype: DType](Copyable):
             return self.view()
         if not self.is_contiguous():
             raise Error("to: the tensor is not contiguous")
+        if is_recording():
+            raise Error(
+                "to: a captured step cannot copy between the host and the GPU;"
+                " copy into the step's input tensors before replay()"
+            )
         if source.is_gpu() and device.is_gpu():
             raise Error(
                 "to: copies between GPUs are not supported; copy to the CPU"
@@ -452,6 +458,57 @@ struct Tensor[dtype: DType](Copyable):
                 ctx.enqueue_copy(result._data, self._gpu_buffer(ctx))
             ctx.synchronize()
             return result^
+
+    def copy_from(mut self, src: Self) raises:
+        """Overwrite the elements with those of `src`, which may be on another
+        device: the way to feed new inputs to a captured step.
+
+        A copy from or to the host finishes before `copy_from` returns. A
+        copy between two tensors on the same GPU is queued on its stream, so
+        a captured step can record it, e.g. to save a result.
+
+        Args:
+            src: A tensor with the same shape.
+
+        Raises:
+            An error if the shapes differ, a tensor is not contiguous, the
+            tensors are on two GPUs, or a captured step is being recorded
+            and one tensor is on the host.
+        """
+        if src.layout.shape != self.layout.shape:
+            raise Error(
+                "copy_from: shape ", src.layout, " does not match ", self.layout
+            )
+        if not self.is_contiguous() or not src.is_contiguous():
+            raise Error("copy_from: the tensors must be contiguous")
+        var dst_device = self.device()
+        var src_device = src.device()
+        if dst_device.is_cpu() and src_device.is_cpu():
+            unsafe_memcpy(dest=self._data, src=src._data, count=self.size)
+            return
+        if dst_device.is_gpu() and src_device.is_gpu():
+            if dst_device != src_device:
+                raise Error("copy_from: copies between GPUs are not supported")
+        elif is_recording():
+            raise Error(
+                "copy_from: a captured step cannot copy between the host and"
+                " the GPU; copy into the step's input tensors before replay()"
+            )
+        if self.size == 0:
+            return
+        comptime if not has_accelerator():
+            raise Error(_NO_GPU)
+        else:
+            var gpu = dst_device if dst_device.is_gpu() else src_device
+            var ctx = gpu_context(gpu)
+            if dst_device.is_gpu() and src_device.is_gpu():
+                ctx.enqueue_copy(self._gpu_buffer(ctx), src._gpu_buffer(ctx))
+                return
+            if dst_device.is_gpu():
+                ctx.enqueue_copy(self._gpu_buffer(ctx), src._data)
+            else:
+                ctx.enqueue_copy(self._data, src._gpu_buffer(ctx))
+            ctx.synchronize()
 
     def cpu(self) raises -> Self:
         """This tensor in host memory: `to(Device.cpu())`.
@@ -796,6 +853,47 @@ struct Tensor[dtype: DType](Copyable):
             binary_scalar[f](result._data, self._data, rhs, self.size)
             return result^
         return self._zip_scalar_gpu[f](rhs)
+
+    @always_inline
+    def _zip_inplace[f: BinaryFn[Self.dtype]](mut self, rhs: Self):
+        """self = f(self, rhs) for each pair of elements, in place."""
+        if not self._on_gpu() and not rhs._on_gpu():
+            binary_inplace[f](self._data, rhs._data, self.size)
+            return
+        self._zip_inplace_gpu[f](rhs)
+
+    @no_inline
+    def _zip_inplace_gpu[f: BinaryFn[Self.dtype]](mut self, rhs: Self):
+        var device = self.device()
+        if rhs.device() != device:
+            abort(
+                String(
+                    "elementwise operation on tensors on ",
+                    device,
+                    " and ",
+                    rhs.device(),
+                    ": move one with .to() first",
+                )
+            )
+        comptime if not has_accelerator():
+            abort(_NO_GPU)
+        else:
+            try:
+                var ptr = self._gpu_ptr()
+                gpu_elementwise.binary[f](
+                    gpu_context(device), ptr, ptr, rhs._gpu_ptr(), self.size
+                )
+            except e:
+                abort(String("GPU elementwise operation failed: ", e))
+
+    def add_(mut self, other: Self):
+        """Add `other` to this tensor in place, on their device.
+
+        Args:
+            other: A contiguous tensor with as many elements, on the same
+                device.
+        """
+        self._zip_inplace[add[Self.dtype, ...]](other)
 
     @no_inline
     def _map_gpu[f: UnaryFn[Self.dtype]](self) -> Self:

@@ -2,8 +2,12 @@
 """
 
 from std.math import exp, log
+from std.sys import has_accelerator
 
+import ember.kernels.gpu.train as gpu_train
+from ember.ops.reduce import sum as sum_on_device
 from ember.tensor import Tensor
+from ember.tensor._gpu import gpu_context
 
 
 def cross_entropy[
@@ -66,3 +70,53 @@ def cross_entropy[
                 p -= 1.0
             g.unsafe_store(j, Scalar[dtype](p * inv_rows))
     return total * inv_rows, grad^
+
+
+def cross_entropy[
+    dtype: DType
+](logits: Tensor[dtype], labels: Tensor[DType.int32]) raises -> Tuple[
+    Tensor[dtype], Tensor[dtype]
+]:
+    """Mean softmax cross-entropy over a batch on the GPU, and its gradient.
+
+    The loss stays on the GPU: the result is a tensor of shape []. Each row
+    is computed in Float32 by one warp; a label out of range gives an
+    infinite loss.
+
+    Args:
+        logits: Unnormalized scores, shape [batch, classes], on a GPU.
+        labels: Class index per row, shape [batch], on the same GPU.
+
+    Parameters:
+        dtype: The element type.
+
+    Returns:
+        The mean loss, shape [], and d(loss)/d(logits), shape
+        [batch, classes].
+
+    Raises:
+        An error if `logits` is not 2D and contiguous, or the labels do not
+        match the rows.
+    """
+    if logits.rank() != 2 or not logits.is_contiguous():
+        raise Error("cross_entropy: logits must be 2D [batch, classes]")
+    var rows = logits.layout.shape[0]
+    var cols = logits.layout.shape[1]
+    if labels.size != rows:
+        raise Error(
+            String(t"cross_entropy: {labels.size} labels for {rows} rows")
+        )
+    var device = logits.device()
+    var grad = Tensor[dtype].uninitialized([rows, cols], device)
+    var row_loss = Tensor[dtype].uninitialized([rows], device)
+    comptime if has_accelerator():
+        gpu_train.cross_entropy(
+            gpu_context(device),
+            logits._gpu_ptr(),
+            labels._gpu_ptr(),
+            grad._gpu_ptr(),
+            row_loss._gpu_ptr(),
+            rows,
+            cols,
+        )
+    return sum_on_device(row_loss), grad^

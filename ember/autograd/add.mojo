@@ -3,6 +3,8 @@
 from ember.autograd.tape import Tape, Value
 from ember.kernels.cpu.elementwise import add as add_fn, binary
 from ember.kernels.cpu.reduce import sum_rows
+from ember.ops.reduce import sum_rows as sum_rows_on_device
+from ember.ops.scale import add_rows
 from ember.tensor import Tensor
 
 
@@ -40,6 +42,15 @@ def add[
     """
     ref sa = tape[a].layout.shape
     ref sb = tape[b].layout.shape
+    if tape[a].device().is_gpu():
+        if sa == sb:
+            return tape.record(
+                "add", [a, b], tape[a] + tape[b], _add_backward[dtype]
+            )
+        if _is_row_broadcast(sa, sb):
+            return tape.record(
+                "add", [a, b], add_rows(tape[a], tape[b]), _add_backward[dtype]
+            )
     var out = Tensor[dtype].uninitialized(sa)
     if sa == sb:
         binary[add_fn[dtype, ...]](
@@ -77,6 +88,11 @@ def _add_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
             tape.accumulate(b, tape.grad(y).copy())
         else:
             # The forward pass added b to each row: sum the rows.
+            if tape.grad(y).device().is_gpu():
+                var sums = sum_rows_on_device(tape.grad(y))
+                tape.accumulate(b, sums.view(tape.shape(b).copy()))
+                tape.accumulate(a, tape.take_grad(y))
+                return
             var db = Tensor[dtype].uninitialized(tape.shape(b))
             ref dy = tape.grad(y)
             sum_rows(

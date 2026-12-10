@@ -4,6 +4,8 @@ from ember.autograd.add import _is_row_broadcast
 from ember.autograd.tape import Tape, Value
 from ember.kernels.cpu.elementwise import add, binary, binary_inplace
 from ember.kernels.cpu.reduce import sum_rows
+from ember.ops.reduce import sum_rows as sum_rows_on_device
+from ember.ops.scale import add_rows_
 from ember.ops.matmul import matmul, matmul_nt, matmul_tn_into
 from ember.tensor import Tensor
 
@@ -64,10 +66,13 @@ def linear[
             " does not match the output ",
             y.layout,
         )
-    var cols = y.layout.shape[1]
-    for i in range(y.layout.shape[0]):
-        var row = y.unsafe_ptr().unsafe_offset(i * cols)
-        binary_inplace[add[dtype, ...]](row, tape[bias].unsafe_ptr(), cols)
+    if y.device().is_gpu():
+        add_rows_(y, tape[bias])
+    else:
+        var cols = y.layout.shape[1]
+        for i in range(y.layout.shape[0]):
+            var row = y.unsafe_ptr().unsafe_offset(i * cols)
+            binary_inplace[add[dtype, ...]](row, tape[bias].unsafe_ptr(), cols)
     return tape.record(
         "linear",
         [x, weight, bias],
@@ -94,7 +99,10 @@ def _linear_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
         tape.set_has_grad(weight)
     if has_bias:
         var bias = tape.nodes[i].inputs[2]
-        if tape.needs_grad(bias):
+        if tape.needs_grad(bias) and tape.grad(y).device().is_gpu():
+            var sums = sum_rows_on_device(tape.grad(y))
+            tape.accumulate(bias, sums.view(tape.shape(bias).copy()))
+        elif tape.needs_grad(bias):
             var db = Tensor[dtype].uninitialized(tape.shape(bias))
             ref dy = tape.grad(y)
             sum_rows(

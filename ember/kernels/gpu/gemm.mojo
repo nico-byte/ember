@@ -677,14 +677,22 @@ comptime MEDIUM = Tiles(64, 64, 32, 4, 4, 1, 4, 3)
 """For products too small to fill the GPU with large tiles, and with K
 split, for long K (one block per multiprocessor kept the memory busiest)."""
 
-comptime SKINNY = Tiles(16, 128, 16, 4, 8, 4, 4, 4)
-"""For products with few rows: 16 x 128 tiles, 64 threads."""
-
-comptime WIDE = Tiles(128, 32, 16, 8, 4, 1, 4, 3)
-"""For products with few columns."""
-
 comptime SMALL = Tiles(32, 32, 16, 4, 4, 4, 4, 4)
-"""For products with few rows and few columns."""
+"""For products too small to fill the GPU with 64 x 64 tiles, and with K
+split, for K up to a few thousand: 64 threads, 4 x 4 results each."""
+
+comptime TILE_64 = Tiles(64, 64, 8, 8, 4, 4, 8, 4)
+"""For products that 64 x 64 tiles fill but 128 x 128 tiles do not, or
+whose K is short: 128 threads, 8 x 4 results each."""
+
+comptime ROWS_32 = Tiles(32, 64, 8, 8, 4, 4, 8, 3)
+"""For products with at most 32 rows and many columns."""
+
+comptime SPLIT_64 = Tiles(64, 64, 16, 8, 4, 2, 8, 4)
+"""For few tiles of C and K between about 2000 and 16000, split: larger
+tiles than `SMALL` read A and B half as often, which pays over long
+chunks of K."""
+
 
 comptime GATHER_64 = Tiles(64, 64, 8, 8, 4, 4, 8, 4)
 """Tiles for PIPELINED operands (convolutions), whose copies compute each
@@ -1825,26 +1833,15 @@ def _blocks(t: Tiles, m: Int, n: Int, batches: Int) -> Int:
     return ceildiv(m, t.bm) * ceildiv(n, t.bn) * batches
 
 
-def _waste[pipelined: Bool](t: Tiles, m: Int, n: Int) -> Float64:
-    """The tile area a launch computes per element of C, times a penalty
-    for small tiles, which read A and B more often.
-
-    For the `cp.async` kernel (`pipelined`) the penalty grows with what a
-    tile reads per result, 1 / bm + 1 / bn: 1.1 for 64 x 64, 1.15 for
-    32 x 128, 1.3 for 32 x 32 and 1.35 for 16 x 128, which lost to 32 x 32
-    on a 64 x 128 product. For the other kernel it grows with the area:
-    1.1 for a quarter of the large tile (64 x 64, 32 x 128, 128 x 32), 1.3
-    for 32 x 32.
-    """
+def _waste(t: Tiles, m: Int, n: Int) -> Float64:
+    """The tile area a launch of the register-staged kernel computes per
+    element of C, times a penalty for small tiles, which read A and B more
+    often: 1.1 for a quarter of the large tile (64 x 64, 32 x 128,
+    128 x 32), 1.3 for 32 x 32."""
     var area = Float64(ceildiv(m, t.bm) * t.bm * ceildiv(n, t.bn) * t.bn)
-    var penalty: Float64
-    comptime if pipelined:
-        var reads = 1.0 / Float64(t.bm) + 1.0 / Float64(t.bn)
-        penalty = 1.0 + 6.4 * (reads - 1.0 / 64.0)
-    else:
-        penalty = 1.0 + min(
-            0.1 * Float64(16384 // (t.bm * t.bn) - 1) / 3.0, 0.3
-        )
+    var penalty = 1.0 + min(
+        0.1 * Float64(16384 // (t.bm * t.bn) - 1) / 3.0, 0.3
+    )
     return area / Float64(m * n) * penalty
 
 
@@ -1880,7 +1877,6 @@ def _choose[
     skinny: Tiles,
     wide: Tiles,
     small: Tiles,
-    pipelined: Bool,
 ](
     ctx: DeviceContext,
     c: GpuPointer[dtype],
@@ -1894,39 +1890,15 @@ def _choose[
     k: Int,
     batches: Int,
 ) raises:
-    """Launch with the tile that computes the least area per element of C
-    (on a tie, the larger one), K split as `_splits` says.
-
-    For the `cp.async` kernel (`pipelined`), only among the tiles whose
-    blocks, times the most K chunks `_splits` allows, fill the GPU; if
-    none does, the one that comes closest. A 64 x 128 product with K = 784
-    has 2 blocks of 64 x 64 and at most 6 chunks each, which left most
-    multiprocessors idle: 32 x 32 tiles ran it 27% faster."""
+    """Launch the register-staged kernel with the tile that computes the
+    least area per element of C (on a tie, the larger one), K split as
+    `_splits` says."""
     var sms = sm_count(ctx)
     var tiles = [large, medium, skinny, wide, small]
     var choice = 0
     var best = Float64(1e300)
-    var fills_any = False
-    var most = 0
-    comptime min_tiles = 4 if pipelined else 16
     for i in range(len(tiles)):
-        var reach = _blocks(tiles[i], m, n, batches) * max(
-            1, k // (min_tiles * tiles[i].bk)
-        )
-        if pipelined and reach >= sms:
-            fills_any = True
-    for i in range(len(tiles)):
-        var reach = _blocks(tiles[i], m, n, batches) * max(
-            1, k // (min_tiles * tiles[i].bk)
-        )
-        if pipelined and not fills_any:
-            if reach > most:
-                most = reach
-                choice = i
-            continue
-        if pipelined and reach < sms:
-            continue
-        var w = _waste[pipelined](tiles[i], m, n)
+        var w = _waste(tiles[i], m, n)
         if w < best:
             best = w
             choice = i
@@ -1943,7 +1915,7 @@ def _choose[
             n,
             k,
             batches,
-            _splits[pipelined](large, m, n, k, batches, sms),
+            _splits[False](large, m, n, k, batches, sms),
         )
     elif choice == 1:
         _launch[dtype, A, B, C, medium, accumulate](
@@ -1958,7 +1930,7 @@ def _choose[
             n,
             k,
             batches,
-            _splits[pipelined](medium, m, n, k, batches, sms),
+            _splits[False](medium, m, n, k, batches, sms),
         )
     elif choice == 2:
         _launch[dtype, A, B, C, skinny, accumulate](
@@ -1973,7 +1945,7 @@ def _choose[
             n,
             k,
             batches,
-            _splits[pipelined](skinny, m, n, k, batches, sms),
+            _splits[False](skinny, m, n, k, batches, sms),
         )
     elif choice == 3:
         _launch[dtype, A, B, C, wide, accumulate](
@@ -1988,7 +1960,7 @@ def _choose[
             n,
             k,
             batches,
-            _splits[pipelined](wide, m, n, k, batches, sms),
+            _splits[False](wide, m, n, k, batches, sms),
         )
     else:
         _launch[dtype, A, B, C, small, accumulate](
@@ -2003,8 +1975,104 @@ def _choose[
             n,
             k,
             batches,
-            _splits[pipelined](small, m, n, k, batches, sms),
+            _splits[False](small, m, n, k, batches, sms),
         )
+
+
+def _padding(t: Tiles, m: Int, n: Int) -> Float64:
+    """The area of the tiles that cover C, over the area of C."""
+    return Float64(ceildiv(m, t.bm) * t.bm * ceildiv(n, t.bn) * t.bn) / Float64(
+        m * n
+    )
+
+
+def _fills(t: Tiles, m: Int, n: Int, batches: Int, sms: Int) -> Bool:
+    """Whether tiles `t` give each multiprocessor a block, without covering
+    more than a quarter beyond C."""
+    return _blocks(t, m, n, batches) >= sms and _padding(t, m, n) <= 1.25
+
+
+def _choose_async[
+    dtype: DType,
+    //,
+    A: Operand,
+    B: Operand,
+    C: Output,
+    accumulate: Bool,
+](
+    ctx: DeviceContext,
+    c: GpuPointer[dtype],
+    a: GpuPointer[dtype],
+    b: GpuPointer[dtype],
+    ga: Geometry,
+    gb: Geometry,
+    gc: Geometry,
+    m: Int,
+    n: Int,
+    k: Int,
+    batches: Int,
+) raises:
+    """Launch the `cp.async` kernel with the tile and K split for the shape.
+
+    The rules come from a sweep of 17 tiles and 1 to 16 splits over 24
+    shapes (squares, linear layers at batch 64 and 256 forward and
+    backward, long K, few rows), measured in cycles. In order:
+
+    1. 128 x 128 tiles, if they give every multiprocessor two blocks, or
+       one block and K is at least 512: they read A and B least often.
+    2. With at most 32 rows, 32 x 64 tiles if they fill the GPU.
+    3. 64 x 64, then 32 x 32 tiles, the first that fills the GPU. A larger
+       tile with fewer blocks lost: on the [128 x 3136] weight gradient of
+       a linear layer with K = 256, 128 x 64 tiles took 21% longer than
+       64 x 64.
+    4. Otherwise the tiles cannot fill the GPU. With K below 192, 32 x 32
+       tiles without a split: the sums of a split need a second kernel,
+       which costs more than it saves. Else K is split so that about 1.8
+       blocks of 32 x 32 run per multiprocessor, with chunks of at least
+       64. A [256 x 128] product with K = 784 ran 2.2 times faster this
+       way than with 128 x 128 tiles and K split 24 times.
+    5. If such chunks would be longer than 1024, 64 x 64 tiles with K in
+       chunks of at least 128 (K up to 16384), or the 256-thread 64 x 64
+       tiles split for one block per multiprocessor (longer K)."""
+    var sms = sm_count(ctx)
+
+    @always_inline
+    @__parameter
+    def run[T: Tiles](splits: Int) raises:
+        _launch[dtype, A, B, C, T, accumulate](
+            ctx, c, a, b, ga, gb, gc, m, n, k, batches, splits
+        )
+
+    var large = _blocks(LARGE, m, n, batches)
+    if _padding(LARGE, m, n) <= 1.25 and (
+        large >= 2 * sms or (large >= sms and k >= 512)
+    ):
+        run[LARGE](1)
+    elif m <= 32 and _blocks(ROWS_32, m, n, batches) >= sms:
+        run[ROWS_32](1)
+    elif _fills(TILE_64, m, n, batches, sms):
+        run[TILE_64](1)
+    elif _fills(SMALL, m, n, batches, sms) or k < 192:
+        run[SMALL](1)
+    else:
+        var target = 16 * sms
+        var splits = max(
+            1, min(ceildiv(target, 9 * _blocks(SMALL, m, n, batches)), k // 64)
+        )
+        if k // splits <= 1024:
+            run[SMALL](splits)
+        elif k <= 16384:
+            run[SPLIT_64](
+                max(
+                    1,
+                    min(
+                        ceildiv(target, 9 * _blocks(SPLIT_64, m, n, batches)),
+                        k // 128,
+                    ),
+                )
+            )
+        else:
+            run[MEDIUM](_splits[True](MEDIUM, m, n, k, batches, sms))
 
 
 def _gather[
@@ -2133,9 +2201,9 @@ def gemm[
     ):
         _gather[A, B, C, accumulate](ctx, c, a, b, ga, gb, gc, m, n, k, batches)
     elif size_of[dtype]() == 4 and A.AFFINE and B.AFFINE:
-        _choose[
-            dtype, A, B, C, accumulate, LARGE, MEDIUM, SKINNY, WIDE, SMALL, True
-        ](ctx, c, a, b, ga, gb, gc, m, n, k, batches)
+        _choose_async[A, B, C, accumulate](
+            ctx, c, a, b, ga, gb, gc, m, n, k, batches
+        )
     else:
         _choose[
             dtype,
@@ -2148,5 +2216,4 @@ def gemm[
             STAGED_SKINNY,
             STAGED_WIDE,
             STAGED_SMALL,
-            False,
         ](ctx, c, a, b, ga, gb, gc, m, n, k, batches)

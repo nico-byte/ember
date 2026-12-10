@@ -17,6 +17,8 @@ under WSL 2, with Mojo 1.2 and PyTorch 2.15 (CUDA 13.2).
 | [`ember/kernels/gpu/pool.mojo`](https://github.com/nico-byte/ember/blob/master/ember/kernels/gpu/pool.mojo) | Max pooling, forward and backward. |
 | [`ember/kernels/gpu/gemm.mojo`](https://github.com/nico-byte/ember/blob/master/ember/kernels/gpu/gemm.mojo) | The tiled matrix product, its operand types and its tile sizes. |
 | [`ember/kernels/gpu/conv.mojo`](https://github.com/nico-byte/ember/blob/master/ember/kernels/gpu/conv.mojo) | Convolutions as matrix products, and direct kernels for few channels. |
+| [`ember/kernels/gpu/train.mojo`](https://github.com/nico-byte/ember/blob/master/ember/kernels/gpu/train.mojo) | The small kernels of a training step: bias rows, scaling by a GPU value, SGD, Adam, cross-entropy. |
+| [`ember/tensor/capture.mojo`](https://github.com/nico-byte/ember/blob/master/ember/tensor/capture.mojo) | `capture`: record a step once and replay it. |
 
 ## From an operation to a kernel
 
@@ -123,6 +125,11 @@ threads. The first pass writes one row of partial sums per chunk, and a second p
 kernel adds those rows. That brought it to 190 µs. The order of the additions differs from the
 CPU, so the results differ by rounding: 1.2e-5 relative over 131,072 rows.
 
+The gradient of a bias in a training step has as many rows as the batch, so up to 2048 rows
+one kernel does it: each block takes 32 columns, and its 8 warps each add every eighth row,
+then add their 8 sums in shared memory in a fixed order. For a [256 x 128] gradient with cold
+caches, that takes 6.4 µs, against 8.8 µs for the two kernels.
+
 ## Max pooling
 
 The forward kernel has one thread per output element. It reads its window and keeps the
@@ -185,19 +192,39 @@ every turn of the loop (30 to 64 moves per tile).
 | Tiles | Block | Per thread | Stages | Used for |
 | ----- | ----- | ---------- | -----: | -------- |
 | `LARGE` | 128 x 128 x 8 | 8 x 16 | 4 | Products with many tiles; the shape of cuBLAS's `128x128_8x4` SIMT kernel. |
-| `MEDIUM` | 64 x 64 x 32 | 4 x 4 | 3 | Too few large tiles to fill the GPU. |
-| `SKINNY` | 16 x 128 x 16 | 4 x 8 | 4 | Few rows. |
-| `WIDE` | 128 x 32 x 16 | 8 x 4 | 3 | Few columns. |
-| `SMALL` | 32 x 32 x 16 | 4 x 4 | 4 | Small products, usually with K split. |
+| `TILE_64` | 64 x 64 x 8 | 8 x 4 | 4 | Products that 64 x 64 tiles fill, but 128 x 128 do not. |
+| `ROWS_32` | 32 x 64 x 8 | 8 x 4 | 3 | At most 32 rows. |
+| `SMALL` | 32 x 32 x 16 | 4 x 4 | 4 | Small products, and K split up to chunks of 1024. |
+| `SPLIT_64` | 64 x 64 x 16 | 8 x 4 | 4 | Few tiles and K up to 16384, split. |
+| `MEDIUM` | 64 x 64 x 32 | 4 x 4 | 3 | Few tiles and longer K, split: 256 threads. |
 
-`_choose` takes, among the tiles whose blocks fill every multiprocessor, the one that computes
-the least area per element of C, weighted by what a tile reads per result (1 / rows + 1 /
-columns): on a 64 x 128 product a 32 x 32 tile beat a 16 x 128 one that wastes no area.
-
-When the tiles alone leave multiprocessors idle but K is long, K is split: each split writes a
+When the tiles leave multiprocessors idle but K is long, K is split: each split writes a
 partial product and a second kernel adds them in a fixed order, so the result is the same at
-every run. The split count aims at about 256 threads per multiprocessor, with at least 4 tiles
-per split.
+every run.
+
+`_choose_async` picks the tile and the split by rules taken from a sweep: 17 tiles times 1 to
+16 splits, on 24 shapes (the squares and long K below, and the linear layers of the MNIST
+models at batch 64 and 256, forward and backward), measured in cycles:
+
+1. 128 x 128 tiles if they give each multiprocessor two blocks, or one block when K is at
+   least 512. Larger tiles read A and B less often, but only pay when K is long: on a
+   [256 x 3136] product with K = 128 they took 19% longer than 64 x 64.
+2. With at most 32 rows, 32 x 64 tiles if they fill the GPU.
+3. `TILE_64`, then `SMALL`, the first that gives each multiprocessor a block without
+   covering more than a quarter beyond C.
+4. Otherwise, with K below 192, `SMALL` without a split: the sums of a split need a second
+   kernel, about 2 µs, which costs more than it saves. With longer K, `SMALL` with K split for
+   about 1.8 blocks per multiprocessor, in chunks of at least 64.
+5. If those chunks would be longer than 1024, `SPLIT_64` for K up to 16384, and `MEDIUM`
+   beyond, split for one block per multiprocessor.
+
+The earlier rule took the tile that wastes the least area among those whose blocks, split,
+fill the GPU. It was tuned on the squares, one linear layer and long K, and picked badly for
+the other layers of a training step: 128 x 128 tiles split 24 times for a [256 x 128] product
+with K = 784 (72,400 cycles, against 40,700 for cuBLAS), and 8 splits of K = 256 for its
+weight gradient (73,400 against 24,600). On the 24 shapes the rules pick a tile and split at
+most 6% slower than the best of the sweep; every shape is now at most 3.7% slower than cuBLAS
+with cold caches and 2.6% with warm caches.
 
 Elements that are not 4 bytes wide, and operands that cannot copy whole tiles, use the older
 kernel, `_gemm_kernel`, which stages the next tile in registers (the `STAGED_*` tiles).
@@ -252,6 +279,73 @@ input values under them; each lane then slides its 3 x 3 window along the 32 pos
 block (one per multiprocessor) writes its sums, and a second kernel adds the blocks' sums, one
 warp per weight, in a fixed order.
 
+## Training on the GPU
+
+A training step runs on the GPU when its layers are created there, e.g.
+`Linear[F32](784, 128, device=Device.gpu())`: the weights are drawn on the CPU, from the same
+random numbers as on the CPU, and copied. The tape allocates each gradient on the device of
+its value, and each backward function dispatches on the device of its tensors. The kernels
+that matrix products and convolutions do not cover are in `train.mojo`:
+
+| Kernel | Used by |
+| ------ | ------- |
+| `add_rows` | The bias of `linear` and `add` with a row; `Linear.forward`. |
+| `scale`, `fill_scaled` | Backward functions that scale by the gradient of a loss: `cross_entropy`, `mse`, `sum`, `mean`. |
+| `axpy` | `SGD.step`. |
+| `adam_count`, `adam_update` | `Adam.step`. |
+| `cross_entropy` | The softmax cross-entropy and its gradient, one warp per row, labels in an `int32` tensor. |
+
+None of them reads, on the host, a value that changes from step to step. The gradient of the
+loss stays a one-element tensor on the GPU, and `scale` reads it when it runs. Adam keeps its
+step count, and the bias corrections computed from it, in three Float64 values on the GPU:
+`adam_count` advances them before the updates. So a step gives the same results run eagerly
+or replayed from a capture, which `test/training_gpu_test.mojo` checks with SGD and Adam.
+
+With the same start, the losses on the GPU match the CPU to 1e-6 over the steps of the tests,
+and the weights to 3e-7.
+
+## Step capture
+
+A training step of the MNIST MLP launches 21 kernels; most take 2 to 10 µs, and each launch
+costs the CPU about 6 µs. `capture(device, body)` runs the body of a step once, while the
+GPU's context records its work into a CUDA graph instead of running it (`DeviceGraph.create`
+and `DeviceGraphBuilder.recording_context()` in `max.gpu.host`). `StepGraph.replay()` then
+submits the whole step with one call; the first replay runs the recorded step for the first
+time.
+
+Ember's operations do not know about the capture. While the body runs, `gpu_context`
+returns the recording context instead of the GPU's own: every launch, copy and allocation goes
+into the graph. A replay repeats that GPU work with the same addresses:
+
+- Buffers allocated during the recording belong to the graph. Freed ones are not handed to
+  other tensors afterwards, which a test confirmed: a buffer allocated and dropped during the
+  recording kept its address free while new buffers were allocated between replays.
+- The inputs are tensors created before the capture; `copy_from` overwrites them between
+  replays. The loss is copied, inside the step, to a tensor created before too.
+- The host code of the body, including the tape's bookkeeping, runs only once. What it
+  decided is fixed: shapes, kernel choices, the learning rate passed to a kernel.
+- Copies between the host and the GPU raise an error during the recording, since they would
+  wait for the GPU: `to`, `cpu`, and `copy_from` with a host tensor.
+
+Recording and instantiating a step takes about 2 ms. Milliseconds per step, with the loss
+read on the host after each step, best of 3 rounds of 300 steps; wall times on this card vary
+by up to 30% between runs:
+
+| Model | Batch | Ember eager | Ember captured | PyTorch eager | PyTorch CUDA graph |
+| ----- | ----: | ----------: | -------------: | ------------: | -----------------: |
+| MLP 784-128-10 | 64 | 0.17 | 0.058 | 0.69 | 0.078 |
+| | 256 | 0.18 | 0.073 to 0.093 | 0.56 | 0.090 to 0.121 |
+| CNN of the MNIST experiment | 64 | 0.73 | 0.42 to 0.47 | 1.08 | 0.58 |
+| | 256 | 1.79 | 1.60 to 1.68 | 2.35 | 2.15 |
+
+Copying a new batch into the step's input tensors from the host adds 0.06 to 0.14 ms: each
+`copy_from` from the host waits until the copy is done.
+
+The MLP step at batch 256 first replayed 42% slower than PyTorch's graph. Its kernels took
+114 µs against 98 µs for PyTorch's, almost all of the gap in the matrix products of the first
+layer, whose tile choice had not been tuned on these shapes (see
+[Tile sizes and split K](#tile-sizes-and-split-k)). With the new rules they take 68 µs.
+
 ## Measuring kernels
 
 The card limits its power, and its clock changes from run to run: a kernel's duration varied by
@@ -297,15 +391,30 @@ faster.
 
 | Product | Cold | Warm |
 | ------- | ---: | ---: |
-| 1024 x 1024 x 1024 | 376 (418), -10% | 375 (417), -10% |
-| 4096 x 4096 x 4096 | 21208 (21002), +1.0% | 21086 (21000), +0.4% |
-| `Linear` forward, 64 x 784 to 128 | 22.6 (24.9), -9% | 18.5 (21.2), -13% |
-| its weight gradient | 12.3 (11.7), +5.1% | 11.3 (11.4), -1% |
-| its input gradient | 13.9 (22.3), -38% | 13.3 (18.9), -30% |
-| `Linear` forward, 256 x 4096 to 4096 | 1668 (2297), -27% | 1702 (2260), -25% |
-| its weight gradient | 1434 (1376), +4.2% | 1432 (1380), +3.8% |
-| 16 x 144 times 144 x 50176 | 187 (184), +1.8% | 193 (196), -1.5% |
-| 64 x 65536 times 65536 x 64 | 230 (239), -3.6% | 227 (241), -5.7% |
+| 1024 x 1024 x 1024 | 375 (417), -10% | 374 (418), -11% |
+| 4096 x 4096 x 4096 | 21092 (21172), -0.4% | 21086 (21014), +0.3% |
+| `Linear` forward, 64 x 784 to 128 | 20.3 (25.1), -19% | 17.7 (21.4), -17% |
+| its weight gradient | 12.2 (11.9), +2.5% | 11.5 (11.4), +0.9% |
+| its input gradient | 14.0 (22.0), -36% | 13.5 (18.9), -29% |
+| `Linear` forward, 256 x 784 to 128 | 34.2 (39.8), -14% | 32.5 (32.6), -0.3% |
+| its weight gradient | 23.7 (24.6), -3.7% | 22.6 (23.8), -5.0% |
+| its input gradient | 23.5 (28.0), -16% | 22.5 (27.4), -18% |
+| `Linear` forward, 256 x 128 to 10 | 12.7 (15.2), -16% | 12.5 (14.7), -15% |
+| its weight gradient | 14.6 (40.5), -64% | 12.7 (29.9), -58% |
+| its input gradient | 7.9 (17.0), -54% | 7.6 (16.3), -53% |
+| `Linear` forward, 64 x 128 to 10 | 12.6 (14.9), -15% | 12.4 (15.0), -17% |
+| its weight gradient | 9.3 (19.2), -52% | 9.4 (19.7), -52% |
+| its input gradient | 7.8 (13.7), -43% | 7.6 (14.0), -46% |
+| `Linear` forward, 64 x 3136 to 128 | 36.5 (46.5), -22% | 34.2 (47.2), -28% |
+| its weight gradient | 19.8 (20.0), -1.0% | 19.3 (20.3), -4.9% |
+| its input gradient | 23.8 (28.3), -16% | 23.2 (28.3), -18% |
+| `Linear` forward, 256 x 3136 to 128 | 76.7 (100.8), -24% | 74.4 (99.9), -26% |
+| its weight gradient | 50.5 (53.0), -4.7% | 50.5 (52.9), -4.5% |
+| its input gradient | 53.1 (52.7), +0.8% | 52.9 (52.5), +0.8% |
+| `Linear` forward, 256 x 4096 to 4096 | 1660 (2300), -28% | 1705 (2271), -25% |
+| its weight gradient | 1431 (1391), +2.8% | 1429 (1393), +2.6% |
+| 16 x 144 times 144 x 50176 | 197 (190), +3.7% | 177 (191), -7.8% |
+| 64 x 65536 times 65536 x 64 | 234 (238), -1.3% | 184 (244), -25% |
 
 | Convolution (3 x 3, padding 1) | Pass | Cold | Warm |
 | ------------------------------ | ---- | ---: | ---: |
@@ -346,3 +455,5 @@ to move the 4096 product by up to 7%.
 | Each element's address computed before each copy, for convolutions | Slower than staging the tiles in registers; replaced by `PIPELINED` operands. |
 | Two to eight lanes per element in the split-K sum | As fast as one lane. |
 | The direct weight-gradient kernel reading the output gradient straight from global memory | Each lane read its own channel's plane: 29% hits in L1, 25 to 35% slower than the GEMM. Staging the rows in shared memory made it 20 to 32% faster than the GEMM. |
+| A cost model for the tile and split, fitted to the sweep (block waves, occupancy, chunk length, partial sums) | Its best fit still picked tiles up to 3.4 times slower than the best on some shapes. Rules by tile count and chunk length came within 6%. |
+| 64 x 64 tiles with K = 65536 split 64 times | 285,000 cycles, against 228,000 for the 256-thread 64 x 64 tile split 36 times. |

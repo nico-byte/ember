@@ -1,0 +1,266 @@
+"""Training on the GPU: every tape operation against the CPU, whole training
+steps against the CPU, and captured steps against the same steps run
+eagerly on the GPU."""
+
+import std.random as random
+
+from ember import Device, Tensor, gpu_count
+import ember.autograd as ag
+from ember.autograd import Tape, Value
+from ember.nn import Conv2d, Linear, ParamRef
+from ember.optim import SGD, Adam
+from ember.tensor import capture
+from test.utils.test_results import TensorTestResults
+
+comptime F32 = DType.float32
+
+
+def _rand(shape: List[Int], seed: Int) raises -> Tensor[F32]:
+    random.seed(seed)
+    var t = Tensor[F32](shape)
+    t.rand()
+    for i in range(t.size):
+        t.store(i, t.load(i) * 2 - 1)
+    return t^
+
+
+def _max_diff(a: Tensor[F32], b: Tensor[F32]) raises -> Float64:
+    var ac = a.cpu()
+    var bc = b.cpu()
+    if ac.layout.shape != bc.layout.shape:
+        return 1e300
+    var worst = 0.0
+    for i in range(ac.size):
+        var scale = max(1.0, abs(Float64(ac.load(i))))
+        worst = max(
+            worst, abs(Float64(ac.load(i)) - Float64(bc.load(i))) / scale
+        )
+    return worst
+
+
+def _same(
+    mut results: TensorTestResults,
+    a: Tensor[F32],
+    b: Tensor[F32],
+    name: String,
+    tol: Float64 = 1e-5,
+) raises:
+    var d = _max_diff(a, b)
+    results.assert_close(Float64(Int(d <= tol)), 1, name + " (" + String(d) + ")")
+
+
+# ===----------------------------------------------------------------------=== #
+# One operation at a time
+# ===----------------------------------------------------------------------=== #
+
+
+def _grads(
+    device: Device, op: Int
+) raises -> Tuple[Tensor[F32], Tensor[F32], Tensor[F32]]:
+    """The loss of operation `op` on fixed inputs, and the gradients of its
+    two inputs, computed on `device`."""
+    var tape = Tape[F32]()
+    var a = tape.leaf(_rand([6, 5], 1).to(device), name="a")
+    var b = tape.leaf(_rand([6, 5], 2).to(device), name="b")
+    var row = tape.leaf(_rand([5], 3).to(device), name="row")
+    var loss: Value
+    if op == 0:
+        loss = ag.sum(tape, ag.mul(tape, ag.add(tape, a, b), b))
+    elif op == 1:
+        loss = ag.mean(tape, ag.sigmoid(tape, ag.add(tape, a, row)))
+    elif op == 2:
+        loss = ag.mse(tape, ag.tanh(tape, a), b)
+    elif op == 3:
+        var h = ag.relu(tape, ag.reshape(tape, a, [3, 10]))
+        loss = ag.sum(tape, ag.mul(tape, h, ag.reshape(tape, b, [3, 10])))
+    else:
+        var w = tape.leaf(_rand([4, 5], 4).to(device), name="w")
+        var bias = tape.leaf(_rand([4], 5).to(device), name="bias")
+        var logits = ag.linear(tape, a, w, bias)
+        loss = ag.cross_entropy(tape, logits, [0, 3, 1, 2, 3, 0])
+        tape.backward(loss)
+        return (tape[loss].cpu(), tape.grad(a).cpu(), tape.grad(w).cpu())
+    tape.backward(loss)
+    var gb = tape.grad(b).cpu() if op != 1 else tape.grad(row).cpu()
+    return (tape[loss].cpu(), tape.grad(a).cpu(), gb^)
+
+
+def check_tape_ops(mut results: TensorTestResults) raises:
+    print("\nTest: tape operations on the GPU")
+    var names = ["add mul sum", "row add sigmoid mean", "tanh mse", "reshape relu", "linear cross_entropy"]
+    for op in range(5):
+        var cpu = _grads(Device.cpu(), op)
+        var gpu = _grads(Device.gpu(), op)
+        _same(results, cpu[0], gpu[0], names[op] + ": loss")
+        _same(results, cpu[1], gpu[1], names[op] + ": first gradient")
+        _same(results, cpu[2], gpu[2], names[op] + ": second gradient")
+
+
+# ===----------------------------------------------------------------------=== #
+# Whole steps
+# ===----------------------------------------------------------------------=== #
+
+
+struct Net(Movable):
+    """conv -> relu_ -> pool -> linear -> relu -> linear, on 8 x 8 images."""
+
+    var conv: Conv2d[F32]
+    var fc1: Linear[F32]
+    var fc2: Linear[F32]
+
+    def __init__(out self, device: Device):
+        random.seed(11)
+        self.conv = Conv2d[F32](2, 6, 3, padding=1, device=device)
+        self.fc1 = Linear[F32](6 * 4 * 4, 20, device=device)
+        self.fc2 = Linear[F32](20, 5, device=device)
+
+    def __call__(self, mut tape: Tape[F32], x: Value) raises -> Value:
+        var h = ag.max_pool2d(tape, ag.relu_(tape, self.conv(tape, x)), 2)
+        h = ag.reshape(tape, h, [tape[h].layout.shape[0], 6 * 4 * 4])
+        return self.fc2(tape, ag.relu(tape, self.fc1(tape, h)))
+
+    def parameters(self) -> List[ParamRef[F32]]:
+        var p = self.conv.parameters()
+        p.extend(self.fc1.parameters())
+        p.extend(self.fc2.parameters())
+        return p^
+
+
+comptime BATCH = 12
+comptime STEPS = 3
+
+
+def _batch(step: Int) raises -> Tuple[Tensor[F32], List[Int]]:
+    var x = _rand([BATCH, 2, 8, 8], 100 + step)
+    var labels = List[Int]()
+    for i in range(BATCH):
+        labels.append((i * 3 + step) % 5)
+    return x^, labels^
+
+
+def _eager_steps(device: Device, adam: Bool) raises -> Tuple[List[Float64], Tensor[F32]]:
+    """The losses of STEPS steps from the same start, and the final weight
+    of the first linear layer."""
+    var net = Net(device)
+    var sgd = SGD[F32](net.parameters(), lr=0.1)
+    var opt = Adam[F32](net.parameters(), lr=0.01)
+    var tape = Tape[F32]()
+    var losses = List[Float64]()
+    for s in range(STEPS):
+        var b = _batch(s)
+        if adam:
+            opt.zero_grad()
+        else:
+            sgd.zero_grad()
+        var loss = ag.cross_entropy(tape, net(tape, tape.input(b[0].to(device))), b[1])
+        tape.backward(loss)
+        if adam:
+            opt.step()
+        else:
+            sgd.step()
+        losses.append(Float64(tape[loss].cpu().item()))
+        tape.reset()
+    return losses^, net.fc1.weight.value.cpu()
+
+
+def _captured_steps(adam: Bool) raises -> Tuple[List[Float64], Tensor[F32]]:
+    """The same steps as `_eager_steps` on the GPU, recorded once and
+    replayed, with new inputs copied in before each replay."""
+    var gpu = Device.gpu()
+    var net = Net(gpu)
+    var sgd = SGD[F32](net.parameters(), lr=0.1)
+    var opt = Adam[F32](net.parameters(), lr=0.01)
+    var tape = Tape[F32]()
+    var x = Tensor[F32].zeros([BATCH, 2, 8, 8], gpu)
+    var labels = Tensor[DType.int32].zeros([BATCH], gpu)
+    var loss = Tensor[F32].zeros(List[Int](), gpu)
+
+    def step() raises {
+        mut tape, mut sgd, mut opt, imm net, imm x, imm labels, imm loss, imm adam
+    }:
+        if adam:
+            opt.zero_grad()
+        else:
+            sgd.zero_grad()
+        var l = ag.cross_entropy(tape, net(tape, tape.input(x.view())), labels)
+        tape.backward(l)
+        if adam:
+            opt.step()
+        else:
+            sgd.step()
+        var out = loss.view()
+        out.copy_from(tape[l])
+        tape.reset()
+
+    var graph = capture(gpu, step)
+    var losses = List[Float64]()
+    for s in range(STEPS):
+        var b = _batch(s)
+        x.copy_from(b[0])
+        var host = Tensor[DType.int32]([BATCH])
+        for i in range(BATCH):
+            host.store(i, Int32(b[1][i]))
+        labels.copy_from(host)
+        graph.replay()
+        losses.append(Float64(loss.cpu().item()))
+    return losses^, net.fc1.weight.value.cpu()
+
+
+def check_training_steps(mut results: TensorTestResults) raises:
+    print("\nTest: training steps on the GPU, eager and captured")
+    for adam in [False, True]:
+        var name = String("Adam") if adam else String("SGD")
+        var cpu = _eager_steps(Device.cpu(), adam)
+        var gpu = _eager_steps(Device.gpu(), adam)
+        var captured = _captured_steps(adam)
+        for s in range(STEPS):
+            results.assert_close(
+                gpu[0][s], cpu[0][s], name + " step " + String(s) + ": GPU loss", 1e-5
+            )
+            results.assert_close(
+                captured[0][s],
+                gpu[0][s],
+                name + " step " + String(s) + ": replayed loss",
+                1e-6,
+            )
+        _same(results, cpu[1], gpu[1], name + ": weights after the steps")
+        _same(results, gpu[1], captured[1], name + ": weights after replays", 1e-7)
+
+
+def check_capture_errors(mut results: TensorTestResults) raises:
+    print("\nTest: what a captured step may not do")
+    var gpu = Device.gpu()
+    var t = Tensor[F32].zeros([4], gpu)
+
+    def reads_host() raises {imm t}:
+        _ = t.cpu()
+
+    var raised = False
+    try:
+        _ = capture(gpu, reads_host)
+    except:
+        raised = True
+    results.assert_close(Float64(Int(raised)), 1, "a copy to the host raises")
+    # The context records nothing after a failed capture: this runs eagerly.
+    var u = t + t
+    results.assert_close(Float64(u.cpu().load(0)), 0, "eager work after it")
+    var cpu_raised = False
+    try:
+        _ = capture(Device.cpu(), reads_host)
+    except:
+        cpu_raised = True
+    results.assert_close(Float64(Int(cpu_raised)), 1, "capture on the CPU raises")
+
+
+def training_gpu_test() raises:
+    var results = TensorTestResults()
+    if gpu_count() == 0:
+        print("No GPU: skipping the GPU training tests")
+        results.print_summary()
+        return
+    check_tape_ops(results)
+    check_training_steps(results)
+    check_capture_errors(results)
+    results.print_summary()
+    if results.failed > 0:
+        raise Error(String(results.failed) + " GPU training checks failed")

@@ -128,7 +128,10 @@ The steps:
    most 1.1% longer than cuDNN, most of them 20 to 55% less;
    [How the GPU kernels work](performance/gpu-kernels.md#matrix-product) has the numbers.
    Tensor-core kernels (TF32, BF16) are not written yet.
-5. **Step capture**, after the operations work.
+5. **Step capture**: done. Every operation of a training step runs on the GPU, including the
+   loss and the optimizers, and `capture` records a step as a CUDA graph to replay. Captured
+   steps of the MNIST MLP and CNN run as fast as PyTorch's CUDA graphs or up to a quarter faster;
+   [Step capture](performance/gpu-kernels.md#step-capture) has the numbers.
 
 Limits of the series for Ember:
 
@@ -155,9 +158,13 @@ Limits of the series for Ember:
 - Elementwise operators do not broadcast and do not check shapes.
 - `copy()`, `reshape()` and the elementwise operators do not support strided views.
 - Only stride-1 convolutions that keep the image size use the fast im2col.
-- On the GPU, the elementwise operations, `sum`, `sum_rows`, max pooling, `matmul` and
-  `conv2d` run; the others stop the process with a message. Only float types were tested,
-  and the fast matrix and convolution kernels need 4-byte elements (float32): other types
-  use the slower kernel that stages tiles in registers.
+- On the GPU, the elementwise operations, `sum`, `sum_rows`, max pooling, `matmul`,
+  `conv2d`, every operation of the tape, `cross_entropy`, SGD and Adam run; the others, such
+  as `gather_rows`, stop the process with a message. Only float types were tested, and the
+  fast matrix and convolution kernels need 4-byte elements (float32): other types use the
+  slower kernel that stages tiles in registers.
+- A captured step fixes what its host code decided at the capture: the shapes, the learning
+  rate, and which parameters get a gradient. A different batch size needs its own capture.
+- The Python API does not move models to the GPU or capture steps yet.
 - `ember.ops.sum` of a large tensor on the CPU is a single-threaded Float64 loop (7 ms for
   16.8 million elements).

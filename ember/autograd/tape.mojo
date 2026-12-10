@@ -10,7 +10,7 @@ from std.sys import size_of
 
 from ember.kernels.cpu.elementwise import add, binary, binary_inplace
 from ember.nn.param import ParamRef
-from ember.tensor import Tensor, TensorLayout
+from ember.tensor import Device, Tensor, TensorLayout
 
 
 comptime BackwardFn[dtype: DType] = def(
@@ -144,6 +144,7 @@ struct Tape[dtype: DType](Sized):
 
     var _values: List[Tensor[Self.dtype]]
     var _shapes: List[List[Int]]
+    var _devices: List[Device]
     var _grads: List[Tensor[Self.dtype]]
     var _has_grad: List[Bool]
     var _got_grad: List[Bool]
@@ -164,6 +165,7 @@ struct Tape[dtype: DType](Sized):
         """Create an empty tape."""
         self._values = List[Tensor[Self.dtype]]()
         self._shapes = List[List[Int]]()
+        self._devices = List[Device]()
         self._grads = List[Tensor[Self.dtype]]()
         self._has_grad = List[Bool]()
         self._got_grad = List[Bool]()
@@ -188,6 +190,7 @@ struct Tape[dtype: DType](Sized):
     ) -> Value:
         self._hold(tensor.size)
         self._shapes.append(tensor.layout.shape.copy())
+        self._devices.append(tensor.device())
         self._values.append(tensor^)
         self._grads.append(Tensor[Self.dtype](TensorLayout([0])))
         self._has_grad.append(False)
@@ -269,7 +272,7 @@ struct Tape[dtype: DType](Sized):
             The handle of the value.
         """
         for i in range(len(self._params)):
-            if self._params[i].unsafe_ptr() == p.unsafe_ptr():
+            if self._params[i].same_as(p):
                 for v in range(len(self._param_of)):
                     if self._param_of[v] == i:
                         return Value(v)
@@ -277,6 +280,7 @@ struct Tape[dtype: DType](Sized):
         self._shapes.append(
             self._values[len(self._values) - 1].layout.shape.copy()
         )
+        self._devices.append(self._values[len(self._values) - 1].device())
         self._grads.append(p.grad_tensor())
         self._has_grad.append(p.has_grad())
         self._got_grad.append(False)
@@ -427,7 +431,7 @@ struct Tape[dtype: DType](Sized):
             if self._grads[v.id].size != self._elements(v.id):
                 self._held -= self._grads[v.id].size
                 self._grads[v.id] = Tensor[Self.dtype].uninitialized(
-                    self._shapes[v.id]
+                    self._shapes[v.id], self._devices[v.id]
                 )
                 self._hold(self._grads[v.id].size)
         ref buf = self._grads[v.id]
@@ -572,25 +576,14 @@ struct Tape[dtype: DType](Sized):
         if self._has_grad[v.id] and (
             self._param_of[v.id] >= 0 or dst._is_sole_owner()
         ):
-            binary_inplace[add[Self.dtype, ...]](
-                dst.unsafe_ptr(), grad.unsafe_ptr(), dst.size
-            )
+            dst.add_(grad)
         elif self._has_grad[v.id]:
             # The gradient shares memory with another tensor, e.g. a
             # `reshape` view of another value's gradient: do not change it.
-            var total = Tensor[Self.dtype].uninitialized(self._shapes[v.id])
-            binary[add[Self.dtype, ...]](
-                total.unsafe_ptr(),
-                dst.unsafe_ptr(),
-                grad.unsafe_ptr(),
-                total.size,
-            )
-            self._grads[v.id] = total^
+            self._grads[v.id] = dst + grad
         else:
             # A parameter's buffer is shared with its layer: copy into it.
-            unsafe_memcpy(
-                dest=dst.unsafe_ptr(), src=grad.unsafe_ptr(), count=dst.size
-            )
+            dst.copy_from(grad)
         self.set_has_grad(v)
 
     def backward(mut self, loss: Value) raises:
@@ -608,9 +601,11 @@ struct Tape[dtype: DType](Sized):
                 "Tape.backward: the loss must have one element, not ",
                 self._values[loss.id].size,
             )
-        self.backward(
-            loss, Tensor[Self.dtype](self._values[loss.id].layout.shape, 1)
+        var seed = Tensor[Self.dtype].uninitialized(
+            self._values[loss.id].layout.shape, self._devices[loss.id]
         )
+        seed.fill(1)
+        self.backward(loss, seed^)
 
     def backward(mut self, output: Value, var seed: Tensor[Self.dtype]) raises:
         """Run the backward pass from an output with a given gradient.
@@ -667,6 +662,7 @@ struct Tape[dtype: DType](Sized):
         """Remove all values, gradients and nodes, for the next step."""
         self._values.clear()
         self._shapes.clear()
+        self._devices.clear()
         self._grads.clear()
         self._has_grad.clear()
         self._got_grad.clear()

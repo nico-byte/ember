@@ -2,6 +2,7 @@
 
 from std.algorithm import vectorize
 from std.math import sqrt
+from std.os import abort
 import std.random as random
 from std.sys import simd_width_of
 
@@ -10,7 +11,8 @@ from ember.autograd.tape import Tape, Value
 from ember.nn.module import Module
 from ember.nn.param import Parameter, ParamRef
 from ember.ops.matmul import matmul_nt
-from ember.tensor import Tensor
+from ember.ops.scale import add_rows_
+from ember.tensor import Device, Tensor
 
 
 struct Linear[dtype_: DType](Module, Writable):
@@ -54,6 +56,7 @@ struct Linear[dtype_: DType](Module, Writable):
         bias: Bool = True,
         *,
         name: String = "",
+        device: Device = Device.cpu(),
     ):
         """Create a layer with Xavier-uniform weights and a zero bias.
 
@@ -63,6 +66,8 @@ struct Linear[dtype_: DType](Module, Writable):
             bias: If True, the layer adds a learned bias.
             name: The name in summaries and graphs. The parameters show as
                 `<name>.weight` and `<name>.bias`.
+            device: Where the parameters are. The weights are drawn on the
+                CPU, from the same random numbers, and copied there.
         """
         self.in_features = in_features
         self.out_features = out_features
@@ -73,8 +78,8 @@ struct Linear[dtype_: DType](Module, Writable):
         var bound = sqrt(6.0 / Float64(in_features + out_features))
         var weight = Tensor[Self.dtype](out_features, in_features)
         random.rand(weight.unsafe_ptr(), weight.size, min=-bound, max=bound)
-        self.weight = Parameter(weight^)
-        self.bias = Parameter(Tensor[Self.dtype](1, out_features))
+        self.weight = Parameter(_on(weight^, device))
+        self.bias = Parameter(_on(Tensor[Self.dtype](1, out_features), device))
 
     def __call__(self, mut tape: Tape[Self.dtype], x: Value) raises -> Value:
         """Apply the layer on a tape: [batch, in] -> [batch, out].
@@ -109,7 +114,9 @@ struct Linear[dtype_: DType](Module, Writable):
             An error if the input shape does not match the weight.
         """
         var output = matmul_nt(input, self.weight.value)
-        if self.has_bias:
+        if self.has_bias and output.device().is_gpu():
+            add_rows_(output, self.bias.value)
+        elif self.has_bias:
             var cols = self.out_features
             var bias = self.bias.value.unsafe_ptr()
             for i in range(output.layout.shape[0]):
@@ -144,3 +151,13 @@ struct Linear[dtype_: DType](Module, Writable):
             writer: The destination.
         """
         writer.write("Linear(", self.in_features, ", ", self.out_features, ")")
+
+
+def _on[dtype: DType](var tensor: Tensor[dtype], device: Device) -> Tensor[dtype]:
+    """`tensor` moved to `device`, for a layer's new parameters."""
+    if device.is_cpu():
+        return tensor^
+    try:
+        return tensor.to(device)
+    except e:
+        abort(String("cannot create a parameter on ", device, ": ", e))

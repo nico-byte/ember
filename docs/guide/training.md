@@ -83,6 +83,48 @@ the memory of the parameters.
     The batch is an `input`, not a `leaf`. Thus no operation calculates its gradient: the
     first layer skips the matmul for dx without a special case.
 
+## On the GPU
+
+Create the layers on the GPU and move each batch there. Everything else stays the same:
+[`docs/snippets/training_gpu.mojo`](https://github.com/nico-byte/ember/blob/master/docs/snippets/training_gpu.mojo)
+trains the MLP above on the GPU.
+
+```mojo
+--8<-- "docs/snippets/training_gpu.mojo:model"
+```
+
+The weights are drawn on the CPU and copied, so a model starts from the same weights on both
+devices. On the GPU, `cross_entropy` takes the labels as an `int32` tensor on the same device;
+a `List[Int]` works too, but is copied to the GPU at each step.
+
+```mojo
+--8<-- "docs/snippets/training_gpu.mojo:eager"
+```
+
+### Capturing the step
+
+Each operation launches one or more GPU kernels, and each launch costs the CPU a few
+microseconds. For a small model those launches take longer than the kernels. `capture` runs the
+host code of a step once and records its GPU work without running it; each `replay()` then
+runs all of it with one call:
+
+```mojo
+--8<-- "docs/snippets/training_gpu.mojo:capture"
+```
+
+A replay repeats the GPU work of the recorded step, on the same memory. Not the host code:
+
+- Inputs and outputs are tensors created before the capture. Fill the inputs with
+  `copy_from` before each replay, and copy the loss into an output inside the step.
+- Shapes, the learning rate and the set of parameters with gradients are fixed at the
+  capture. Capture again to change them.
+- The step cannot copy to or from the host: `to()`, `cpu()` and `item()` raise an error while
+  it records.
+
+On the MNIST MLP, a captured step takes 0.06 to 0.09 ms, against 0.17 ms eager and 0.08 to
+0.12 ms for PyTorch with a CUDA graph. [Step capture](../performance/gpu-kernels.md#step-capture)
+has the numbers and how it works.
+
 ## The training loop
 
 The MNIST example keeps the images as bytes and calls `train_step` for each batch. For each
