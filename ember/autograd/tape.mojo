@@ -156,6 +156,7 @@ struct Tape[dtype: DType](Sized):
     var nodes: List[Node[Self.dtype]]
     """The recorded operations, in the order they ran."""
     var _backward_done: Bool
+    var _node: Int
     var _held: Int
     var _peak: Int
 
@@ -174,6 +175,7 @@ struct Tape[dtype: DType](Sized):
         self._retained = List[Bool]()
         self.nodes = List[Node[Self.dtype]]()
         self._backward_done = False
+        self._node = -1
         self._held = 0
         self._peak = 0
 
@@ -361,6 +363,43 @@ struct Tape[dtype: DType](Sized):
             raise Error("Tape.grad: ", v, " has no gradient")
         return self._grads[v.id]
 
+    def take_grad(mut self, v: Value) raises -> Tensor[Self.dtype]:
+        """The gradient of a node's output, for its backward function to
+        overwrite.
+
+        The backward pass frees this gradient after the node. If nothing else
+        shares its memory, the result is the gradient itself, without a
+        copy: an elementwise backward function can write its result there
+        and pass it to `accumulate`. Else the result is a copy. After this
+        call, `grad(v)` raises an error.
+
+        Args:
+            v: The output of the node whose backward function runs.
+
+        Returns:
+            A contiguous tensor with the gradient, that no other tensor uses.
+
+        Raises:
+            An error if `v` has no gradient or is not the output of the node
+            whose backward function runs.
+        """
+        if self._node < 0 or self.nodes[self._node].output != v:
+            raise Error(
+                "Tape.take_grad: ",
+                self.name(v),
+                " is not the output of the running node",
+            )
+        if not self._has_grad[v.id]:
+            raise Error("Tape.take_grad: ", v, " has no gradient")
+        ref g = self._grads[v.id]
+        if not (self._freeable(v) and g._is_sole_owner() and g.is_contiguous()):
+            return g.copy()
+        var taken = Tensor[Self.dtype](TensorLayout([0]))
+        swap(taken, self._grads[v.id])
+        self._held -= taken.size
+        self._has_grad[v.id] = False
+        return taken^
+
     def grad_buffer(mut self, v: Value) raises -> Tensor[Self.dtype]:
         """The memory for the gradient of a value, for a backward function.
 
@@ -530,10 +569,23 @@ struct Tape[dtype: DType](Sized):
             self._got_grad[v.id] = True
             return
         ref dst = self._grads[v.id]
-        if self._has_grad[v.id]:
+        if self._has_grad[v.id] and (
+            self._param_of[v.id] >= 0 or dst._is_sole_owner()
+        ):
             binary_inplace[add[Self.dtype, ...]](
                 dst.unsafe_ptr(), grad.unsafe_ptr(), dst.size
             )
+        elif self._has_grad[v.id]:
+            # The gradient shares memory with another tensor, e.g. a
+            # `reshape` view of another value's gradient: do not change it.
+            var total = Tensor[Self.dtype].uninitialized(self._shapes[v.id])
+            binary[add[Self.dtype, ...]](
+                total.unsafe_ptr(),
+                dst.unsafe_ptr(),
+                grad.unsafe_ptr(),
+                total.size,
+            )
+            self._grads[v.id] = total^
         else:
             # A parameter's buffer is shared with its layer: copy into it.
             unsafe_memcpy(
@@ -598,7 +650,9 @@ struct Tape[dtype: DType](Sized):
             var y = self.nodes[i].output
             if self._has_grad[y.id]:
                 var f = self.nodes[i].backward
+                self._node = i
                 f(self, i)
+                self._node = -1
             if self._freeable(y):
                 self._free_grad(y)
             var keeps = self.nodes[i].keeps.copy()
@@ -624,6 +678,7 @@ struct Tape[dtype: DType](Sized):
         self._retained.clear()
         self.nodes.clear()
         self._backward_done = False
+        self._node = -1
         self._held = 0
         self._peak = 0
 

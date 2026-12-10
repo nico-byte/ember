@@ -133,6 +133,32 @@ def binary_inplace[
 
 
 @always_inline
+def binary_inplace_right[
+    dtype: DType, //, f: BinaryFn[dtype]
+](dst: MutPointer[Scalar[dtype], _], a: Pointer[Scalar[dtype], _], size: Int):
+    """Write dst[i] = f(a[i], dst[i]) for `size` contiguous elements.
+
+    The form of `binary_inplace` whose second input is the output.
+
+    Parameters:
+        dtype: The element type.
+        f: The function.
+
+    Args:
+        dst: The second input and the output.
+        a: The first input.
+        size: The number of elements.
+    """
+
+    def body[w: Int](i: Int) {imm dst, imm a}:
+        dst.unsafe_store(
+            i, f[w](a.unsafe_load[width=w](i), dst.unsafe_load[width=w](i))
+        )
+
+    parallel_vectorize[simd_width_of[dtype]()](size, body)
+
+
+@always_inline
 def binary_scalar[
     dtype: DType, //, f: BinaryFn[dtype]
 ](

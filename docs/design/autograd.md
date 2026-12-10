@@ -178,9 +178,17 @@ hold one tensor instead of two. It frees `x`, and it raises an error if `x` is a
 leaf, a parameter, retained, not contiguous, or kept by a recorded backward function: then
 overwriting it would change a value that the backward pass reads.
 
+The backward pass also reuses gradient memory. The gradient of a node's output is freed after
+the node, so an elementwise backward function (ReLU, sigmoid, tanh, add, reshape) takes it with
+`tape.take_grad(y)`, writes its result there and passes it on. `take_grad` gives a copy instead
+if the output is retained or another tensor shares the memory. For the same reason,
+`accumulate` adds into a gradient in place only if no other tensor shares its memory.
+
 Thus a backward function must read only the values that it keeps. For the SD19 CNN at batch
-128, the tape held 1.09 GB at the end of the backward pass before this change: 545 MB of
-values and 545 MB of gradients. Now the peak is 545 MB, at the end of the forward pass.
+128, the tape held 1.09 GB at the end of the backward pass before freeing: 545 MB of values
+and 545 MB of gradients. With freeing, `relu_` and gradient reuse, the peak is 335 MB. It is
+in the backward pass of the last pooling layer, whose input gradient is four times the size
+of its output gradient.
 
 ### Backward rules for the first operations
 

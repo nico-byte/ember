@@ -86,4 +86,4 @@ def _add_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
                 dy.layout.shape[1],
             )
             tape.accumulate(b, db^)
-    tape.accumulate(a, tape.grad(y).copy())
+    tape.accumulate(a, tape.take_grad(y))

@@ -647,6 +647,52 @@ def check_relu_inplace(mut results: TensorTestResults) raises:
     results.assert_close(Float64(refused), 4, "refused uses")
 
 
+def check_grad_reuse(mut results: TensorTestResults) raises:
+    """Backward functions reuse gradient memory but never change a gradient
+    that another tensor still shares."""
+    print("\nTest: gradient memory reuse")
+    # A retained value's gradient stays right when its input's gradient is a
+    # view of it and then gets a second gradient added.
+    var tape = Tape[F32]()
+    var x = tape.leaf(Tensor[F32]([2, 3], 1.0), name="x")
+    var w = tape.leaf(Tensor[F32]([4, 6], 0.5), name="w")
+    var flat = reshape(tape, x, [1, 6])
+    var y = linear(tape, flat, w)
+    var other = reshape(tape, y, [2, 2])
+    # Recorded last, so its backward runs first: a view of its gradient
+    # would become the gradient of y, and other's gradient would add to it.
+    var z = reshape(tape, y, [2, 2])
+    tape.retain(z)
+    var both = add(tape, other, z)
+    var loss = sum(tape, both)
+    tape.backward(loss)
+    results.assert_close(Float64(tape.grad(z).load(3)), 1, "retained grad kept")
+    # d loss / d x = 2 * sum over rows of w = 2 * 4 * 0.5 = 4.
+    results.assert_close(Float64(tape.grad(x).load(5)), 4, "leaf grad")
+
+    # ReLU's backward writes into the gradient it got: the peak is the
+    # values plus one gradient, not two.
+    tape.reset()
+    var a = tape.leaf(Tensor[F32]([1000], 1.0), name="a")
+    var h = relu(tape, add(tape, a, a))
+    var s = sum(tape, relu(tape, h))
+    var forward = tape.peak_bytes()
+    tape.backward(s)
+    # A new gradient for h would add 4000 bytes at relu's backward.
+    results.assert_close(
+        Float64(tape.peak_bytes() < forward + 4000), 1, "in-place grads"
+    )
+    results.assert_close(Float64(tape.grad(a).load(7)), 2, "grad through relu")
+
+    # take_grad refuses a value that is not the running node's output.
+    var refused = False
+    try:
+        _ = tape.take_grad(a)
+    except:
+        refused = True
+    results.assert_close(Float64(refused), 1, "take_grad outside backward")
+
+
 def check_freeing(mut results: TensorTestResults) raises:
     """The backward pass frees what it no longer needs and keeps the rest."""
     print("\nTest: backward frees values and gradients")
@@ -707,6 +753,7 @@ def autograd_ops_test() raises:
     check_conv_ops(results)
     check_freeing(results)
     check_relu_inplace(results)
+    check_grad_reuse(results)
     check_mlp(results)
     check_shape_errors(results)
     results.print_summary()

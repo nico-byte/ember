@@ -2,8 +2,8 @@
 
 from ember.autograd.tape import Tape, Value
 from ember.kernels.cpu import activation
-from ember.kernels.cpu.elementwise import unary_inplace
-from ember.ops.activation import relu as relu_eager, relu_backward
+from ember.kernels.cpu.elementwise import binary_inplace_right, unary_inplace
+from ember.ops.activation import relu as relu_eager
 
 
 def relu[dtype: DType, //](mut tape: Tape[dtype], x: Value) raises -> Value:
@@ -79,4 +79,8 @@ def relu_[dtype: DType, //](mut tape: Tape[dtype], x: Value) raises -> Value:
 def _relu_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
     var x = tape.nodes[i].inputs[0]
     var y = tape.nodes[i].output
-    tape.accumulate(x, relu_backward(tape[y], tape.grad(y)))
+    var dx = tape.take_grad(y)
+    binary_inplace_right[activation.relu_grad[dtype, ...]](
+        dx.unsafe_ptr(), tape[y].unsafe_ptr(), dx.size
+    )
+    tape.accumulate(x, dx^)

@@ -355,6 +355,17 @@ struct Tensor[dtype: DType](Copyable):
             _buffer=self._buffer.copy(),
         )
 
+    def _is_sole_owner(self) -> Bool:
+        """Whether Ember owns this memory and no other tensor shares it.
+
+        Returns:
+            True if writing to the memory changes no other tensor.
+        """
+        if not self._buffer:
+            return False
+        ref buffer = self._buffer.value()
+        return buffer.count() == 1 and buffer[].owned
+
     def is_contiguous(self) -> Bool:
         """Whether the elements are row-major with no gaps.
 

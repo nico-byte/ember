@@ -35,7 +35,5 @@ def reshape[
 def _reshape_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
     var x = tape.nodes[i].inputs[0]
     var y = tape.nodes[i].output
-    ref dy = tape.grad(y)
-    var shape = tape.shape(x).copy()
-    var dx = dy.view(shape) if dy.is_contiguous() else dy.reshape(shape)
-    tape.accumulate(x, dx^)
+    var dy = tape.take_grad(y)
+    tape.accumulate(x, dy.view(tape.shape(x).copy()))

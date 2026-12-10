@@ -2,9 +2,8 @@
 
 from ember.autograd.tape import Tape, Value
 from ember.kernels.cpu import activation
-from ember.kernels.cpu.elementwise import binary
+from ember.kernels.cpu.elementwise import binary_inplace_right
 from ember.ops.activation import tanh as tanh_eager
-from ember.tensor import Tensor
 
 
 def tanh[dtype: DType, //](mut tape: Tape[dtype], x: Value) raises -> Value:
@@ -35,11 +34,8 @@ def tanh[dtype: DType, //](mut tape: Tape[dtype], x: Value) raises -> Value:
 def _tanh_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
     var x = tape.nodes[i].inputs[0]
     var y = tape.nodes[i].output
-    var dx = Tensor[dtype].uninitialized(tape[y].layout.shape)
-    binary[activation.tanh_grad[dtype, ...]](
-        dx.unsafe_ptr(),
-        tape[y].unsafe_ptr(),
-        tape.grad(y).unsafe_ptr(),
-        dx.size,
+    var dx = tape.take_grad(y)
+    binary_inplace_right[activation.tanh_grad[dtype, ...]](
+        dx.unsafe_ptr(), tape[y].unsafe_ptr(), dx.size
     )
     tape.accumulate(x, dx^)
