@@ -21,7 +21,7 @@ of the test.
 - **`nn.Linear`, `nn.Module`**: layers and models whose parameters the tape trains.
 - **`optim.SGD`, `optim.Adam`**: optimizers that update the parameters of the layers.
 
-The [autograd design](design/autograd.md) describes how the tape works, and the
+The [autograd design](autograd/design.md) describes how the tape works, and the
 [training guide](guide/training.md) shows a complete training step.
 
 ## Headline numbers

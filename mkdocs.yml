@@ -82,9 +82,10 @@ nav:
       - How the matmul works: performance/matmul-design.md
       - Benchmarks: performance/benchmarks.md
       - Tuning: performance/tuning.md
-  - Design:
-      - Autograd: design/autograd.md
-      - Roadmap: design/roadmap.md
+  - Autograd:
+      - How it works: autograd/design.md
+      - How it was built: autograd/stages.md
+  - Roadmap: roadmap.md
   - API reference:
       - reference/index.md
       - ember.tensor: reference/tensor.md

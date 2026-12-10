@@ -1,7 +1,8 @@
-# Roadmap
+# How autograd was built
 
-Ember added automatic differentiation in six stages, as the [autograd design](autograd.md)
-describes. All six are complete. This page lists the stages and what each one showed.
+Ember added automatic differentiation in six stages, as the [autograd design](design.md)
+describes. All six are complete. This page lists the stages and what each one showed. The
+[roadmap](../roadmap.md) gives the work after them and what comes next.
 
 | Stage                       | Contents                                                                                                       | Complete when                                                                 | State       |
 | --------------------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | ----------- |
@@ -29,7 +30,7 @@ The gain is small because the step is limited by memory bandwidth, not by the nu
 threads. The SGD update moves 200 MB for each step. A fused update, W += (−lr · dy)ᵀ x in
 one accumulating GEMM, does not write the gradient. In a benchmark it decreases the weight
 gradient and the update from 6.2 ms to 3.6 ms. It only works for plain SGD, and the optimizer
-would no longer see the gradient. Thus Ember does not use it: see below and the
+would no longer see the gradient. Thus Ember does not use it: see the [roadmap](../roadmap.md#not-planned) and the
 [SD19 page](../experiments/sd19.md#where-the-time-goes).
 
 ## What stage 4 showed
@@ -96,17 +97,3 @@ tape holds views, and Mojo frees a value after its last use.
   the tensor alive while the pointer is used, and the kernels take pointers of any origin.
 - A test from stage 1 wrote to a tensor after its last use. It corrupted the heap silently,
   because each test file runs in its own process. All test files now pass in one process too.
-
-## Not planned
-
-- Higher-order derivatives.
-- In-place changes to recorded values. This is a rule; there is no version counter.
-- Hooks, the GPU, and Python bindings for the tape.
-- A fused SGD update in the weight-gradient GEMM. It is faster, but only for plain SGD, and it
-  goes around the `Optimizer` interface. All optimizers get the gradient.
-
-## Known limits
-
-- Elementwise operators do not broadcast and do not check shapes.
-- `copy()`, `reshape()` and the elementwise operators do not support strided views.
-- Only CPU. Only float types were tested.

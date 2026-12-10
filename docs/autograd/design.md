@@ -7,7 +7,7 @@
     `torch.autograd`. `Linear` and models with the `Module` trait record on the tape, and the
     optimizers read the gradients from the parameters. MNIST and SD19 train this way.
     `summary()`, `write_dot` and `write_json` [show the graph](../guide/visualize.md). The
-    [roadmap](roadmap.md) gives the stages.
+    [How autograd was built](stages.md) lists the stages.
 
 The forward pass records each operation as a small node on a flat tape. Each node holds a
 pointer to its own backward function. The `backward()` function runs the nodes in reverse
