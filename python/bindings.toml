@@ -165,8 +165,26 @@ status = "skip"
 note = "Used inside the bindings (`_ext.mojo`) to wrap NumPy arrays without a copy."
 
 ["ember.tensor.Tensor"]
+status = "bound"
+python = "Tensor"
+note = "For data on a device. Functions and layers also take NumPy arrays, which the bindings wrap without a copy."
+
+["ember.tensor.Device"]
 status = "skip"
-note = "Python uses NumPy arrays; the bindings wrap them as tensors without a copy."
+note = "Python passes devices as strings: `\"cpu\"`, `\"gpu\"`, `\"gpu:N\"`."
+
+["ember.tensor.gpu_count"]
+status = "bound"
+python = "gpu_count"
+
+["ember.tensor.capture"]
+status = "bound"
+python = "capture"
+note = "Takes a Python function without arguments as the step."
+
+["ember.tensor.StepGraph"]
+status = "bound"
+python = "StepGraph"
 
 ["ember.tensor.TensorLayout"]
 status = "skip"
@@ -262,3 +280,35 @@ note = "The variant of layers a Mojo `Sequential` holds; Python lists are not ty
 ["ember.nn.seed"]
 status = "bound"
 python = "seed"
+
+["ember.ops.CONV_TASK_MACS"]
+status = "skip"
+note = "A tuning constant of the CPU convolution."
+
+["ember.ops.sum"]
+status = "skip"
+note = "On arrays, `x.sum()` in NumPy; on a tape, `Value.sum()`."
+
+["ember.ops.sum_rows"]
+status = "skip"
+note = "On arrays, `x.sum(axis=0)` in NumPy; the tape uses it for bias gradients."
+
+["ember.ops.add_rows"]
+status = "skip"
+note = "On arrays, NumPy broadcasting: `a + row`. The layers use it for the bias."
+
+["ember.ops.add_rows_"]
+status = "skip"
+note = "On arrays, `a += row` in NumPy."
+
+["ember.ops.scale_by"]
+status = "skip"
+note = "Used by the backward functions of losses: it scales by a value that stays on the GPU."
+
+["ember.ops.scale_by_"]
+status = "skip"
+note = "The in-place form of `scale_by`, for backward functions."
+
+["ember.ops.full_by"]
+status = "skip"
+note = "Used by the backward functions of `sum` and `mean`."

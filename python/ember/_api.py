@@ -13,6 +13,22 @@ The Mojo objects live in `_ext`; the classes here give them a Python shape:
     >>> opt.step(); opt.zero_grad(); tape.reset()
 
 Layers called on a NumPy array run without a tape, for inference.
+
+On a GPU, create the layers with `device="gpu"` and put the batches in
+`ember.Tensor`s there. `ember.capture` records a whole step once, and
+`replay()` runs it again without Python:
+
+    >>> model = ember.Sequential(ember.Linear(784, 128, device="gpu"), ...)
+    >>> x = ember.Tensor.zeros((64, 784), device="gpu")
+    >>> y = ember.Tensor.zeros((64,), dtype="int32", device="gpu")
+    >>> loss = ember.Tensor.zeros((), device="gpu")
+    >>> def step():
+    ...     opt.zero_grad()
+    ...     l = ember.cross_entropy(model(tape.input(x)), y)
+    ...     tape.backward(l); opt.step(); loss.copy_from(l); tape.reset()
+    >>> graph = ember.capture(step)
+    >>> x.copy_from(images); y.copy_from(labels); graph.replay()
+    >>> loss.item()
 """
 
 from __future__ import annotations
@@ -35,11 +51,15 @@ __all__ = [
     "ReLU",
     "Sequential",
     "Sigmoid",
+    "StepGraph",
     "Tanh",
     "Tape",
+    "Tensor",
     "Value",
+    "capture",
     "conv2d",
     "cross_entropy",
+    "gpu_count",
     "linear",
     "max_pool2d",
     "mse",
@@ -52,7 +72,152 @@ __all__ = [
 
 
 def _f32(x) -> np.ndarray:
+    if isinstance(x, Tensor):
+        raise TypeError(
+            "an ember.Tensor runs on a tape: pass it to tape.input(), or use"
+            " tensor.numpy() for an array"
+        )
     return np.ascontiguousarray(x, dtype=np.float32)
+
+
+def _device(device) -> str:
+    """A device string: "cpu", "gpu" or "gpu:N"; also "cuda" and "cuda:N"."""
+    d = str(device)
+    if d == "cuda" or d.startswith("cuda:"):
+        d = "gpu" + d[4:]
+    if d in ("cpu", "gpu") or (d.startswith("gpu:") and d[4:].isdigit()):
+        return d
+    raise ValueError(f"unknown device {device!r}; use 'cpu', 'gpu' or 'gpu:N'")
+
+
+# --------------------------------------------------------------------------- #
+# Devices, tensors and step capture
+# --------------------------------------------------------------------------- #
+
+
+def gpu_count() -> int:
+    """The number of GPUs Ember can use; 0 without one."""
+    return int(_ext.gpu_count())
+
+
+class Tensor:
+    """A float32 or int32 tensor on the CPU or a GPU, e.g. a batch that a
+    captured step reads, or the loss it writes.
+
+    `Tensor(array, device="gpu")` copies an array there; integer arrays
+    become int32, others float32. On a tape, `tape.input(tensor)` uses it
+    without a copy.
+    """
+
+    __slots__ = ("_t",)
+
+    def __init__(self, data, device: str = "cpu") -> None:
+        if isinstance(data, _ext.Tensor):
+            self._t = data
+            return
+        a = np.asarray(data)
+        dtype = np.int32 if a.dtype.kind in "iub" else np.float32
+        self._t = _ext.tensor(np.ascontiguousarray(a, dtype=dtype), _device(device))
+
+    @staticmethod
+    def zeros(shape, dtype: str = "float32", device: str = "cpu") -> Tensor:
+        """A tensor of zeros; `dtype` is "float32" or "int32"."""
+        if dtype not in ("float32", "int32"):
+            raise ValueError(f"dtype must be 'float32' or 'int32', not {dtype!r}")
+        shape = (shape,) if isinstance(shape, int) else tuple(shape)
+        return Tensor(_ext.tensor_zeros(list(shape), dtype, _device(device)))
+
+    @property
+    def shape(self) -> tuple:
+        return tuple(self._t.shape())
+
+    @property
+    def dtype(self) -> str:
+        return str(self._t.dtype())
+
+    @property
+    def device(self) -> str:
+        """Where the data is: "cpu" or "gpu:N"."""
+        return str(self._t.device())
+
+    def numpy(self) -> np.ndarray:
+        """A copy in a new array. From a GPU it waits for the queued work."""
+        return self._t.numpy()
+
+    def item(self) -> float:
+        """The value of a one-element tensor, e.g. a loss."""
+        if int(np.prod(self.shape)) != 1:
+            raise ValueError(f"item() needs one element, the shape is {self.shape}")
+        return self._t.item()
+
+    def to(self, device: str) -> Tensor:
+        """This tensor on `device`: itself if it is there, else a copy."""
+        return Tensor(self._t.to(_device(device)))
+
+    def copy_from(self, src) -> None:
+        """Overwrite the elements with those of an array, a `Tensor` or a
+        `Value` of the same shape.
+
+        A copy between the host and a GPU waits until it is done. In a
+        captured step, a copy from a `Value` on the same GPU is recorded
+        with the step: the way to keep the loss of each replay.
+        """
+        if isinstance(src, Value):
+            src._tape._check(src)
+            if self.dtype != "float32":
+                raise TypeError("a Value is float32; this tensor is int32")
+            if tuple(src.shape) != self.shape:
+                raise ValueError(f"shape {src.shape} does not match {self.shape}")
+            src._tape._tape.copy_value(src._id, self._t)
+        elif isinstance(src, Tensor):
+            self._t.copy_from(src._t, True)
+        else:
+            a = np.ascontiguousarray(src, dtype=self.dtype)
+            if a.shape != self.shape:
+                raise ValueError(f"shape {a.shape} does not match {self.shape}")
+            self._t.copy_from(a, False)
+
+    def __repr__(self) -> str:
+        return f"Tensor(shape={self.shape}, dtype={self.dtype}, device={self.device})"
+
+
+class StepGraph:
+    """A training step recorded by `capture`. `replay()` queues all of its
+    GPU work with one call and returns without waiting."""
+
+    __slots__ = ("_g", "device")
+
+    def __init__(self, graph, device: str) -> None:
+        self._g = graph
+        self.device = device
+
+    def replay(self) -> None:
+        self._g.replay()
+
+    def __repr__(self) -> str:
+        return f"StepGraph(device={self.device})"
+
+
+def capture(step, device: str = "gpu") -> StepGraph:
+    """Record the GPU work of `step()`, a function without arguments, for
+    `StepGraph.replay`.
+
+    `step` runs once, now, but its GPU work does not: it is recorded, and
+    the first `replay()` does it. Only the GPU work is replayed, not the
+    Python code, so:
+
+    - Inputs and outputs are `Tensor`s on the GPU made before the capture.
+      Fill the inputs with `copy_from` before each replay; copy the loss
+      into an output with `out.copy_from(loss)` inside `step`.
+    - Shapes, the learning rate and which parameters get gradients are
+      fixed at the capture.
+    - `step` cannot copy between the host and the GPU: `numpy()`, `item()`
+      and arrays as inputs raise an error while it is recorded.
+    """
+    d = _device(device)
+    if not d.startswith("gpu"):
+        raise ValueError("capture records GPU work; use device='gpu'")
+    return StepGraph(_ext.capture(step, d), d)
 
 
 # --------------------------------------------------------------------------- #
@@ -79,8 +244,12 @@ class Tape:
         """Add data that needs no gradient, e.g. a batch of images.
 
         A float32 C-contiguous array is used without a copy, so it must not
-        change until `reset`. Other arrays are converted first.
+        change until `reset`. Other arrays are converted first. A float32
+        `Tensor` is used without a copy, on its device.
         """
+        if isinstance(array, Tensor):
+            self._arrays.append(array)
+            return Value(self, self._tape.input_tensor(array._t, name))
         a = _f32(array)
         self._arrays.append(a)
         return Value(self, self._tape.input(a, name))
@@ -148,6 +317,12 @@ class Value:
     def shape(self) -> tuple:
         self._tape._check(self)
         return tuple(self._tape._tape.shape(self._id))
+
+    @property
+    def device(self) -> str:
+        """Where the data is: "cpu" or "gpu:N"."""
+        self._tape._check(self)
+        return str(self._tape._tape.device(self._id))
 
     def numpy(self) -> np.ndarray:
         """A copy of the data."""
@@ -319,7 +494,16 @@ def max_pool2d(x, kernel: int, stride: int | None = None):
 
 def cross_entropy(logits, labels):
     """The mean cross-entropy of logits [n, classes] and n integer labels,
-    as `torch.nn.functional.cross_entropy`. On arrays it returns a float."""
+    as `torch.nn.functional.cross_entropy`. On arrays it returns a float.
+
+    On a GPU, labels in an int32 `Tensor` there stay on the GPU; an array of
+    labels is copied there at each call, which a captured step cannot do."""
+    if isinstance(labels, Tensor):
+        if not isinstance(logits, Value):
+            raise TypeError("labels in a Tensor need logits on a tape")
+        logits._tape._check(logits)
+        t = logits._tape
+        return Value(t, t._tape.cross_entropy_tensor(logits._id, labels._t))
     labels = np.ascontiguousarray(labels, dtype=np.int64).reshape(-1)
     if isinstance(logits, Value):
         logits._tape._check(logits)
@@ -334,6 +518,8 @@ def mse(prediction, target):
     Value; on arrays it returns a float."""
     if isinstance(prediction, Value):
         if not isinstance(target, Value):
+            if not isinstance(target, Tensor) and prediction.device != "cpu":
+                target = Tensor(np.asarray(target, np.float32), prediction.device)
             target = prediction._tape.input(target)
         return prediction._op2("mse", target)
     d = _f32(prediction) - _f32(target)
@@ -354,15 +540,22 @@ class Parameter:
     """A trainable float32 tensor and its gradient, shared between a layer,
     the tapes it is used on and an optimizer."""
 
-    def __init__(self, data, name: str = "") -> None:
+    def __init__(self, data, name: str = "", device: str = "cpu") -> None:
         self._p = (
-            data if isinstance(data, _ext.Parameter) else _ext.parameter(_f32(data))
+            data
+            if isinstance(data, _ext.Parameter)
+            else _ext.parameter(_f32(data), _device(device))
         )
         self.name = name
 
     @property
     def shape(self) -> tuple:
         return tuple(self._p.shape())
+
+    @property
+    def device(self) -> str:
+        """Where the data is: "cpu" or "gpu:N"."""
+        return str(self._p.device())
 
     def numpy(self) -> np.ndarray:
         """A copy of the data."""
@@ -426,10 +619,18 @@ class Module:
 
 class Linear(Module):
     """y = x @ weight.T + bias, as `torch.nn.Linear`. The weight is
-    [out_features, in_features], Xavier-uniform; the bias is zero."""
+    [out_features, in_features], Xavier-uniform; the bias is zero. The
+    weights are drawn on the CPU and copied to `device`, so a seed gives the
+    same model on every device."""
 
-    def __init__(self, in_features: int, out_features: int, bias: bool = True) -> None:
-        w, b = _ext.linear_parameters(in_features, out_features, bias)
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        bias: bool = True,
+        device: str = "cpu",
+    ) -> None:
+        w, b = _ext.linear_parameters(in_features, out_features, bias, _device(device))
         self.in_features = in_features
         self.out_features = out_features
         self.weight = Parameter(w, "weight")
@@ -439,7 +640,8 @@ class Linear(Module):
         return linear(x, self.weight, self.bias)
 
     def __repr__(self) -> str:
-        return f"Linear({self.in_features}, {self.out_features}, bias={self.bias is not None})"
+        dev = "" if self.weight.device == "cpu" else f", device={self.weight.device!r}"
+        return f"Linear({self.in_features}, {self.out_features}, bias={self.bias is not None}{dev})"
 
 
 class Conv2d(Module):
@@ -454,8 +656,11 @@ class Conv2d(Module):
         stride: int = 1,
         padding: int = 0,
         bias: bool = True,
+        device: str = "cpu",
     ) -> None:
-        w, b = _ext.conv2d_parameters(in_channels, out_channels, kernel_size, bias)
+        w, b = _ext.conv2d_parameters(
+            in_channels, out_channels, kernel_size, bias, _device(device)
+        )
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.kernel_size = kernel_size
@@ -468,9 +673,10 @@ class Conv2d(Module):
         return conv2d(x, self.weight, self.bias, self.stride, self.padding)
 
     def __repr__(self) -> str:
+        dev = "" if self.weight.device == "cpu" else f", device={self.weight.device!r}"
         return (
             f"Conv2d({self.in_channels}, {self.out_channels}, {self.kernel_size},"
-            f" stride={self.stride}, padding={self.padding})"
+            f" stride={self.stride}, padding={self.padding}{dev})"
         )
 
 

@@ -1,0 +1,243 @@
+"""Tests for training on the GPU from Python: tensors on a device, layers
+created there, and captured steps.
+
+They compare the GPU with the CPU from the same seed, and replays with
+steps run one by one. Without a GPU they are skipped.
+"""
+
+import numpy as np
+import pytest
+
+import ember
+
+pytestmark = pytest.mark.skipif(ember.gpu_count() == 0, reason="no GPU")
+
+RNG = np.random.default_rng(11)
+TOL = {"rtol": 2e-4, "atol": 2e-5}
+
+
+def rand(*shape):
+    return RNG.standard_normal(shape).astype(np.float32)
+
+
+def mlp(device):
+    ember.seed(3)
+    return ember.Sequential(
+        ember.Linear(20, 32, device=device),
+        ember.ReLU(),
+        ember.Linear(32, 5, device=device),
+    )
+
+
+def cnn(device):
+    ember.seed(5)
+    return ember.Sequential(
+        ember.Conv2d(1, 4, 3, padding=1, device=device),
+        ember.ReLU(inplace=True),
+        ember.MaxPool2d(2),
+        ember.Flatten(),
+        ember.Linear(4 * 4 * 4, 5, device=device),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Tensors
+# --------------------------------------------------------------------------- #
+
+
+def test_tensor_round_trip():
+    a = rand(3, 4)
+    t = ember.Tensor(a, device="gpu")
+    assert t.device == "gpu:0"
+    assert t.shape == (3, 4)
+    assert t.dtype == "float32"
+    np.testing.assert_array_equal(t.numpy(), a)
+    np.testing.assert_array_equal(t.to("cpu").numpy(), a)
+    labels = ember.Tensor(np.array([1, 0, 4]), device="gpu")
+    assert labels.dtype == "int32"
+    np.testing.assert_array_equal(labels.numpy(), [1, 0, 4])
+
+
+def test_tensor_copy_from():
+    t = ember.Tensor.zeros((2, 3), device="gpu")
+    a = rand(2, 3)
+    t.copy_from(a)
+    np.testing.assert_array_equal(t.numpy(), a)
+    u = ember.Tensor.zeros((2, 3), device="gpu")
+    u.copy_from(t)
+    np.testing.assert_array_equal(u.numpy(), a)
+    with pytest.raises(ValueError):
+        t.copy_from(rand(3, 2))
+
+
+def test_cpu_tensor_owns_its_memory():
+    a = rand(4)
+    t = ember.Tensor(a)
+    a[:] = 0
+    assert t.device == "cpu"
+    assert np.all(t.numpy() != 0)
+
+
+def test_unknown_device():
+    with pytest.raises(ValueError):
+        ember.Tensor(rand(2), device="tpu")
+
+
+def test_tensor_is_not_an_array():
+    with pytest.raises(TypeError):
+        ember.relu(ember.Tensor(rand(2), device="gpu"))
+
+
+# --------------------------------------------------------------------------- #
+# Training steps: GPU against CPU
+# --------------------------------------------------------------------------- #
+
+
+def train(model, opt, x, labels, steps, device):
+    losses = []
+    tape = ember.Tape()
+    for _ in range(steps):
+        opt.zero_grad()
+        xi = x if device == "cpu" else ember.Tensor(x, device=device)
+        yi = labels if device == "cpu" else ember.Tensor(labels, device=device)
+        loss = ember.cross_entropy(model(tape.input(xi)), yi)
+        tape.backward(loss)
+        opt.step()
+        losses.append(loss.item())
+        tape.reset()
+    return losses
+
+
+@pytest.mark.parametrize("make", [mlp, cnn])
+@pytest.mark.parametrize("optimizer", ["sgd", "adam"])
+def test_gpu_matches_cpu(make, optimizer):
+    x = rand(8, 20) if make is mlp else rand(8, 1, 8, 8)
+    labels = RNG.integers(0, 5, 8)
+    results = []
+    for device in ("cpu", "gpu"):
+        model = make(device)
+        if optimizer == "sgd":
+            opt = ember.SGD(model.parameters(), lr=0.1)
+        else:
+            opt = ember.Adam(model.parameters(), lr=1e-2)
+        losses = train(model, opt, x, labels, 4, device)
+        results.append((losses, [p.numpy() for p in model.parameters()]))
+    (cpu_losses, cpu_params), (gpu_losses, gpu_params) = results
+    np.testing.assert_allclose(gpu_losses, cpu_losses, **TOL)
+    for g, c in zip(gpu_params, cpu_params):
+        np.testing.assert_allclose(g, c, **TOL)
+
+
+def test_gradients_and_values_on_gpu():
+    model = mlp("gpu")
+    assert model[0].weight.device == "gpu:0"
+    tape = ember.Tape()
+    x = tape.input(ember.Tensor(rand(4, 20), device="gpu"))
+    h = model(x).retain()
+    loss = ember.mse(h, rand(4, 5))  # an array target is copied to the GPU
+    tape.backward(loss)
+    assert h.device == "gpu:0"
+    assert h.numpy().shape == (4, 5)
+    assert h.grad.shape == (4, 5)
+    assert model[0].weight.grad.shape == (32, 20)
+
+
+def test_assign_and_state_dict_on_gpu():
+    model = mlp("gpu")
+    state = mlp("cpu").state_dict()
+    state["p0"] = rand(32, 20)
+    model.load_state_dict(state)
+    np.testing.assert_array_equal(model[0].weight.numpy(), state["p0"])
+
+
+# --------------------------------------------------------------------------- #
+# Capture
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("optimizer", ["sgd", "adam"])
+def test_replay_matches_eager(optimizer):
+    batches = [(rand(8, 20), RNG.integers(0, 5, 8)) for _ in range(4)]
+
+    def make_opt(model):
+        if optimizer == "sgd":
+            return ember.SGD(model.parameters(), lr=0.1)
+        return ember.Adam(model.parameters(), lr=1e-2)
+
+    # Eager steps on the GPU.
+    model = mlp("gpu")
+    opt = make_opt(model)
+    tape = ember.Tape()
+    eager = []
+    for xb, yb in batches:
+        opt.zero_grad()
+        x = ember.Tensor(xb, device="gpu")
+        y = ember.Tensor(yb, device="gpu")
+        loss = ember.cross_entropy(model(tape.input(x)), y)
+        tape.backward(loss)
+        opt.step()
+        eager.append(loss.item())
+        tape.reset()
+
+    # The same steps, captured once and replayed.
+    model = mlp("gpu")
+    opt = make_opt(model)
+    tape = ember.Tape()
+    x = ember.Tensor.zeros((8, 20), device="gpu")
+    y = ember.Tensor.zeros((8,), dtype="int32", device="gpu")
+    out = ember.Tensor.zeros((), device="gpu")
+
+    def step():
+        opt.zero_grad()
+        loss = ember.cross_entropy(model(tape.input(x)), y)
+        tape.backward(loss)
+        opt.step()
+        out.copy_from(loss)
+        tape.reset()
+
+    graph = ember.capture(step)
+    replayed = []
+    for xb, yb in batches:
+        x.copy_from(xb)
+        y.copy_from(yb)
+        graph.replay()
+        replayed.append(out.item())
+    np.testing.assert_allclose(replayed, eager, rtol=1e-6, atol=1e-7)
+
+
+def test_capture_rejects_host_copies():
+    model = mlp("gpu")
+    tape = ember.Tape()
+    x = ember.Tensor.zeros((2, 20), device="gpu")
+
+    def reads_loss():
+        loss = model(tape.input(x)).sum()
+        loss.item()
+
+    with pytest.raises(Exception, match="captured step"):
+        ember.capture(reads_loss)
+    tape.reset()
+
+    def array_input():
+        model(tape.input(rand(2, 20)))
+
+    with pytest.raises(Exception, match="cpu"):
+        ember.capture(array_input)
+    tape.reset()
+
+
+def test_capture_needs_a_gpu_device():
+    with pytest.raises(ValueError):
+        ember.capture(lambda: None, device="cpu")
+
+
+def test_capture_raises_what_step_raises():
+    def fails():
+        raise RuntimeError("boom")
+
+    with pytest.raises(Exception, match="boom"):
+        ember.capture(fails)
+    # A failed capture leaves nothing recording: the next one works.
+    t = ember.Tensor.zeros((3,), device="gpu")
+    graph = ember.capture(lambda: t.copy_from(t))
+    graph.replay()

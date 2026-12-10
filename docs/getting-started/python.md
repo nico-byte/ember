@@ -75,6 +75,8 @@ Everything is float32.
 | `Parameter` | A trainable tensor. `numpy()`, `grad`, `shape`, `assign(array)`. |
 | `SGD(params, lr)`, `Adam(params, lr, betas, eps)` | Optimizers. `step()` and `zero_grad()`. |
 | `seed(n)` | Seeds the initialization of new layers. |
+| `Tensor(array, device)`, `Tensor.zeros(shape, dtype, device)` | Data on the CPU or a GPU, float32 or int32. `numpy()`, `item()`, `to(device)`, `copy_from(src)`, `shape`, `dtype`, `device`. |
+| `gpu_count()`, `capture(step)`, `StepGraph` | The GPUs Ember can use, and a training step recorded once to `replay()`. See [Training on a GPU](#training-on-a-gpu). |
 
 Rules of the tape:
 
@@ -93,10 +95,98 @@ The MNIST CNN of [experiments/mnist](../experiments/mnist.md), trained from Pyth
 takes 3.53 s per epoch. The same model in Mojo takes 3.4 s, so the Python layer
 costs about 4 %. The work is in the Mojo kernels; Python only passes value ids.
 
+## Training on a GPU
+
+Create the layers with `device="gpu"` and put the batches in `ember.Tensor`s on the GPU.
+The rest of the step stays as above:
+
+```python
+model = ember.Sequential(
+    ember.Linear(784, 128, device="gpu"),
+    ember.ReLU(),
+    ember.Linear(128, 10, device="gpu"),
+)
+opt = ember.Adam(model.parameters(), lr=1e-3)
+tape = ember.Tape()
+
+for images, labels in batches:  # float32 [64, 784] and int labels [64]
+    x = ember.Tensor(images, device="gpu")
+    y = ember.Tensor(labels, device="gpu")  # integer arrays become int32
+    loss = ember.cross_entropy(model(tape.input(x)), y)
+    tape.backward(loss)
+    opt.step()
+    opt.zero_grad()
+    print(loss.item())
+    tape.reset()
+```
+
+- Devices are strings: `"cpu"`, `"gpu"` (the first GPU) or `"gpu:N"`; `"cuda"` works too.
+- The weights are drawn on the CPU and copied, so `ember.seed(n)` gives the same model on
+  both devices.
+- `numpy()`, `item()` and `grad` copy from the GPU and wait for it. `Parameter.assign`,
+  `state_dict()` and `load_state_dict()` work on GPU layers.
+- `cross_entropy` and `mse` also take NumPy labels and targets; they are copied to the GPU at
+  each call.
+- Layers called on a NumPy array still run on the CPU, with a copy of the GPU weights. An
+  `ember.Tensor` is not an array: pass it to `tape.input()`.
+
+### Capturing the step
+
+Each operation launches GPU kernels, and each launch costs a few microseconds of Python and
+driver time. For small models that takes longer than the kernels. `ember.capture(step)` calls
+`step()` once and records its GPU work instead of running it; `replay()` then runs all of it
+with one call, without Python:
+
+```python
+x = ember.Tensor.zeros((64, 784), device="gpu")
+y = ember.Tensor.zeros((64,), dtype="int32", device="gpu")
+loss_out = ember.Tensor.zeros((), device="gpu")
+
+
+def step():
+    opt.zero_grad()
+    loss = ember.cross_entropy(model(tape.input(x)), y)
+    tape.backward(loss)
+    opt.step()
+    loss_out.copy_from(loss)  # a copy on the GPU, recorded with the step
+    tape.reset()
+
+
+graph = ember.capture(step)
+for images, labels in batches:
+    x.copy_from(images)  # new inputs before each replay
+    y.copy_from(labels)
+    graph.replay()
+    print(loss_out.item())
+```
+
+Only the GPU work is replayed, not the Python code:
+
+- Inputs and outputs are tensors made before the capture. Fill the inputs with `copy_from`
+  before each replay; copy the loss into an output inside the step.
+- Shapes, the learning rate and which parameters get gradients are fixed at the capture. A
+  last batch of another size needs its own capture, or eager steps.
+- The step cannot copy between the host and the GPU: `numpy()`, `item()` and NumPy inputs
+  raise an error while it is recorded.
+
+Milliseconds per step on an RTX 5060 Ti, with the loss read after each step, best of 3 rounds
+of 300 steps. Times vary by up to 30% between runs. The models are those of
+[Step capture](../performance/gpu-kernels.md#step-capture):
+
+| Model | Batch | Python eager | Python captured | PyTorch eager | PyTorch CUDA graph |
+| ----- | ----: | -----------: | --------------: | ------------: | -----------------: |
+| MLP 784-128-10 | 64 | 0.21 to 0.29 | 0.074 to 0.092 | 0.57 | 0.090 |
+| | 256 | 0.28 to 0.30 | 0.090 to 0.093 | 0.56 | 0.090 |
+| MNIST CNN | 64 | 0.73 to 0.80 | 0.43 to 0.46 | 1.01 | 0.55 |
+| | 256 | 1.86 to 1.91 | 1.66 to 1.68 | 2.33 | 2.18 |
+
+Copying a new batch into the step's inputs from NumPy adds 0.06 to 0.17 ms: each copy waits
+until it is done.
+
 ## The first import compiles the kernel
 
 The package contains the Mojo source of Ember, not compiled code. The first
-`import ember` compiles it for the CPU of your machine. This takes about 10 s.
+`import ember` compiles it for the CPU of your machine, and for its GPU if Mojo finds one. This takes about 10 s.
 The compiled file goes into a cache, so later imports are fast. A new version of the package
 compiles again.
 
@@ -130,6 +220,8 @@ The cost of the Python call is small compared with the product.
 
 - Linux (x86-64 or ARM64, glibc 2.34 or later) or macOS on Apple silicon.
 - Python 3.10 to 3.14.
+- For the GPU: a GPU that Mojo supports, with its driver. Only an NVIDIA RTX 5060 Ti
+  (Linux under WSL 2) has been tested.
 
 ## How the package is made
 

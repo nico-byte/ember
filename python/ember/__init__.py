@@ -19,6 +19,9 @@ Training runs on a tape (see `ember.Tape`):
     >>> loss = ember.cross_entropy(model(tape.input(a)), labels)
     >>> tape.backward(loss)
     >>> opt.step(); opt.zero_grad(); tape.reset()
+
+With a GPU, layers take `device="gpu"`, `ember.Tensor` keeps batches there,
+and `ember.capture` records a training step to replay (see `ember.capture`).
 """
 
 from __future__ import annotations
@@ -54,12 +57,16 @@ __all__ = [
     "ReLU",
     "Sequential",
     "Sigmoid",
+    "StepGraph",
     "Tanh",
     "Tape",
+    "Tensor",
     "Value",
     "__version__",
+    "capture",
     "conv2d",
     "cross_entropy",
+    "gpu_count",
     "linear",
     "matmul",
     "matmul_nt",

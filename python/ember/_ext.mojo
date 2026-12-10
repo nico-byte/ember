@@ -8,7 +8,11 @@ wraps the memory of the NumPy arrays in tensors without a copy
 Training: the types `Tape`, `Parameter`, `SGD` and `Adam` hold the Mojo
 objects. The Python classes in `ember` (`Value`, the layers, the optimizers)
 call their methods. Values on a tape are passed as integer ids. Everything
-here is float32.
+here is float32, except labels, which may be an int32 `Tensor`.
+
+Devices: `Tensor` holds a Mojo tensor on the CPU or a GPU, and devices are
+passed as strings: "cpu", "gpu" or "gpu:N". `capture` records a Python
+function's GPU work as a `StepGraph`.
 """
 
 from std.memory import unsafe_memcpy
@@ -17,6 +21,7 @@ from std.python import Python, PythonObject
 from std.python.bindings import PythonModuleBuilder
 
 from ember import Tensor, matmul_into, matmul_nt_into
+from ember.tensor import Device, StepGraph, capture, gpu_count
 import ember.autograd as ag
 from ember.autograd import Tape, Value
 from ember.interop import from_numpy, numpy_view
@@ -58,6 +63,11 @@ def PyInit__ext() abi("C") -> PythonObject:
         m.def_function[conv2d]("conv2d")
         m.def_function[max_pool2d]("max_pool2d")
         m.def_function[seed]("seed")
+        # Devices, tensors and step capture.
+        m.def_function[gpus]("gpu_count")
+        m.def_function[tensor]("tensor")
+        m.def_function[tensor_zeros]("tensor_zeros")
+        m.def_function[capture_step]("capture")
         # Constructors of the training types.
         m.def_function[parameter]("parameter")
         m.def_function[linear_parameters]("linear_parameters")
@@ -72,11 +82,29 @@ def PyInit__ext() abi("C") -> PythonObject:
             .def_method[PyParameter.has_grad]("has_grad")
             .def_method[PyParameter.shape]("shape")
             .def_method[PyParameter.assign]("assign")
+            .def_method[PyParameter.device]("device")
+        )
+        _ = (
+            m.add_type[PyTensor]("Tensor")
+            .def_method[PyTensor.numpy]("numpy")
+            .def_method[PyTensor.item]("item")
+            .def_method[PyTensor.shape]("shape")
+            .def_method[PyTensor.dtype]("dtype")
+            .def_method[PyTensor.device]("device")
+            .def_method[PyTensor.to]("to")
+            .def_method[PyTensor.copy_from]("copy_from")
+        )
+        _ = (
+            m.add_type[PyStepGraph]("StepGraph")
+            .def_method[PyStepGraph.replay]("replay")
         )
         _ = (
             m.add_type[PyTape]("Tape")
             .def_init_defaultable[PyTape]()
             .def_method[PyTape.input]("input")
+            .def_method[PyTape.input_tensor]("input_tensor")
+            .def_method[PyTape.copy_value]("copy_value")
+            .def_method[PyTape.device]("device")
             .def_method[PyTape.leaf]("leaf")
             .def_method[PyTape.param]("param")
             .def_method[PyTape.op1]("op1")
@@ -86,6 +114,7 @@ def PyInit__ext() abi("C") -> PythonObject:
             .def_method[PyTape.max_pool2d]("max_pool2d")
             .def_method[PyTape.reshape]("reshape")
             .def_method[PyTape.cross_entropy]("cross_entropy")
+            .def_method[PyTape.cross_entropy_tensor]("cross_entropy_tensor")
             .def_method[PyTape.backward]("backward")
             .def_method[PyTape.reset]("reset")
             .def_method[PyTape.value]("value")
@@ -168,22 +197,44 @@ def gemm(
 # --------------------------------------------------------------------------- #
 
 
-def _to_numpy(t: Tensor[F32]) raises -> PythonObject:
-    """A new float32 array with a copy of `t`."""
+def _host_to_numpy[
+    dtype: DType
+](t: Tensor[dtype]) raises -> PythonObject:
+    """A new array with a copy of `t`, which is in host memory."""
     var np = Python.import_module("numpy")
     var shape = Python.list()
     for d in t.layout.shape:
         shape.append(d)
-    var out = np.empty(shape, dtype=np.float32)
+    var out = np.empty(shape, dtype=String(dtype))
     if t.size == 0:
         return out
-    var dst = numpy_view[F32](out)
+    var dst = numpy_view[dtype](out)
     if t.is_contiguous():
         unsafe_memcpy(dest=dst.unsafe_ptr(), src=t.unsafe_ptr(), count=t.size)
     else:
         var c = t.reshape(t.layout.shape.copy())
         unsafe_memcpy(dest=dst.unsafe_ptr(), src=c.unsafe_ptr(), count=c.size)
     return out
+
+
+def _to_numpy[dtype: DType, //](t: Tensor[dtype]) raises -> PythonObject:
+    """A new array with a copy of `t`, from any device. A copy from a GPU
+    raises an error while a step is captured."""
+    if t.device().is_gpu():
+        return _host_to_numpy(t.cpu())
+    return _host_to_numpy(t)
+
+
+def _device(spec: PythonObject) raises -> Device:
+    """A device from "cpu", "gpu" or "gpu:N"."""
+    var s = String(spec)
+    if s == "cpu":
+        return Device.cpu()
+    if s == "gpu":
+        return Device.gpu()
+    if s.startswith("gpu:"):
+        return Device.gpu(atol(s[byte=4:]))
+    raise Error("ember: unknown device '", s, "'; use 'cpu', 'gpu' or 'gpu:N'")
 
 
 def _array(x: PythonObject) raises -> Tensor[F32]:
@@ -321,28 +372,40 @@ struct PyParameter(Movable, Writable):
                 " does not match ",
                 t.layout,
             )
-        unsafe_memcpy(dest=t.unsafe_ptr(), src=src.unsafe_ptr(), count=t.size)
+        t.copy_from(src)  # on the CPU a memcpy, else a copy to the GPU
         return PythonObject(None)
+
+    @staticmethod
+    def device(py_self: PythonObject) raises -> PythonObject:
+        return PythonObject(
+            String(py_self.downcast_value_ptr[Self]()[].param.device())
+        )
 
 
 def _py_param(var param: ParamRef[F32]) raises -> PythonObject:
     return PythonObject(alloc=PyParameter(param^))
 
 
-def parameter(array: PythonObject) raises -> PythonObject:
-    """A new parameter with a copy of a float32 array."""
-    var p = Parameter[F32](from_numpy[F32](array))
+def parameter(array: PythonObject, device: PythonObject) raises -> PythonObject:
+    """A new parameter on a device with a copy of a float32 array."""
+    var p = Parameter[F32](from_numpy[F32](array).to(_device(device)))
     return _py_param(ParamRef(p))
 
 
 def linear_parameters(
-    in_features: PythonObject, out_features: PythonObject, bias: PythonObject
+    in_features: PythonObject,
+    out_features: PythonObject,
+    bias: PythonObject,
+    device: PythonObject,
 ) raises -> PythonObject:
-    """The weight and bias of a new `Linear` layer, initialized as in Ember:
-    Xavier-uniform weights, a zero bias [1, out]. The bias is None if not
-    requested."""
+    """The weight and bias of a new `Linear` layer on a device, initialized
+    as in Ember: Xavier-uniform weights, a zero bias [1, out]. The bias is
+    None if not requested."""
     var layer = Linear[F32](
-        Int(py=in_features), Int(py=out_features), Bool(py=bias)
+        Int(py=in_features),
+        Int(py=out_features),
+        Bool(py=bias),
+        device=_device(device),
     )
     var out = Python.list()
     out.append(_py_param(ParamRef(layer.weight)))
@@ -358,14 +421,17 @@ def conv2d_parameters(
     out_channels: PythonObject,
     kernel: PythonObject,
     bias: PythonObject,
+    device: PythonObject,
 ) raises -> PythonObject:
-    """The weight and bias of a new `Conv2d` layer, initialized as in Ember:
-    He-uniform weights, a zero bias. The bias is None if not requested."""
+    """The weight and bias of a new `Conv2d` layer on a device, initialized
+    as in Ember: He-uniform weights, a zero bias. The bias is None if not
+    requested."""
     var layer = Conv2d[F32](
         Int(py=in_channels),
         Int(py=out_channels),
         Int(py=kernel),
         bias=Bool(py=bias),
+        device=_device(device),
     )
     var out = Python.list()
     out.append(_py_param(ParamRef(layer.weight)))
@@ -374,6 +440,180 @@ def conv2d_parameters(
     else:
         out.append(PythonObject(None))
     return out
+
+
+# --------------------------------------------------------------------------- #
+# Tensors on a device, and step capture
+# --------------------------------------------------------------------------- #
+
+
+comptime I32 = DType.int32
+
+
+struct PyTensor(Movable, Writable):
+    """A float32 or int32 tensor on the CPU or a GPU. One of the two fields
+    holds the data; the other is empty."""
+
+    var f: Tensor[F32]
+    var i: Tensor[I32]
+    var is_int: Bool
+
+    def __init__(out self, var f: Tensor[F32]):
+        self.f = f^
+        self.i = Tensor[I32]([0])
+        self.is_int = False
+
+    def __init__(out self, var i: Tensor[I32]):
+        self.f = Tensor[F32]([0])
+        self.i = i^
+        self.is_int = True
+
+    def write_to(self, mut writer: Some[Writer]):
+        if self.is_int:
+            writer.write("Tensor(", self.i.layout, ", int32, ", self.i.device())
+        else:
+            writer.write("Tensor(", self.f.layout, ", float32, ", self.f.device())
+        writer.write(")")
+
+    def write_repr_to(self, mut writer: Some[Writer]):
+        self.write_to(writer)
+
+    @staticmethod
+    def numpy(py_self: PythonObject) raises -> PythonObject:
+        """A copy in a new array; it waits for the GPU."""
+        ref s = py_self.downcast_value_ptr[Self]()[]
+        if s.is_int:
+            return _to_numpy(s.i)
+        return _to_numpy(s.f)
+
+    @staticmethod
+    def item(py_self: PythonObject) raises -> PythonObject:
+        """The one element as a Python number; it waits for the GPU."""
+        ref s = py_self.downcast_value_ptr[Self]()[]
+        if s.is_int:
+            if s.i.size != 1:
+                raise Error("Tensor.item: the tensor has ", s.i.size, " elements")
+            return PythonObject(Int(s.i.cpu().load(0)))
+        if s.f.size != 1:
+            raise Error("Tensor.item: the tensor has ", s.f.size, " elements")
+        return PythonObject(Float64(s.f.cpu().load(0)))
+
+    @staticmethod
+    def shape(py_self: PythonObject) raises -> PythonObject:
+        ref s = py_self.downcast_value_ptr[Self]()[]
+        if s.is_int:
+            return _shape(s.i.layout.shape)
+        return _shape(s.f.layout.shape)
+
+    @staticmethod
+    def dtype(py_self: PythonObject) raises -> PythonObject:
+        ref s = py_self.downcast_value_ptr[Self]()[]
+        return PythonObject("int32" if s.is_int else "float32")
+
+    @staticmethod
+    def device(py_self: PythonObject) raises -> PythonObject:
+        ref s = py_self.downcast_value_ptr[Self]()[]
+        if s.is_int:
+            return PythonObject(String(s.i.device()))
+        return PythonObject(String(s.f.device()))
+
+    @staticmethod
+    def to(py_self: PythonObject, device: PythonObject) raises -> PythonObject:
+        """This tensor on `device`: a view if it is there, else a copy."""
+        ref s = py_self.downcast_value_ptr[Self]()[]
+        var d = _device(device)
+        if s.is_int:
+            return PythonObject(alloc=PyTensor(s.i.to(d)))
+        return PythonObject(alloc=PyTensor(s.f.to(d)))
+
+    @staticmethod
+    def copy_from(
+        py_self: PythonObject, src: PythonObject, is_tensor: PythonObject
+    ) raises -> PythonObject:
+        """Overwrite the elements with those of `src`: a `Tensor` if
+        `is_tensor`, else a C-contiguous array of this tensor's dtype."""
+        ref s = py_self.downcast_value_ptr[Self]()[]
+        if Bool(py=is_tensor):
+            ref o = src.downcast_value_ptr[Self]()[]
+            if o.is_int != s.is_int:
+                raise Error("Tensor.copy_from: the dtypes differ")
+            if s.is_int:
+                s.i.copy_from(o.i)
+            else:
+                s.f.copy_from(o.f)
+        elif s.is_int:
+            s.i.copy_from(numpy_view[I32](src))
+        else:
+            s.f.copy_from(numpy_view[F32](src))
+        return PythonObject(None)
+
+
+def tensor(array: PythonObject, device: PythonObject) raises -> PythonObject:
+    """A tensor on a device with a copy of a C-contiguous float32 or int32
+    array."""
+    var d = _device(device)
+    if String(array.dtype) == "int32":
+        return PythonObject(alloc=PyTensor(_owned(numpy_view[I32](array), d)))
+    return PythonObject(alloc=PyTensor(_owned(numpy_view[F32](array), d)))
+
+
+def _owned[
+    dtype: DType, //
+](view: Tensor[dtype], device: Device) raises -> Tensor[dtype]:
+    """A copy of an array's view on `device`; on the CPU `to` would return
+    the view itself, whose memory the array owns."""
+    if device.is_cpu():
+        return Tensor[dtype](copy=view)
+    return view.to(device)
+
+
+def tensor_zeros(
+    shape: PythonObject, dtype: PythonObject, device: PythonObject
+) raises -> PythonObject:
+    """A zero-filled tensor of dtype "float32" or "int32" on a device."""
+    var d = _device(device)
+    if String(dtype) == "int32":
+        return PythonObject(alloc=PyTensor(Tensor[I32].zeros(_ints(shape), d)))
+    return PythonObject(alloc=PyTensor(Tensor[F32].zeros(_ints(shape), d)))
+
+
+def gpus() raises -> PythonObject:
+    """The number of GPUs Ember can use."""
+    return PythonObject(gpu_count())
+
+
+struct PyStepGraph(Movable, Writable):
+    """A recorded training step."""
+
+    var graph: StepGraph
+
+    def __init__(out self, var graph: StepGraph):
+        self.graph = graph^
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write("StepGraph(", self.graph.device, ")")
+
+    def write_repr_to(self, mut writer: Some[Writer]):
+        self.write_to(writer)
+
+    @staticmethod
+    def replay(py_self: PythonObject) raises -> PythonObject:
+        """Queue the recorded step on the GPU."""
+        py_self.downcast_value_ptr[Self]()[].graph.replay()
+        return PythonObject(None)
+
+
+def capture_step(
+    step: PythonObject, device: PythonObject
+) raises -> PythonObject:
+    """Call `step()` once while the GPU records its work, and return the
+    recording."""
+    var d = _device(device)
+
+    def body() raises {imm step}:
+        _ = step()
+
+    return PythonObject(alloc=PyStepGraph(capture(d, body)))
 
 
 # --------------------------------------------------------------------------- #
@@ -411,6 +651,35 @@ struct PyTape(Defaultable, Movable, Writable):
         array: the array must not change until `reset`."""
         ref t = py_self.downcast_value_ptr[Self]()[].tape
         return _id(t.input(_array(array), name=String(name)))
+
+    @staticmethod
+    def input_tensor(
+        py_self: PythonObject, x: PythonObject, name: PythonObject
+    ) raises -> PythonObject:
+        """A value without a gradient, as a view of a float32 `Tensor`."""
+        ref t = py_self.downcast_value_ptr[Self]()[].tape
+        ref s = x.downcast_value_ptr[PyTensor]()[]
+        if s.is_int:
+            raise Error("Tape.input: the tensor must be float32")
+        return _id(t.input(s.f.view(), name=String(name)))
+
+    @staticmethod
+    def copy_value(
+        py_self: PythonObject, v: PythonObject, dst: PythonObject
+    ) raises -> PythonObject:
+        """Copy a value into a float32 `Tensor` of the same shape; between
+        two tensors on one GPU the copy is queued, so a capture records it."""
+        ref t = py_self.downcast_value_ptr[Self]()[].tape
+        ref s = dst.downcast_value_ptr[PyTensor]()[]
+        if s.is_int:
+            raise Error("Tensor.copy_from: the tensor must be float32")
+        s.f.copy_from(t[_v(v)])
+        return PythonObject(None)
+
+    @staticmethod
+    def device(py_self: PythonObject, v: PythonObject) raises -> PythonObject:
+        ref t = py_self.downcast_value_ptr[Self]()[].tape
+        return PythonObject(String(t[_v(v)].device()))
 
     @staticmethod
     def leaf(
@@ -531,6 +800,18 @@ struct PyTape(Defaultable, Movable, Writable):
         return _id(ag.cross_entropy(t, _v(logits), list))
 
     @staticmethod
+    def cross_entropy_tensor(
+        py_self: PythonObject, logits: PythonObject, labels: PythonObject
+    ) raises -> PythonObject:
+        """Cross-entropy of logits [n, classes] and an int32 `Tensor` of n
+        labels on the same device."""
+        ref t = py_self.downcast_value_ptr[Self]()[].tape
+        ref s = labels.downcast_value_ptr[PyTensor]()[]
+        if not s.is_int:
+            raise Error("cross_entropy: the labels must be an int32 tensor")
+        return _id(ag.cross_entropy(t, _v(logits), s.i.view()))
+
+    @staticmethod
     def backward(
         py_self: PythonObject, loss: PythonObject
     ) raises -> PythonObject:
@@ -588,7 +869,7 @@ struct PyTape(Defaultable, Movable, Writable):
             raise Error(
                 "Value.item: ", t.name(id), " has ", t[id].size, " elements"
             )
-        return PythonObject(Float64(t[id].load(0)))
+        return PythonObject(Float64(t[id].cpu().load(0)))
 
     @staticmethod
     def retain(py_self: PythonObject, v: PythonObject) raises -> PythonObject:
