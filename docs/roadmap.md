@@ -46,7 +46,7 @@ Two planned steps turned out differently:
   keeps small layers such as the MNIST ReLUs at batch 64 2.7 to 4 times slower than
   PyTorch's.
 
-## Later: a GPU backend
+## Now: a GPU backend
 
 A GPU backend can keep most of the tape and none of the CPU kernels.
 
@@ -59,10 +59,14 @@ A GPU backend can keep most of the tape and none of the CPU kernels.
 
 The steps:
 
-1. **A tensor that knows its device.** The tensor holds a host pointer, and every kernel reads
-   it directly. Tensors need a device, operations need to dispatch by device, and copies
-   between host and device need to be explicit. This is the largest change. It is cheaper
-   before more CPU kernels are written against host pointers.
+1. **A tensor that knows its device.** Started. A tensor's shared buffer records its `Device`,
+   so views and slices keep it. `Tensor.to(device)`, `.cpu()` and `.gpu()` copy explicitly,
+   and `Tensor.zeros(shape, device)`, `fill` and `copy()` work on the GPU. Host code reads
+   memory only through `unsafe_ptr()` and a few accessors, which stop the process with a
+   message for a GPU tensor; on the CPU the check costs nothing measurable. Ember compiles
+   its GPU code only when Mojo finds a GPU, so it still builds on machines without one.
+   Tested on an RTX 5060 Ti (`sm_120`). Left: operations that dispatch by device and raise
+   an error, instead of stopping, for a device they do not support.
 2. **A caching allocator.** GPU allocation is slow, so freed buffers go back to a pool. GPU
    kernels run asynchronously, so a buffer goes back only after the kernels that use it are
    done.
@@ -108,7 +112,6 @@ Limits of the series for Ember:
 
 - Elementwise operators do not broadcast and do not check shapes.
 - `copy()`, `reshape()` and the elementwise operators do not support strided views.
-- Conv splits the work by images only: batch 1 uses one core, and a large image needs a large
-  scratch buffer on each core. Only stride-1 convolutions that keep the image size use the
-  fast im2col.
-- Only CPU. Only float types were tested.
+- Only stride-1 convolutions that keep the image size use the fast im2col.
+- Operations run on the CPU only; GPU tensors can be created, filled and copied. Only float
+  types were tested.

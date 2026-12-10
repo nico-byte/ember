@@ -5,7 +5,7 @@ The top-level package exports the most used names: `Tensor`, `matmul`,
 are in `ember.nn`.
 """
 
-from ember.tensor import Tensor
+from ember.tensor import Device, Tensor, gpu_count
 from ember.ops import (
     matmul,
     matmul_nt,

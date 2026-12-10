@@ -5,12 +5,17 @@ strides are a `TensorLayout` from `ember.tensor.layout`.
 """
 
 from std.memory import ArcPointer, unsafe_memcpy, unsafe_memset_zero
+from std.os import abort
 from std.python import PythonObject
-from std.sys import simd_width_of
+from std.sys import has_accelerator, simd_width_of
 import std.random as random
 
 from ember.tensor._pointer import DataPointer
 from ember.tensor._alloc import alloc_data
+from ember.tensor._gpu import gpu_context
+from ember.tensor.device import Device
+
+from max.gpu.host import DeviceBuffer, DeviceContext
 from ember.tensor.layout import TensorLayout
 from ember.kernels.cpu.elementwise import (
     BinaryFn,
@@ -29,12 +34,16 @@ struct _Buffer[dtype: DType](Movable):
     """A block of tensor memory, shared by a tensor and its views.
 
     Either Ember allocated it and frees it, or it belongs to a Python object
-    (a NumPy array) that the buffer keeps alive.
+    (a NumPy array) that the buffer keeps alive. GPU memory is a
+    `DeviceBuffer`, which frees it in stream order: after the work already
+    queued on the GPU.
     """
 
     var ptr: DataPointer[Self.dtype]
     var owned: Bool
     var keeper: Optional[PythonObject]
+    var device: Device
+    var gpu: Optional[DeviceBuffer[Self.dtype]]
 
     def __init__(
         out self,
@@ -45,9 +54,18 @@ struct _Buffer[dtype: DType](Movable):
         self.ptr = ptr
         self.owned = owned
         self.keeper = keeper^
+        self.device = Device.cpu()
+        self.gpu = None
+
+    def __init__(out self, var gpu: DeviceBuffer[Self.dtype], device: Device):
+        self.ptr = gpu.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        self.owned = True
+        self.keeper = None
+        self.device = device
+        self.gpu = gpu^
 
     def __deinit__(deinit self):
-        if self.owned:
+        if self.owned and not self.gpu:
             self.ptr.unsafe_free()
 
 
@@ -140,8 +158,24 @@ struct Tensor[dtype: DType](Copyable):
         Args:
             copy: The tensor to copy.
         """
-        self = Self._allocate(copy.layout.copy())
-        unsafe_memcpy(dest=self._data, src=copy._data, count=max(self.size, 1))
+        var device = copy.device()
+        if device.is_cpu():
+            self = Self._allocate(copy.layout.copy())
+            unsafe_memcpy(
+                dest=self._data, src=copy._data, count=max(self.size, 1)
+            )
+            return
+        comptime if not has_accelerator():
+            abort(_NO_GPU)
+        else:
+            try:
+                self = Self._allocate_on(copy.layout.copy(), device)
+                var ctx = gpu_context(device)
+                ctx.enqueue_copy(
+                    self._gpu_buffer(ctx), copy._gpu_buffer(ctx).unsafe_ptr()
+                )
+            except e:
+                abort(String("copy of a GPU tensor failed: ", e))
 
     def __init__(
         out self,
@@ -171,6 +205,42 @@ struct Tensor[dtype: DType](Copyable):
             _layout=layout^,
             _buffer=ArcPointer(_Buffer[Self.dtype](ptr, True)),
         )
+
+    @staticmethod
+    def _allocate_on(var layout: TensorLayout, device: Device) raises -> Self:
+        """Uninitialized memory on a device, for at least one element."""
+        if device.is_cpu():
+            return Self._allocate(layout^)
+        comptime if not has_accelerator():
+            raise Error(_NO_GPU)
+        else:
+            var ctx = gpu_context(device)
+            var buffer = ctx.enqueue_create_buffer[Self.dtype](
+                max(layout.size(), 1)
+            )
+            var buf = _Buffer[Self.dtype](buffer^, device)
+            var ptr = buf.ptr
+            return Self(_data=ptr, _layout=layout^, _buffer=ArcPointer(buf^))
+
+    @staticmethod
+    def zeros(shape: List[Int], device: Device) raises -> Self:
+        """A zero-filled row-major tensor on a device.
+
+        Args:
+            shape: The size of each dimension.
+            device: Where the memory is.
+
+        Returns:
+            The new tensor.
+
+        Raises:
+            An error if `device` is a GPU that Ember cannot use.
+        """
+        if device.is_cpu():
+            return Self(shape)
+        var tensor = Self._allocate_on(TensorLayout(shape), device)
+        tensor.fill(0)
+        return tensor^
 
     @staticmethod
     def uninitialized(shape: List[Int]) -> Self:
@@ -263,17 +333,130 @@ struct Tensor[dtype: DType](Copyable):
         return tensor^
 
     def fill(mut self, value: Scalar[Self.dtype]):
-        """Set every element to one value.
+        """Set every element to one value, on the tensor's device.
 
         Args:
             value: The new value of each element.
         """
+        if self._on_gpu():
+            comptime if not has_accelerator():
+                abort(_NO_GPU)
+            else:
+                try:
+                    var ctx = gpu_context(self.device())
+                    self._gpu_buffer(ctx).enqueue_fill(value)
+                except e:
+                    abort(String("fill of a GPU tensor failed: ", e))
+            return
         for i in range(self.size):
             self._data.unsafe_store(i, value)
 
     def rand(mut self):
-        """Fill with uniform random values in [0, 1)."""
-        random.rand(self._data, self.size)
+        """Fill with uniform random values in [0, 1). CPU only."""
+        random.rand(self._host(), self.size)
+
+    # ===------------------------------------------------------------------=== #
+    # Devices
+    # ===------------------------------------------------------------------=== #
+
+    def device(self) -> Device:
+        """Where the memory of this tensor is.
+
+        Returns:
+            The CPU, or the GPU that holds the memory.
+        """
+        if self._buffer:
+            return self._buffer.value()[].device
+        return Device.cpu()
+
+    @always_inline
+    def _on_gpu(self) -> Bool:
+        if self._buffer:
+            return self._buffer.value()[].device.is_gpu()
+        return False
+
+    @always_inline
+    def _host(self) -> DataPointer[Self.dtype]:
+        """`_data`, after checking that it is host memory. Host code reads
+        the memory only through this or `unsafe_ptr()`."""
+        if self._on_gpu():
+            _not_on_gpu()
+        return self._data
+
+    def _gpu_buffer(self, ctx: DeviceContext) -> DeviceBuffer[Self.dtype]:
+        """A non-owning `DeviceBuffer` over the elements of a contiguous GPU
+        tensor, for copies and kernels."""
+        return DeviceBuffer[Self.dtype](
+            ctx, self._data, max(self.size, 1), owning=False
+        )
+
+    def to(self, device: Device) raises -> Self:
+        """This tensor on a device: itself (a view) if it is there, else a
+        copy.
+
+        The copy finishes before `to` returns, so the source may change
+        afterwards.
+
+        Args:
+            device: Where the result should be.
+
+        Returns:
+            A row-major tensor on `device`.
+
+        Raises:
+            An error if the tensor is not contiguous, if `device` is a GPU
+            that Ember cannot use, or for a copy between two GPUs.
+        """
+        var source = self.device()
+        if source == device:
+            return self.view()
+        if not self.is_contiguous():
+            raise Error("to: the tensor is not contiguous")
+        if source.is_gpu() and device.is_gpu():
+            raise Error(
+                "to: copies between GPUs are not supported; copy to the CPU"
+                " first"
+            )
+        var result = Self._allocate_on(TensorLayout(self.layout.shape), device)
+        if self.size == 0:
+            return result^
+        comptime if not has_accelerator():
+            raise Error(_NO_GPU)
+        else:
+            var gpu = device if device.is_gpu() else source
+            var ctx = gpu_context(gpu)
+            if device.is_gpu():
+                ctx.enqueue_copy(result._gpu_buffer(ctx), self._data)
+            else:
+                ctx.enqueue_copy(result._data, self._gpu_buffer(ctx))
+            ctx.synchronize()
+            return result^
+
+    def cpu(self) raises -> Self:
+        """This tensor in host memory: `to(Device.cpu())`.
+
+        Returns:
+            A view if the tensor is on the CPU, else a copy.
+
+        Raises:
+            An error if the tensor is not contiguous.
+        """
+        return self.to(Device.cpu())
+
+    def gpu(self, index: Int = 0) raises -> Self:
+        """This tensor on a GPU: `to(Device.gpu(index))`.
+
+        Args:
+            index: The number of the GPU.
+
+        Returns:
+            A view if the tensor is on that GPU, else a copy.
+
+        Raises:
+            An error if the tensor is not contiguous or Ember cannot use the
+            GPU.
+        """
+        return self.to(Device.gpu(index))
 
     # ===------------------------------------------------------------------=== #
     # Indexing
@@ -287,14 +470,17 @@ struct Tensor[dtype: DType](Copyable):
 
         The pointer carries the origin of the tensor, so Mojo keeps the
         tensor alive while the pointer is used. It is mutable if the tensor
-        is. There is no bounds check.
+        is. There is no bounds check. The process stops if the tensor is on
+        a GPU: host code cannot read GPU memory.
 
         Returns:
             The pointer.
         """
-        return self._data.unsafe_mut_cast[
-            origin_of(self).mut
-        ]().unsafe_origin_cast[origin_of(self)]()
+        return (
+            self._host()
+            .unsafe_mut_cast[origin_of(self).mut]()
+            .unsafe_origin_cast[origin_of(self)]()
+        )
 
     @always_inline
     def rank(self) -> Int:
@@ -450,7 +636,7 @@ struct Tensor[dtype: DType](Copyable):
         var offset = 0
         for i in range(len(indices)):
             offset += indices[i] * self.layout.strides[i]
-        return self._data.unsafe_load(offset)
+        return self._host().unsafe_load(offset)
 
     def __setitem__(mut self, *indices: Int, val: Scalar[Self.dtype]):
         """Write one element, e.g. `t[i, j] = v`.
@@ -462,7 +648,7 @@ struct Tensor[dtype: DType](Copyable):
         var offset = 0
         for i in range(len(indices)):
             offset += indices[i] * self.layout.strides[i]
-        self._data.unsafe_store(offset, val)
+        self._host().unsafe_store(offset, val)
 
     @always_inline
     def load(self, i: Int) -> Scalar[Self.dtype]:
@@ -478,7 +664,7 @@ struct Tensor[dtype: DType](Copyable):
         Returns:
             The element value.
         """
-        return self._data.unsafe_load(i)
+        return self._host().unsafe_load(i)
 
     @always_inline
     def store(mut self, i: Int, value: Scalar[Self.dtype]):
@@ -488,7 +674,7 @@ struct Tensor[dtype: DType](Copyable):
             i: The offset in elements.
             value: The new value.
         """
-        self._data.unsafe_store(i, value)
+        self._host().unsafe_store(i, value)
 
     def __len__(self) -> Int:
         """Number of elements.
@@ -510,7 +696,7 @@ struct Tensor[dtype: DType](Copyable):
             print(
                 "Warning: item() called on a tensor with", self.size, "elements"
             )
-        return self._data.unsafe_load(0)
+        return self._host().unsafe_load(0)
 
     # ===------------------------------------------------------------------=== #
     # Comparison
@@ -527,8 +713,10 @@ struct Tensor[dtype: DType](Copyable):
         """
         if self.layout.shape != rhs.layout.shape:
             return False
+        var a = self._host()
+        var b = rhs._host()
         for i in range(self.size):
-            if self._data.unsafe_load(i) != rhs._data.unsafe_load(i):
+            if a.unsafe_load(i) != b.unsafe_load(i):
                 return False
         return True
 
@@ -550,7 +738,7 @@ struct Tensor[dtype: DType](Copyable):
     @always_inline
     def _binary[f: BinaryFn[Self.dtype]](self, rhs: Self) -> Self:
         var result = Self.uninitialized(self.layout.shape)
-        binary[f](result._data, self._data, rhs._data, self.size)
+        binary[f](result._data, self._host(), rhs._host(), self.size)
         return result^
 
     @always_inline
@@ -558,7 +746,7 @@ struct Tensor[dtype: DType](Copyable):
         f: BinaryFn[Self.dtype]
     ](self, rhs: Scalar[Self.dtype]) -> Self:
         var result = Self.uninitialized(self.layout.shape)
-        binary_scalar[f](result._data, self._data, rhs, self.size)
+        binary_scalar[f](result._data, self._host(), rhs, self.size)
         return result^
 
     def __add__(self, rhs: Self) -> Self:
@@ -700,7 +888,7 @@ struct Tensor[dtype: DType](Copyable):
                 " elements into a tensor of ",
                 result.size,
             )
-        unsafe_memcpy(dest=result._data, src=self._data, count=self.size)
+        unsafe_memcpy(dest=result._data, src=self._host(), count=self.size)
         return result^
 
     def T(self) raises -> Self:
@@ -748,12 +936,26 @@ struct Tensor[dtype: DType](Copyable):
         if rank == 2:
             transpose_2d(
                 result._data,
-                self._data,
+                self._host(),
                 new_shape[0],
                 new_shape[1],
                 src_strides[0],
                 src_strides[1],
             )
         else:
-            copy_strided(result._data, self._data, new_shape, src_strides)
+            copy_strided(result._data, self._host(), new_shape, src_strides)
         return result^
+
+
+comptime _NO_GPU = (
+    "Ember was compiled without GPU support: Mojo found no GPU when it"
+    " compiled Ember"
+)
+
+
+@no_inline
+def _not_on_gpu():
+    abort(
+        "host code read a GPU tensor: this operation runs on the CPU only."
+        " Copy the tensor with .cpu() first."
+    )
