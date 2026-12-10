@@ -355,6 +355,63 @@ struct Tensor[dtype: DType](Copyable):
             _buffer=self._buffer.copy(),
         )
 
+    def is_contiguous(self) -> Bool:
+        """Whether the elements are row-major with no gaps.
+
+        Returns:
+            True if the strides are those of a new tensor of this shape.
+        """
+        var stride = 1
+        for d in reversed(range(self.rank())):
+            if self.layout.shape[d] != 1 and self.layout.strides[d] != stride:
+                return False
+            stride *= self.layout.shape[d]
+        return True
+
+    def view(self, shape: List[Int]) raises -> Self:
+        """The same elements in a new shape, without a copy.
+
+        As `torch.Tensor.view`: the view shares the memory of `self` and
+        keeps it alive.
+
+        Args:
+            shape: The new size of each dimension, with the same number of
+                elements.
+
+        Returns:
+            A row-major tensor that shares the memory of `self`.
+
+        Raises:
+            An error if `self` is not contiguous or the number of elements
+            differs.
+        """
+        var layout = TensorLayout(shape)
+        if layout.size() != self.size:
+            raise Error(
+                "view: cannot view ",
+                self.size,
+                " elements as a tensor of ",
+                layout.size(),
+            )
+        if not self.is_contiguous():
+            raise Error("view: the tensor is not contiguous")
+        return Self(
+            _data=self._data, _layout=layout^, _buffer=self._buffer.copy()
+        )
+
+    def _prefix_view(self, shape: List[Int]) -> Self:
+        """A row-major view of the first elements of a contiguous tensor.
+
+        Internal: lets kernels reuse one buffer for chunks of different
+        sizes. The caller ensures that `self` is contiguous and holds at
+        least the elements of `shape`.
+        """
+        return Self(
+            _data=self._data,
+            _layout=TensorLayout(shape),
+            _buffer=self._buffer.copy(),
+        )
+
     @always_inline
     def _unsafe_slice(self, i: Int, j: Int, rows: Int, cols: Int) -> Self:
         """Like `slice`, but the view does not keep the memory alive.

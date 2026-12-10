@@ -17,17 +17,25 @@ def reshape[
         shape: The new shape, with the same number of elements.
 
     Returns:
-        A copy of `x` with the new shape.
+        `x` with the new shape: a view without a copy if `x` is contiguous,
+        otherwise a copy.
 
     Raises:
         An error if the number of elements differs.
     """
-    return tape.record(
-        "reshape", [x], tape[x].reshape(shape), _reshape_backward[dtype]
+    var y = (
+        tape[x]
+        .view(shape) if tape[x]
+        .is_contiguous() else tape[x]
+        .reshape(shape)
     )
+    return tape.record("reshape", [x], y^, _reshape_backward[dtype])
 
 
 def _reshape_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
     var x = tape.nodes[i].inputs[0]
     var y = tape.nodes[i].output
-    tape.accumulate(x, tape.grad(y).reshape(tape[x].layout.shape))
+    ref dy = tape.grad(y)
+    var shape = tape[x].layout.shape.copy()
+    var dx = dy.view(shape) if dy.is_contiguous() else dy.reshape(shape)
+    tape.accumulate(x, dx^)

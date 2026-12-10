@@ -582,6 +582,21 @@ struct Tape[dtype: DType](Sized):
                 total += self._values[v].size
         return total * size_of[Scalar[Self.dtype]]()
 
+    def value_bytes(self) -> Int:
+        """The memory of all values on the tape, kept or not.
+
+        Parameters are not counted: they are memory of their layers. A view,
+        such as the output of `reshape`, counts as its own memory.
+
+        Returns:
+            The bytes of the values.
+        """
+        var total = 0
+        for v in range(len(self._values)):
+            if self._param_of[v] < 0:
+                total += self._values[v].size
+        return total * size_of[Scalar[Self.dtype]]()
+
     def grad_bytes(self) -> Int:
         """The memory of the gradients that the backward pass wrote.
 

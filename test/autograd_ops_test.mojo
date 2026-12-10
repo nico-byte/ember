@@ -4,8 +4,10 @@ from ember.autograd import (
     Tape,
     Value,
     add,
+    conv2d,
     cross_entropy,
     linear,
+    max_pool2d,
     mean,
     mse,
     mul,
@@ -33,6 +35,7 @@ def check_op[
     torch_fn: PythonObject,
     arrays: PythonObject,
     leaves: List[Bool],
+    atol: Float64 = 1e-5,
 ) raises:
     """Compare an operation with torch: the output and every input gradient.
 
@@ -45,6 +48,7 @@ def check_op[
         torch_fn: The torch function that takes the same inputs.
         arrays: A Python list of NumPy float32 arrays, one per input.
         leaves: For each input, True if it needs a gradient.
+        atol: The absolute tolerance of each element.
     """
     var np = Python.import_module("numpy")
     var torch = Python.import_module("torch")
@@ -65,7 +69,7 @@ def check_op[
         tensors.append(leaf(arrays[i], leaves[i]))
     var out = f(tape, values)
     var t_out = call(torch_fn, tensors)
-    check_tensor(results, name + ": forward", tape[out], t_out)
+    check_tensor(results, name + ": forward", tape[out], t_out, atol)
 
     var shape = Python.list()
     for d in tape[out].layout.shape:
@@ -77,7 +81,9 @@ def check_op[
     for i in range(len(leaves)):
         var label = String(name, ": grad of input ", i)
         if leaves[i]:
-            check_tensor(results, label, tape.grad(values[i]), tensors[i].grad)
+            check_tensor(
+                results, label, tape.grad(values[i]), tensors[i].grad, atol
+            )
         else:
             results.assert_close(
                 Float64(tape.has_grad(values[i])), 0, label + " (none)"
@@ -151,6 +157,130 @@ def _mse(mut t: Tape[F32], v: List[Value]) raises -> Value:
 
 def _reshape(mut t: Tape[F32], v: List[Value]) raises -> Value:
     return reshape(t, v[0], [6, 10])
+
+
+def _conv_pad1(mut t: Tape[F32], v: List[Value]) raises -> Value:
+    return conv2d(t, v[0], v[1], v[2], padding=1)
+
+
+def _conv_stride2(mut t: Tape[F32], v: List[Value]) raises -> Value:
+    return conv2d(t, v[0], v[1], stride=2)
+
+
+def _conv_stride2_pad2(mut t: Tape[F32], v: List[Value]) raises -> Value:
+    return conv2d(t, v[0], v[1], v[2], stride=2, padding=2)
+
+
+def _pool2(mut t: Tape[F32], v: List[Value]) raises -> Value:
+    return max_pool2d(t, v[0], 2)
+
+
+def _pool3_stride2(mut t: Tape[F32], v: List[Value]) raises -> Value:
+    return max_pool2d(t, v[0], 3, 2)
+
+
+def _conv_pool_flatten(mut t: Tape[F32], v: List[Value]) raises -> Value:
+    var y = max_pool2d(t, conv2d(t, v[0], v[1], v[2], padding=1), 2)
+    var n = t[y].layout.shape[0]
+    return reshape(t, y, [n, t[y].size // n])
+
+
+def check_conv_ops(mut results: TensorTestResults) raises:
+    """Convolution and max pooling against torch."""
+    print("\nTest: conv2d and max_pool2d vs torch.autograd")
+    var np = Python.import_module("numpy")
+    var F = Python.import_module("torch.nn.functional")
+    var ev = Python.evaluate
+
+    check_op[_conv_pad1](
+        results,
+        "conv2d, 3x3, padding 1, bias",
+        ev(
+            "lambda x, w, b: __import__('torch').nn.functional.conv2d(x, w,"
+            " b, padding=1)"
+        ),
+        _list(_randn(3, 2, 7, 9), _randn(5, 2, 3, 3), _randn(5)),
+        [True, True, True],
+    )
+    check_op[_conv_stride2](
+        results,
+        "conv2d, 3x3, stride 2, no bias",
+        ev(
+            "lambda x, w: __import__('torch').nn.functional.conv2d(x, w,"
+            " stride=2)"
+        ),
+        _list(_randn(2, 3, 8, 7), _randn(4, 3, 3, 3)),
+        [True, True],
+    )
+    check_op[_conv_stride2_pad2](
+        results,
+        "conv2d, 5x5, stride 2, padding 2",
+        ev(
+            "lambda x, w, b: __import__('torch').nn.functional.conv2d(x, w,"
+            " b, stride=2, padding=2)"
+        ),
+        _list(_randn(2, 2, 9, 10), _randn(3, 2, 5, 5), _randn(3)),
+        [True, True, True],
+    )
+    check_op[_conv_pad1](
+        results,
+        "conv2d, input needs no grad",
+        ev(
+            "lambda x, w, b: __import__('torch').nn.functional.conv2d(x, w,"
+            " b, padding=1)"
+        ),
+        _list(_randn(3, 2, 7, 9), _randn(5, 2, 3, 3), _randn(5)),
+        [False, True, True],
+    )
+    # (72 + 6) x 900 elements per image: chunks of 14 images, the last one
+    # smaller.
+    # Each weight gradient sums 36,000 products of about 190 in size, so
+    # float32 rounding allows about 1e-3 where they cancel; torch's own
+    # float32 result differs from float64 by as much.
+    check_op[_conv_pad1](
+        results,
+        "conv2d, three chunks",
+        ev(
+            "lambda x, w, b: __import__('torch').nn.functional.conv2d(x, w,"
+            " b, padding=1)"
+        ),
+        _list(_randn(40, 8, 30, 30), _randn(6, 8, 3, 3), _randn(6)),
+        [True, True, True],
+        atol=1e-2,
+    )
+    check_op[_pool2](
+        results,
+        "max_pool2d, 2x2, odd width",
+        ev("lambda x: __import__('torch').nn.functional.max_pool2d(x, 2)"),
+        _list(_randn(3, 4, 8, 9)),
+        [True],
+    )
+    check_op[_pool3_stride2](
+        results,
+        "max_pool2d, 3x3, stride 2, overlapping",
+        ev("lambda x: __import__('torch').nn.functional.max_pool2d(x, 3, 2)"),
+        _list(_randn(2, 3, 9, 9)),
+        [True],
+    )
+    # After ReLU many windows are all zero: the first one gets the gradient.
+    check_op[_pool2](
+        results,
+        "max_pool2d, ties",
+        ev("lambda x: __import__('torch').nn.functional.max_pool2d(x, 2)"),
+        _list(np.maximum(_randn(3, 4, 8, 8), np.float32(0.8))),
+        [True],
+    )
+    check_op[_conv_pool_flatten](
+        results,
+        "conv2d, max_pool2d and reshape",
+        ev(
+            "lambda x, w, b: __import__('torch').nn.functional.max_pool2d("
+            "__import__('torch').nn.functional.conv2d(x, w, b, padding=1),"
+            " 2).flatten(1)"
+        ),
+        _list(_randn(4, 3, 10, 10), _randn(8, 3, 3, 3), _randn(8)),
+        [True, True, True],
+    )
 
 
 def check_all_ops(mut results: TensorTestResults) raises:
@@ -440,6 +570,7 @@ def autograd_ops_test() raises:
     check_graph_output(results)
     check_param_lifetime(results)
     check_all_ops(results)
+    check_conv_ops(results)
     check_mlp(results)
     check_shape_errors(results)
     results.print_summary()

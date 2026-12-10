@@ -55,3 +55,38 @@ def parallel_vectorize[
         vectorize[simd_width](end - start, shifted)
 
     parallelize(task, tasks, tasks)
+
+
+@always_inline
+def parallel_for[
+    func: def(idx: Int) -> None, //
+](count: Int, work_per_item: Int, body: func):
+    """Call `body(i)` for i in [0, count), split into contiguous chunks on
+    all cores.
+
+    Each call must be independent of the others. With fewer than
+    `PARALLEL_GRAIN` elements of work in total, the loop runs on the calling
+    thread.
+
+    Parameters:
+        func: The type of the loop body.
+
+    Args:
+        count: The number of calls.
+        work_per_item: About how many elements one call reads or writes.
+        body: The loop body.
+    """
+    var tasks = min(
+        num_logical_cores(), count, (count * work_per_item) // PARALLEL_GRAIN
+    )
+    if tasks <= 1:
+        for i in range(count):
+            body(i)
+        return
+    var per_task = (count + tasks - 1) // tasks
+
+    def task(t: Int) {imm body, imm per_task, imm count}:
+        for i in range(t * per_task, min(count, (t + 1) * per_task)):
+            body(i)
+
+    parallelize(task, tasks, tasks)

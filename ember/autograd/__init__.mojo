@@ -14,6 +14,7 @@ tape.backward(loss)
 
 from .tape import BackwardFn, Node, Tape, Value
 from .add import add
+from .conv import conv2d, max_pool2d
 from .cross_entropy import cross_entropy
 from .linear import linear
 from .mse import mse
