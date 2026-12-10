@@ -2,6 +2,37 @@
 
 All changes to Ember, by version. `scripts/release.py` writes this file from the git history. Do not edit it by hand.
 
+## [0.2.0](https://github.com/nico-byte/ember/releases/tag/v0.2.0) - 2026-12-10
+
+- Add a Python training API and the Mojo layers it wraps ([8e39906](https://github.com/nico-byte/ember/commit/8e39906b2dd5b511f1907d9d85eeb188ad963e67))
+- Update the roadmap and give autograd its own docs section ([5632705](https://github.com/nico-byte/ember/commit/5632705eb1fd0d2bb6fc7cb6f1e22bf313abff16))
+- Speed up conv2d: shifted-plane im2col and one backward pass ([ac0c453](https://github.com/nico-byte/ember/commit/ac0c45374ac4666727b978fd9f7d29938d465e3b))
+- Reuse gradient memory in elementwise backward functions ([f5ca9d0](https://github.com/nico-byte/ember/commit/f5ca9d02730f83e3f7e803d7d4a39df86a1dc04f))
+- Add an in-place ReLU and use it in the CNNs ([039e1f2](https://github.com/nico-byte/ember/commit/039e1f294dd634d9f65896a512f75d0c60a27d47))
+- Free tape values and gradients during the backward pass ([ee958a6](https://github.com/nico-byte/ember/commit/ee958a6b6917c5508301cb22755468daeee6476d))
+- Speed up conv2d by splitting the batch across cores ([e4b9d6d](https://github.com/nico-byte/ember/commit/e4b9d6d477d5ac90cf1462aaa33f522842dd6e00))
+- Add conv2d and max_pool2d, and a small MNIST CNN ([0b18d2a](https://github.com/nico-byte/ember/commit/0b18d2a4ac85c642b2e43a30e87ddea2d0d088c1))
+- Keep dataset images as bytes and convert each batch ([91619fa](https://github.com/nico-byte/ember/commit/91619fa1a557be9145bbe77bb5bfae44a1ea0380))
+- License Ember under the Apache License 2.0 ([694f570](https://github.com/nico-byte/ember/commit/694f5704af3a925cb1a867b95e51bf102b72d642))
+- Reference-count tensor memory and tie unsafe_ptr() to its tensor ([221c220](https://github.com/nico-byte/ember/commit/221c220c3033276873f2cfba7755274087238d90))
+- Keep skipped and pull request docs runs out of the pages concurrency group ([e3c9083](https://github.com/nico-byte/ember/commit/e3c9083f302a410fdef59b58a52f575e71ee6470))
+- Reference-count parameter memory so the tape and optimizers keep it alive ([c6ef2cf](https://github.com/nico-byte/ember/commit/c6ef2cf11ee45c4f0937083def64244db817c01a))
+- Show the tape: kept values in summary(), DOT and JSON export, and a viewer ([f9ebdd8](https://github.com/nico-byte/ember/commit/f9ebdd81b3e6b64cbfcfe19980e725d3a347de9b))
+- Pick the matmul thread grid by estimated time ([40271ef](https://github.com/nico-byte/ember/commit/40271ef8902414a45e136ada7c79ec154f4e1188))
+- Train on the tape: Parameter, Module, step() and zero_grad() ([b784662](https://github.com/nico-byte/ember/commit/b784662991408512c9287e67a8f08070bcc5f873))
+- Add matmul_tn, accumulating matmuls and parallel elementwise loops ([88deeec](https://github.com/nico-byte/ember/commit/88deeec9f3b057805274370586bbb64b3173d9b5))
+- Add the first autograd operations ([ccc5a30](https://github.com/nico-byte/ember/commit/ccc5a30c28820256e1d9b2f82aaed260fdcac18c))
+- Add the autograd tape core ([47642b7](https://github.com/nico-byte/ember/commit/47642b74d7c1eff38cce92b5b6fa19bd39eceaa6))
+- Add the Adam optimizer ([28c0281](https://github.com/nico-byte/ember/commit/28c0281ff801e323711e174c8b19e8d43cf09be2))
+- Replace sgd_step with an Optimizer trait and an SGD struct ([a5c1abf](https://github.com/nico-byte/ember/commit/a5c1abf1cfa208680ea40d49210ba4c97ddf4f3c))
+- Move the SGD update from Linear to ember.optim ([4b0b7ec](https://github.com/nico-byte/ember/commit/4b0b7ecb0b97a853d5204f7a207668eb2c4cc317))
+- Rename LayoutTensor to TensorLayout and make DataPointer internal ([23302d9](https://github.com/nico-byte/ember/commit/23302d95a850b11832b4f945d2a1ea176c8be1bd))
+- Split tensor.mojo into layout, kernels and ember.interop ([e05c769](https://github.com/nico-byte/ember/commit/e05c769753215ca9f7b4e43de87bdf4feb36f2e2))
+- Split the matmul into ops and ember/kernels/cpu ([02d2b37](https://github.com/nico-byte/ember/commit/02d2b37de17db3985289941178b2ce031e362195))
+- Add a pre-push hook that checks release tags and the Python bindings ([393cfe6](https://github.com/nico-byte/ember/commit/393cfe699bbd9f8c1076fc55dadf0a485dc7b106))
+- Add a Python bindings page that tracks coverage and unreleased changes ([5909f3e](https://github.com/nico-byte/ember/commit/5909f3e3352e75ec3a8286f56f76037c27f1477e))
+- Create a GitHub release with the wheel and sdist for each version tag ([3dd8b75](https://github.com/nico-byte/ember/commit/3dd8b754df4c941c393546d109f0c7821b83c965))
+
 ## [0.1.0](https://github.com/nico-byte/ember/releases/tag/v0.1.0) - 2026-12-09
 
 - Keep LF line endings in the working tree on every system ([c0a6729](https://github.com/nico-byte/ember/commit/c0a6729948c50feade1bf300a744af26004f5f42))
