@@ -6,7 +6,7 @@ the output tensor and run a formula over every element.
 
 from ember.tensor import Tensor
 from ember.kernels.cpu import activation
-from ember.kernels.cpu.elementwise import binary, unary
+from ember.kernels.cpu.elementwise import binary, unary, unary_inplace
 
 
 def relu[dtype: DType](x: Tensor[dtype]) -> Tensor[dtype]:
@@ -26,6 +26,23 @@ def relu[dtype: DType](x: Tensor[dtype]) -> Tensor[dtype]:
         output.unsafe_ptr(), x.unsafe_ptr(), x.size
     )
     return output^
+
+
+def relu_[dtype: DType](mut x: Tensor[dtype]) raises:
+    """ReLU in place: x = max(0, x), without a new tensor.
+
+    Args:
+        x: The tensor to change. It must be contiguous.
+
+    Parameters:
+        dtype: The element type.
+
+    Raises:
+        An error if `x` is not contiguous.
+    """
+    if not x.is_contiguous():
+        raise Error("relu_: the tensor is not contiguous")
+    unary_inplace[activation.relu[dtype, ...]](x.unsafe_ptr(), x.size)
 
 
 def relu_backward[

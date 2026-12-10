@@ -10,6 +10,6 @@ from .matmul import (
     matmul_nt_into,
     matmul_tn_into,
 )
-from .activation import relu, relu_backward, sigmoid, tanh
+from .activation import relu, relu_, relu_backward, sigmoid, tanh
 from .conv import conv2d, max_pool2d
 from .gather import gather_rows

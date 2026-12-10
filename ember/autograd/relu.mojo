@@ -1,6 +1,8 @@
 """ReLU on the tape."""
 
 from ember.autograd.tape import Tape, Value
+from ember.kernels.cpu import activation
+from ember.kernels.cpu.elementwise import unary_inplace
 from ember.ops.activation import relu as relu_eager, relu_backward
 
 
@@ -26,6 +28,51 @@ def relu[dtype: DType, //](mut tape: Tape[dtype], x: Value) raises -> Value:
         relu_eager(tape[x]),
         _relu_backward[dtype],
         keep_output=True,
+    )
+
+
+def relu_[dtype: DType, //](mut tape: Tape[dtype], x: Value) raises -> Value:
+    """ReLU that overwrites its input, as `torch.relu_`.
+
+    The output takes the memory of `x`, so the step holds one tensor
+    instead of two. Use it after an operation whose output nothing else
+    reads, such as a convolution. `x` is freed: reading it later gives an
+    empty tensor, and an operation that uses it raises an error.
+
+    Parameters:
+        dtype: The element type.
+
+    Args:
+        tape: The tape.
+        x: The input: the output of an operation that no recorded backward
+            function keeps.
+
+    Returns:
+        The output, with the shape of `x`.
+
+    Raises:
+        An error if `x` is an input, leaf or parameter, is kept or retained,
+        is not contiguous, or if the backward pass already ran.
+    """
+    if tape._backward_done:
+        raise Error("relu_: the backward pass already ran; call reset()")
+    if not tape._is_output[x.id]:
+        raise Error(
+            "relu_: ", tape.name(x), " is not the output of an operation"
+        )
+    if tape._retained[x.id] or tape._kept()[x.id]:
+        raise Error(
+            "relu_: a backward function or retain() keeps ", tape.name(x)
+        )
+    if not tape._values[x.id].is_contiguous():
+        raise Error("relu_: ", tape.name(x), " is not contiguous")
+    unary_inplace[activation.relu[dtype, ...]](
+        tape._values[x.id].unsafe_ptr(), tape._values[x.id].size
+    )
+    var y = tape._values[x.id].view()
+    tape._free(x)
+    return tape.record(
+        "relu_", [x], y^, _relu_backward[dtype], keep_output=True
     )
 
 

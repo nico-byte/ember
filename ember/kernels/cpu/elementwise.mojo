@@ -55,6 +55,27 @@ def unary[
 
 
 @always_inline
+def unary_inplace[
+    dtype: DType, //, f: UnaryFn[dtype]
+](dst: MutPointer[Scalar[dtype], _], size: Int):
+    """Write dst[i] = f(dst[i]) for `size` contiguous elements.
+
+    Parameters:
+        dtype: The element type.
+        f: The function.
+
+    Args:
+        dst: The input and the output.
+        size: The number of elements.
+    """
+
+    def body[w: Int](i: Int) {imm dst}:
+        dst.unsafe_store(i, f[w](dst.unsafe_load[width=w](i)))
+
+    parallel_vectorize[simd_width_of[dtype]()](size, body)
+
+
+@always_inline
 def binary[
     dtype: DType, //, f: BinaryFn[dtype]
 ](

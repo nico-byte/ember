@@ -19,7 +19,7 @@ from .cross_entropy import cross_entropy
 from .linear import linear
 from .mse import mse
 from .mul import mul
-from .relu import relu
+from .relu import relu, relu_
 from .reshape import reshape
 from .sigmoid import sigmoid
 from .sum import mean, sum

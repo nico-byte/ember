@@ -14,7 +14,7 @@ from std.sys.defines import get_defined_int
 import std.random as random
 from std.time import perf_counter
 
-from ember import Tensor, relu
+from ember import Tensor, relu_
 from ember.autograd import Tape, Value
 import ember.autograd as ag
 from ember.interop import numpy_view
@@ -69,18 +69,20 @@ struct CNN(Module):
 
     def __call__(self, mut tape: Tape[F32], x: Value) raises -> Value:
         """Logits [batch, 10] from images [batch, 1, 28, 28]."""
-        var h = ag.max_pool2d(tape, ag.relu(tape, self.conv1(tape, x)), 2)
-        h = ag.max_pool2d(tape, ag.relu(tape, self.conv2(tape, h)), 2)
+        var h = ag.max_pool2d(tape, ag.relu_(tape, self.conv1(tape, x)), 2)
+        h = ag.max_pool2d(tape, ag.relu_(tape, self.conv2(tape, h)), 2)
         var n = tape[h].layout.shape[0]
         h = ag.reshape(tape, h, [n, 64 * 7 * 7])
-        return self.fc2(tape, ag.relu(tape, self.fc1(tape, h)))
+        return self.fc2(tape, ag.relu_(tape, self.fc1(tape, h)))
 
     def predict(self, x: Tensor[F32]) raises -> Tensor[F32]:
         """The logits without a tape, for evaluation."""
-        var h = max_pool2d(relu(self.conv1.forward(x)), 2)
-        h = max_pool2d(relu(self.conv2.forward(h)), 2)
+        var h = max_pool2d(_relu(self.conv1.forward(x)), 2)
+        h = max_pool2d(_relu(self.conv2.forward(h)), 2)
         var n = h.layout.shape[0]
-        return self.fc2.forward(relu(self.fc1.forward(h.view([n, 64 * 7 * 7]))))
+        return self.fc2.forward(
+            _relu(self.fc1.forward(h.view([n, 64 * 7 * 7])))
+        )
 
     def parameters(self) -> List[ParamRef[F32]]:
         var params = self.conv1.parameters()
@@ -88,6 +90,12 @@ struct CNN(Module):
         params.extend(self.fc1.parameters())
         params.extend(self.fc2.parameters())
         return params^
+
+
+def _relu(var x: Tensor[F32]) raises -> Tensor[F32]:
+    """ReLU in place on a tensor that nothing else uses."""
+    relu_(x)
+    return x^
 
 
 def train_step(

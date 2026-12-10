@@ -12,6 +12,7 @@ from ember.autograd import (
     mse,
     mul,
     relu,
+    relu_,
     reshape,
     sigmoid,
     sum,
@@ -576,6 +577,76 @@ def check_param_lifetime(mut results: TensorTestResults) raises:
     results.assert_close(Float64(params[0].tensor().load(0)), 0.5, "value kept")
 
 
+def _linear_relu_(mut t: Tape[F32], v: List[Value]) raises -> Value:
+    return relu_(t, linear(t, v[0], v[1], v[2]))
+
+
+def _conv_relu_(mut t: Tape[F32], v: List[Value]) raises -> Value:
+    return relu_(t, conv2d(t, v[0], v[1], v[2], padding=1))
+
+
+def check_relu_inplace(mut results: TensorTestResults) raises:
+    """relu_ against torch, the memory it saves and the uses it refuses."""
+    print("\nTest: relu_ in place")
+    var ev = Python.evaluate
+    check_op[_linear_relu_](
+        results,
+        "relu_ after linear",
+        ev(
+            "lambda x, w, b: __import__('torch').relu_("
+            "__import__('torch').nn.functional.linear(x, w, b))"
+        ),
+        _list(_randn(5, 11), _randn(7, 11), _randn(7)),
+        [True, True, True],
+    )
+    check_op[_conv_relu_](
+        results,
+        "relu_ after conv2d",
+        ev(
+            "lambda x, w, b: __import__('torch').relu_("
+            "__import__('torch').nn.functional.conv2d(x, w, b, padding=1))"
+        ),
+        _list(_randn(2, 3, 6, 6), _randn(4, 3, 3, 3), _randn(4)),
+        [True, True, True],
+    )
+
+    # The output shares the input's memory: one tensor instead of two.
+    var tape = Tape[F32]()
+    var x = tape.leaf(Tensor[F32]([4, 6], 1.0), name="x")
+    var w = tape.leaf(Tensor[F32]([5, 6], -0.5), name="w")
+    var z = linear(tape, x, w)
+    var before = tape.peak_bytes()
+    var y = relu_(tape, z)
+    results.assert_close(
+        Float64(tape.peak_bytes()), Float64(before), "no extra memory"
+    )
+    results.assert_close(Float64(tape[z].size), 0, "input freed")
+    results.assert_close(Float64(tape[y].load(3)), 0, "output relu'd")
+
+    # Refused: an input or leaf, a kept value, a retained value, a used one.
+    var refused = 0
+    try:
+        _ = relu_(tape, x)
+    except:
+        refused += 1
+    var h = relu(tape, linear(tape, x, w))  # relu keeps h
+    try:
+        _ = relu_(tape, h)
+    except:
+        refused += 1
+    var r = linear(tape, x, w)
+    tape.retain(r)
+    try:
+        _ = relu_(tape, r)
+    except:
+        refused += 1
+    try:
+        _ = linear(tape, z, w)  # z was overwritten by relu_
+    except:
+        refused += 1
+    results.assert_close(Float64(refused), 4, "refused uses")
+
+
 def check_freeing(mut results: TensorTestResults) raises:
     """The backward pass frees what it no longer needs and keeps the rest."""
     print("\nTest: backward frees values and gradients")
@@ -635,6 +706,7 @@ def autograd_ops_test() raises:
     check_all_ops(results)
     check_conv_ops(results)
     check_freeing(results)
+    check_relu_inplace(results)
     check_mlp(results)
     check_shape_errors(results)
     results.print_summary()

@@ -173,6 +173,11 @@ pass uses this to free memory, as PyTorch frees its saved tensors:
   gradient, as `retain_grad` does in PyTorch. `tape.shape(v)` gives the shape of a freed
   value.
 
+`ag.relu_(tape, x)` overwrites `x` in place, as `torch.relu_`, so a convolution and its ReLU
+hold one tensor instead of two. It frees `x`, and it raises an error if `x` is an input, a
+leaf, a parameter, retained, not contiguous, or kept by a recorded backward function: then
+overwriting it would change a value that the backward pass reads.
+
 Thus a backward function must read only the values that it keeps. For the SD19 CNN at batch
 128, the tape held 1.09 GB at the end of the backward pass before this change: 545 MB of
 values and 545 MB of gradients. Now the peak is 545 MB, at the end of the forward pass.
