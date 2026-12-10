@@ -36,7 +36,7 @@ Mean GFLOP/s for square float32 matrices on a Ryzen 7 9850X3D (8 cores, AVX-512)
 
 The [benchmarks page](performance/benchmarks.md) gives the method, more libraries and the
 full curve. A 16384-1024-10 network on [NIST SD19 digits](experiments/sd19.md) trains in
-4.5 s per epoch in 1.4 GB with Ember, and in 14.6 s in 1.7 GB with PyTorch.
+4.1 s per epoch in 1.4 GB with Ember, and in 13.4 s in 1.7 GB with PyTorch.
 
 ## Where to go next
 
