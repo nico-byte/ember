@@ -1,7 +1,7 @@
 [project]
 name = "ember-mojo"
 version = "0.1.0"
-description = "Fast matrix products for NumPy, written in Mojo"
+description = "Matrix products and PyTorch-style neural network training for NumPy, written in Mojo"
 readme = "python/README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]

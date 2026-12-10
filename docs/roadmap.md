@@ -91,7 +91,7 @@ Limits of the series for Ember:
 - Higher-order derivatives.
 - In-place changes to recorded values. This is a rule; there is no version counter. `relu_`
   refuses a value that a backward function reads.
-- Hooks, and Python bindings for the tape.
+- Hooks.
 - A fused SGD update in the weight-gradient GEMM. It is faster, but only for plain SGD, and it
   goes around the `Optimizer` interface. All optimizers get the gradient.
 - Buffer reuse across steps: the allocator already does it (see above).

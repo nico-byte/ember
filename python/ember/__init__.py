@@ -1,4 +1,5 @@
-"""Ember: fast matrix products for NumPy arrays, written in Mojo.
+"""Ember: matrix products, automatic differentiation and neural network
+training on NumPy arrays, written in Mojo.
 
 The first import compiles the Mojo kernel for the CPU of this machine. This
 takes a few seconds. Later imports use the compiled file from a cache.
@@ -9,23 +10,67 @@ takes a few seconds. Later imports use the compiled file from a cache.
     >>> c = ember.matmul(a, b)        # same as a @ b
     >>> w = np.random.rand(10, 256).astype(np.float32)
     >>> y = ember.matmul_nt(a, w)     # same as a @ w.T, w is not copied
+
+Training runs on a tape (see `ember.Tape`):
+
+    >>> model = ember.Sequential(ember.Linear(256, 64), ember.ReLU(), ember.Linear(64, 10))
+    >>> opt = ember.Adam(model.parameters(), lr=1e-3)
+    >>> tape = ember.Tape()
+    >>> loss = ember.cross_entropy(model(tape.input(a)), labels)
+    >>> tape.backward(loss)
+    >>> opt.step(); opt.zero_grad(); tape.reset()
 """
 
 from __future__ import annotations
 
+import warnings
 from importlib.metadata import PackageNotFoundError, version
 
 import mojo.importer  # noqa: F401  (registers the import hook for .mojo files)
 import numpy as np
 
-from . import _ext  # compiled from _ext.mojo on the first import
+with warnings.catch_warnings():
+    # Python 3.12+ warns that the Mojo types (Tape, Parameter, ...) have no
+    # __module__; the bindings cannot set one.
+    warnings.filterwarnings("ignore", "builtin type", DeprecationWarning)
+    from . import _ext  # compiled from _ext.mojo on the first import
+from ._api import *
 
 try:
     __version__ = version("ember-mojo")
 except PackageNotFoundError:  # running from a source tree
     __version__ = "0.0.0"
 
-__all__ = ["__version__", "matmul", "matmul_nt"]
+# The names of _api.__all__ are listed too: docs/gen_bindings.py reads this list.
+__all__ = [
+    "SGD",
+    "Adam",
+    "Conv2d",
+    "Flatten",
+    "Linear",
+    "MaxPool2d",
+    "Module",
+    "Parameter",
+    "ReLU",
+    "Sequential",
+    "Sigmoid",
+    "Tanh",
+    "Tape",
+    "Value",
+    "__version__",
+    "conv2d",
+    "cross_entropy",
+    "linear",
+    "matmul",
+    "matmul_nt",
+    "max_pool2d",
+    "mse",
+    "relu",
+    "relu_",
+    "seed",
+    "sigmoid",
+    "tanh",
+]
 
 _FLOAT_TYPES = (np.dtype(np.float32), np.dtype(np.float64))
 

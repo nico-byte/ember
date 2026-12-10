@@ -52,7 +52,8 @@ def relu_[dtype: DType, //](mut tape: Tape[dtype], x: Value) raises -> Value:
 
     Raises:
         An error if `x` is an input, leaf or parameter, is kept or retained,
-        is not contiguous, or if the backward pass already ran.
+        is not contiguous, shares its memory with another tensor (e.g. the
+        output of `reshape`), or if the backward pass already ran.
     """
     if tape._backward_done:
         raise Error("relu_: the backward pass already ran; call reset()")
@@ -66,6 +67,12 @@ def relu_[dtype: DType, //](mut tape: Tape[dtype], x: Value) raises -> Value:
         )
     if not tape._values[x.id].is_contiguous():
         raise Error("relu_: ", tape.name(x), " is not contiguous")
+    if not tape._values[x.id]._is_sole_owner():
+        # A view, e.g. from `reshape`: overwriting it would change the value
+        # it views, which a backward function may read.
+        raise Error(
+            "relu_: ", tape.name(x), " shares its memory with another tensor"
+        )
     unary_inplace[activation.relu[dtype, ...]](
         tape._values[x.id].unsafe_ptr(), tape._values[x.id].size
     )

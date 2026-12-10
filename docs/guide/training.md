@@ -18,6 +18,24 @@ A model implements the `Module` trait: `__call__` applies the layers on a tape, 
 `parameters()` collects their parameters. `fc1(tape, x)` records the layer on the tape. For
 evaluation without a tape, `fc1.forward(batch)` takes and returns tensors.
 
+For a plain stack of layers, `Sequential` saves the struct. It holds the layers of `ember.nn`:
+`Linear`, `Conv2d`, `MaxPool2d`, `ReLU`, `Sigmoid`, `Tanh` and `Flatten`.
+
+```mojo
+from ember.nn import Linear, ReLU, Sequential, seed
+
+seed(42)  # the same weights on every run
+var model = Sequential[F32]()
+model.append(Linear[F32](784, 128))
+model.append(ReLU[F32](inplace=True))
+model.append(Linear[F32](128, 10))
+var logits = model(tape, x)          # on a tape
+var out = model.forward(batch)       # without a tape
+```
+
+A layer of your own needs a model struct, as above: `Sequential` stores its layers in a
+`Variant`, so it only knows the layers of `ember.nn`.
+
 ## One training step
 
 The tape records each operation of the forward pass. `tape.backward(loss)` then runs the

@@ -17,9 +17,16 @@ pip install ember-mojo
 import numpy as np, ember
 c = ember.matmul(a, b)      # a @ b for float32/float64 arrays
 y = ember.matmul_nt(a, w)   # a @ w.T without copying w.T
+
+# Training: layers, a tape for the gradients, and an optimizer
+model = ember.Sequential(ember.Linear(784, 128), ember.ReLU(), ember.Linear(128, 10))
+opt = ember.Adam(model.parameters(), lr=1e-3)
+tape = ember.Tape()
+loss = ember.cross_entropy(model(tape.input(x)), labels)
+tape.backward(loss); opt.step(); opt.zero_grad(); tape.reset()
 ```
 
-The first import compiles the kernel for your CPU (about 4 s). See
+The first import compiles Ember for your CPU (a few seconds). See
 [Use Ember from Python](https://nico-byte.github.io/ember/getting-started/python/).
 
 ## What's in it
@@ -31,8 +38,11 @@ The first import compiles the kernel for your CPU (about 4 s). See
   for `a @ b.T` without copying `b.T`.
 - `autograd.Tape`: reverse-mode automatic differentiation. The forward pass records each
   operation on a tape, and `tape.backward(loss)` writes the gradients into the parameters.
-- `nn.Linear` and the `nn.Module` trait for models. `optim.SGD` and `optim.Adam` update
-  the parameters from their gradients.
+- `nn.Linear`, `nn.Conv2d`, `nn.MaxPool2d`, `nn.ReLU` (also in place), `nn.Sigmoid`,
+  `nn.Tanh`, `nn.Flatten`, `nn.Sequential` and the `nn.Module` trait for models; MSE and
+  cross-entropy losses. `optim.SGD` and `optim.Adam`
+  update the parameters from their gradients.
+- The same training API from Python, on NumPy arrays (`pip install ember-mojo`).
 
 ```mojo
 from ember import Tensor, matmul

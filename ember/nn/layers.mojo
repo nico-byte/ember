@@ -1,0 +1,342 @@
+"""Layers without parameters: activations, pooling and flattening.
+
+They let a model be a list of layers, as in `Sequential`. Each one has the
+`__call__(tape, x)` of the `Module` trait and a `forward(tensor)` for use
+without a tape.
+"""
+
+from ember.autograd import max_pool2d, relu, relu_, reshape, sigmoid, tanh
+from ember.autograd.tape import Tape, Value
+from ember.nn.module import Module
+from ember.nn.param import ParamRef
+from ember.ops.activation import relu as relu_eager
+from ember.ops.activation import sigmoid as sigmoid_eager
+from ember.ops.activation import tanh as tanh_eager
+from ember.ops.conv import max_pool2d as max_pool2d_eager
+from ember.tensor import Tensor
+
+
+struct ReLU[dtype_: DType](Copyable, Module, Writable):
+    """The ReLU activation max(0, x), as `torch.nn.ReLU`.
+
+    Parameters:
+        dtype_: The element type.
+    """
+
+    comptime dtype = Self.dtype_
+    """The element type."""
+
+    var inplace: Bool
+    """If True, the layer overwrites its input on a tape (`relu_`)."""
+
+    def __init__(out self, *, inplace: Bool = False):
+        """Create the layer.
+
+        Args:
+            inplace: If True, use `relu_` on a tape. It saves the memory of
+                one activation, and refuses inputs that other operations
+                still read.
+        """
+        self.inplace = inplace
+
+    def __call__(self, mut tape: Tape[Self.dtype], x: Value) raises -> Value:
+        """Apply the layer on a tape.
+
+        Args:
+            tape: The tape.
+            x: The input.
+
+        Returns:
+            The output.
+
+        Raises:
+            An error if `inplace` is True and `relu_` refuses `x`.
+        """
+        if self.inplace:
+            return relu_(tape, x)
+        return relu(tape, x)
+
+    def forward(self, input: Tensor[Self.dtype]) -> Tensor[Self.dtype]:
+        """Apply the layer without a tape.
+
+        Args:
+            input: The input.
+
+        Returns:
+            A new tensor.
+        """
+        return relu_eager(input)
+
+    def parameters(self) -> List[ParamRef[Self.dtype]]:
+        """The layer has no parameters.
+
+        Returns:
+            An empty list.
+        """
+        return List[ParamRef[Self.dtype]]()
+
+    def write_to(self, mut writer: Some[Writer]):
+        """Write the layer as text.
+
+        Args:
+            writer: The destination.
+        """
+        writer.write("ReLU(inplace=True)" if self.inplace else "ReLU()")
+
+
+struct Sigmoid[dtype_: DType](Copyable, Defaultable, Module, Writable):
+    """The sigmoid activation 1 / (1 + exp(-x)), as `torch.nn.Sigmoid`.
+
+    Parameters:
+        dtype_: The element type.
+    """
+
+    comptime dtype = Self.dtype_
+    """The element type."""
+
+    def __init__(out self):
+        """Create the layer."""
+        pass
+
+    def __call__(self, mut tape: Tape[Self.dtype], x: Value) raises -> Value:
+        """Apply the layer on a tape.
+
+        Args:
+            tape: The tape.
+            x: The input.
+
+        Returns:
+            The output.
+
+        Raises:
+            An error if `x` is not on the tape.
+        """
+        return sigmoid(tape, x)
+
+    def forward(self, input: Tensor[Self.dtype]) -> Tensor[Self.dtype]:
+        """Apply the layer without a tape.
+
+        Args:
+            input: The input.
+
+        Returns:
+            A new tensor.
+        """
+        return sigmoid_eager(input)
+
+    def parameters(self) -> List[ParamRef[Self.dtype]]:
+        """The layer has no parameters.
+
+        Returns:
+            An empty list.
+        """
+        return List[ParamRef[Self.dtype]]()
+
+    def write_to(self, mut writer: Some[Writer]):
+        """Write the layer as text.
+
+        Args:
+            writer: The destination.
+        """
+        writer.write("Sigmoid()")
+
+
+struct Tanh[dtype_: DType](Copyable, Defaultable, Module, Writable):
+    """The tanh activation, as `torch.nn.Tanh`.
+
+    Parameters:
+        dtype_: The element type.
+    """
+
+    comptime dtype = Self.dtype_
+    """The element type."""
+
+    def __init__(out self):
+        """Create the layer."""
+        pass
+
+    def __call__(self, mut tape: Tape[Self.dtype], x: Value) raises -> Value:
+        """Apply the layer on a tape.
+
+        Args:
+            tape: The tape.
+            x: The input.
+
+        Returns:
+            The output.
+
+        Raises:
+            An error if `x` is not on the tape.
+        """
+        return tanh(tape, x)
+
+    def forward(self, input: Tensor[Self.dtype]) -> Tensor[Self.dtype]:
+        """Apply the layer without a tape.
+
+        Args:
+            input: The input.
+
+        Returns:
+            A new tensor.
+        """
+        return tanh_eager(input)
+
+    def parameters(self) -> List[ParamRef[Self.dtype]]:
+        """The layer has no parameters.
+
+        Returns:
+            An empty list.
+        """
+        return List[ParamRef[Self.dtype]]()
+
+    def write_to(self, mut writer: Some[Writer]):
+        """Write the layer as text.
+
+        Args:
+            writer: The destination.
+        """
+        writer.write("Tanh()")
+
+
+struct MaxPool2d[dtype_: DType](Copyable, Module, Writable):
+    """Max pooling over square windows of NCHW images, as
+    `torch.nn.MaxPool2d` without padding.
+
+    Parameters:
+        dtype_: The element type.
+    """
+
+    comptime dtype = Self.dtype_
+    """The element type."""
+
+    var kernel: Int
+    """The height and width of each window."""
+    var stride: Int
+    """The step between windows."""
+
+    def __init__(out self, kernel: Int, stride: Int = 0):
+        """Create the layer.
+
+        Args:
+            kernel: The height and width of each window.
+            stride: The step between windows; 0 means `kernel`.
+        """
+        self.kernel = kernel
+        self.stride = stride if stride > 0 else kernel
+
+    def __call__(self, mut tape: Tape[Self.dtype], x: Value) raises -> Value:
+        """Apply the layer on a tape.
+
+        Args:
+            tape: The tape.
+            x: The input, [batch, channels, height, width].
+
+        Returns:
+            The output, [batch, channels, out_h, out_w].
+
+        Raises:
+            An error if `x` is not 4D or smaller than a window.
+        """
+        return max_pool2d(tape, x, self.kernel, self.stride)
+
+    def forward(self, input: Tensor[Self.dtype]) raises -> Tensor[Self.dtype]:
+        """Apply the layer without a tape.
+
+        Args:
+            input: The input, [batch, channels, height, width].
+
+        Returns:
+            A new tensor, [batch, channels, out_h, out_w].
+
+        Raises:
+            An error if `input` is not 4D or smaller than a window.
+        """
+        return max_pool2d_eager(input, self.kernel, self.stride)
+
+    def parameters(self) -> List[ParamRef[Self.dtype]]:
+        """The layer has no parameters.
+
+        Returns:
+            An empty list.
+        """
+        return List[ParamRef[Self.dtype]]()
+
+    def write_to(self, mut writer: Some[Writer]):
+        """Write the layer as text, e.g. `MaxPool2d(2, stride=2)`.
+
+        Args:
+            writer: The destination.
+        """
+        writer.write("MaxPool2d(", self.kernel, ", stride=", self.stride, ")")
+
+
+def _flat_shape(shape: List[Int]) raises -> List[Int]:
+    if len(shape) == 0:
+        raise Error("Flatten: the input has no batch dimension")
+    var features = 1
+    for i in range(1, len(shape)):
+        features *= shape[i]
+    return [shape[0], features]
+
+
+struct Flatten[dtype_: DType](Copyable, Defaultable, Module, Writable):
+    """Reshape [batch, ...] to [batch, features], as `torch.nn.Flatten`.
+
+    Parameters:
+        dtype_: The element type.
+    """
+
+    comptime dtype = Self.dtype_
+    """The element type."""
+
+    def __init__(out self):
+        """Create the layer."""
+        pass
+
+    def __call__(self, mut tape: Tape[Self.dtype], x: Value) raises -> Value:
+        """Apply the layer on a tape.
+
+        Args:
+            tape: The tape.
+            x: The input, [batch, ...].
+
+        Returns:
+            The output, [batch, features].
+
+        Raises:
+            An error if `x` has no dimensions.
+        """
+        return reshape(tape, x, _flat_shape(tape.shape(x)))
+
+    def forward(self, input: Tensor[Self.dtype]) raises -> Tensor[Self.dtype]:
+        """Apply the layer without a tape.
+
+        Args:
+            input: The input, [batch, ...].
+
+        Returns:
+            A view of `input` if it is contiguous, else a copy.
+
+        Raises:
+            An error if `input` has no dimensions.
+        """
+        var shape = _flat_shape(input.layout.shape)
+        if input.is_contiguous():
+            return input.view(shape)
+        return input.reshape(shape)
+
+    def parameters(self) -> List[ParamRef[Self.dtype]]:
+        """The layer has no parameters.
+
+        Returns:
+            An empty list.
+        """
+        return List[ParamRef[Self.dtype]]()
+
+    def write_to(self, mut writer: Some[Writer]):
+        """Write the layer as text.
+
+        Args:
+            writer: The destination.
+        """
+        writer.write("Flatten()")

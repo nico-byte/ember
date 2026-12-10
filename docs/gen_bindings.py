@@ -258,6 +258,7 @@ def build(doc_json: Path, offline: bool = False) -> tuple[str, list[str]]:
 
     for name in sorted(set(entries) - set(api)):
         problems.append(f"`{name}` is in bindings.toml but is no public Mojo name.")
+    # Every Python name wraps a Mojo name: Python gets no API of its own.
     bound_names = {e.get("python") for e in entries.values()}
     for name in sorted(exports - bound_names - {"__version__"}):
         problems.append(
@@ -314,7 +315,8 @@ def build(doc_json: Path, offline: bool = False) -> tuple[str, list[str]]:
         "",
         (
             "1. Wrap the Mojo function in `python/ember/_ext.mojo` and add a Python "
-            "function to `python/ember/__init__.py` and its `__all__`."
+            "function to `python/ember/_api.py` (or `__init__.py`) and to `__all__` "
+            "in `python/ember/__init__.py`."
         ),
         (
             "2. Set the entry in `python/bindings.toml` to "

@@ -1,0 +1,403 @@
+"""Tests for the training API: tape, layers, losses and optimizers.
+
+The NumPy tests run everywhere. The tests marked `torch` compare whole
+models with PyTorch and are skipped where it is not installed.
+
+Run them against a built wheel with `make test-python`.
+"""
+
+import numpy as np
+import pytest
+
+import ember
+
+RNG = np.random.default_rng(7)
+TOL = {"rtol": 1e-4, "atol": 1e-5}
+
+
+def rand(*shape):
+    return RNG.standard_normal(shape).astype(np.float32)
+
+
+def softmax(z):
+    e = np.exp(z - z.max(axis=1, keepdims=True))
+    return e / e.sum(axis=1, keepdims=True)
+
+
+def conv_reference(x, w, b, stride, padding):
+    """A direct NumPy convolution, NCHW."""
+    n, _, h, wd = x.shape
+    oc, _, k, _ = w.shape
+    xp = np.pad(x, ((0, 0), (0, 0), (padding, padding), (padding, padding)))
+    oh = (h + 2 * padding - k) // stride + 1
+    ow = (wd + 2 * padding - k) // stride + 1
+    out = np.zeros((n, oc, oh, ow), np.float64)
+    for i in range(oh):
+        for j in range(ow):
+            patch = xp[:, :, i * stride : i * stride + k, j * stride : j * stride + k]
+            out[:, :, i, j] = np.einsum("nckl,ockl->no", patch, w)
+    if b is not None:
+        out += b.reshape(1, -1, 1, 1)
+    return out.astype(np.float32)
+
+
+def pool_reference(x, k, s):
+    n, c, h, w = x.shape
+    oh, ow = (h - k) // s + 1, (w - k) // s + 1
+    out = np.empty((n, c, oh, ow), np.float32)
+    for i in range(oh):
+        for j in range(ow):
+            out[:, :, i, j] = x[:, :, i * s : i * s + k, j * s : j * s + k].max(
+                axis=(2, 3)
+            )
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Functions on arrays
+# --------------------------------------------------------------------------- #
+
+
+def test_activations_on_arrays():
+    x = rand(3, 50)
+    np.testing.assert_allclose(ember.relu(x), np.maximum(x, 0))
+    np.testing.assert_allclose(ember.sigmoid(x), 1 / (1 + np.exp(-x)), **TOL)
+    np.testing.assert_allclose(ember.tanh(x), np.tanh(x), **TOL)
+
+
+@pytest.mark.parametrize(
+    "shape, k, stride, padding, bias",
+    [
+        ((2, 3, 9, 9), 3, 1, 1, True),
+        ((2, 3, 9, 9), 3, 1, 0, False),
+        ((1, 2, 11, 7), 5, 2, 2, True),
+        ((3, 4, 6, 6), 1, 1, 0, True),
+    ],
+)
+def test_conv2d_on_arrays(shape, k, stride, padding, bias):
+    x = rand(*shape)
+    w = rand(5, shape[1], k, k)
+    b = rand(5) if bias else None
+    np.testing.assert_allclose(
+        ember.conv2d(x, w, b, stride=stride, padding=padding),
+        conv_reference(x, w, b, stride, padding),
+        **TOL,
+    )
+
+
+def test_max_pool2d_on_arrays():
+    x = rand(2, 3, 8, 8)
+    np.testing.assert_allclose(ember.max_pool2d(x, 2), pool_reference(x, 2, 2))
+    np.testing.assert_allclose(ember.max_pool2d(x, 3, 1), pool_reference(x, 3, 1))
+
+
+def test_losses_on_arrays():
+    z = rand(16, 10)
+    y = RNG.integers(0, 10, 16)
+    expected = -np.mean(np.log(softmax(z.astype(np.float64))[np.arange(16), y]))
+    assert ember.cross_entropy(z, y) == pytest.approx(expected, rel=1e-5)
+    t = rand(16, 10)
+    assert ember.mse(z, t) == pytest.approx(np.mean((z - t) ** 2), rel=1e-5)
+
+
+# --------------------------------------------------------------------------- #
+# Gradients on a tape
+# --------------------------------------------------------------------------- #
+
+
+def test_linear_cross_entropy_gradients():
+    x, w, b = rand(8, 5), rand(3, 5), rand(1, 3)
+    y = RNG.integers(0, 3, 8)
+    tape = ember.Tape()
+    xv, wv, bv = tape.leaf(x), tape.leaf(w), tape.leaf(b)
+    loss = ember.cross_entropy(ember.linear(xv, wv, bv), y)
+    tape.backward(loss)
+
+    z = x @ w.T + b
+    dz = softmax(z)
+    dz[np.arange(8), y] -= 1
+    dz /= 8
+    assert loss.item() == pytest.approx(
+        -np.mean(np.log(softmax(z)[np.arange(8), y])), rel=1e-5
+    )
+    np.testing.assert_allclose(wv.grad, dz.T @ x, **TOL)
+    np.testing.assert_allclose(bv.grad, dz.sum(axis=0, keepdims=True), **TOL)
+    np.testing.assert_allclose(xv.grad, dz @ w, **TOL)
+
+
+@pytest.mark.parametrize(
+    "op, derivative",
+    [
+        ("relu", lambda x: (x > 0).astype(np.float32)),
+        ("sigmoid", lambda x: (s := 1 / (1 + np.exp(-x))) * (1 - s)),
+        ("tanh", lambda x: 1 - np.tanh(x) ** 2),
+    ],
+)
+def test_activation_gradients(op, derivative):
+    x = rand(4, 33)
+    tape = ember.Tape()
+    xv = tape.leaf(x)
+    getattr(ember, op)(xv).sum().backward()
+    np.testing.assert_allclose(xv.grad, derivative(x), **TOL)
+
+
+def test_add_mul_mean_mse_reshape():
+    a, b, t = rand(4, 6), rand(4, 6), rand(3, 8)
+    tape = ember.Tape()
+    av, bv = tape.leaf(a), tape.leaf(b)
+    loss = ember.mse((av * bv + av).reshape(3, -1), t)
+    tape.backward(loss)
+    d = 2 * ((a * b + a).reshape(3, 8) - t) / t.size
+    d = d.reshape(4, 6)
+    np.testing.assert_allclose(av.grad, d * (b + 1), **TOL)
+    np.testing.assert_allclose(bv.grad, d * a, **TOL)
+
+    tape.reset()
+    av = tape.leaf(a)
+    av.mean().backward()
+    np.testing.assert_allclose(av.grad, np.full_like(a, 1 / a.size))
+
+
+def test_conv_gradients_by_finite_differences():
+    # tanh keeps the loss smooth, so central differences are accurate.
+    x = rand(2, 2, 6, 6)
+    w = rand(3, 2, 3, 3) * 0.3
+    r = rand(2, 3, 3, 3)
+
+    def run(x_array, w_array):
+        tape = ember.Tape()
+        xv, wv = tape.leaf(x_array), tape.leaf(w_array)
+        loss = (
+            ember.tanh(ember.conv2d(xv, wv, stride=2, padding=1)) * tape.input(r)
+        ).sum()
+        tape.backward(loss)
+        return loss.item(), xv.grad, wv.grad
+
+    _, dx, dw = run(x, w)
+    eps = 1e-2
+    for array, grad, slot in [(x, dx, 0), (w, dw, 1)]:
+        for idx in [(0, 0, 1, 1), (1, 1, 2, 0), (2, 1, 0, 2)][: 2 + slot]:
+            if any(i >= s for i, s in zip(idx, array.shape)):
+                continue
+            plus, minus = array.copy(), array.copy()
+            plus[idx] += eps
+            minus[idx] -= eps
+            args_p = (plus, w) if slot == 0 else (x, plus)
+            args_m = (minus, w) if slot == 0 else (x, minus)
+            numeric = (run(*args_p)[0] - run(*args_m)[0]) / (2 * eps)
+            assert grad[idx] == pytest.approx(numeric, rel=2e-2, abs=5e-3)
+
+
+def test_max_pool2d_gradient():
+    x = rand(2, 3, 6, 6)
+    tape = ember.Tape()
+    xv = tape.leaf(x)
+    up = rand(2, 3, 3, 3)
+    (ember.max_pool2d(xv, 2) * tape.input(up)).sum().backward()
+    expected = np.zeros_like(x)
+    for i in range(3):
+        for j in range(3):
+            window = x[:, :, 2 * i : 2 * i + 2, 2 * j : 2 * j + 2].reshape(2, 3, 4)
+            arg = window.argmax(axis=2)
+            for n in range(2):
+                for c in range(3):
+                    a, b = divmod(int(arg[n, c]), 2)
+                    expected[n, c, 2 * i + a, 2 * j + b] = up[n, c, i, j]
+    np.testing.assert_allclose(xv.grad, expected, **TOL)
+
+
+# --------------------------------------------------------------------------- #
+# Tape behaviour
+# --------------------------------------------------------------------------- #
+
+
+def test_freed_and_retained_values():
+    tape = ember.Tape()
+    x = tape.input(rand(4, 5))
+    fc = ember.Linear(5, 3)
+    h = fc(x)
+    kept = ember.tanh(fc(x)).retain()
+    loss = (h + kept).sum()
+    tape.backward(loss)
+    assert kept.numpy().shape == (4, 3)
+    assert kept.grad is not None
+    with pytest.raises(Exception, match="freed"):
+        h.numpy()
+    assert loss.item() == pytest.approx(float(loss.numpy()))
+    assert tape.memory()["peak"] > 0
+    assert "linear" in tape.summary()
+
+
+def test_stale_values_and_mixed_tapes():
+    tape, other = ember.Tape(), ember.Tape()
+    x = tape.input(rand(2, 2))
+    with pytest.raises(ValueError, match="different tapes"):
+        x + other.input(rand(2, 2))
+    tape.reset()
+    with pytest.raises(ValueError, match="reset"):
+        x.relu()
+
+
+def test_relu_inplace_refuses_inputs():
+    tape = ember.Tape()
+    x = tape.input(rand(3, 3))
+    with pytest.raises(Exception, match="relu_"):
+        x.relu_()
+    y = ember.relu_(ember.Linear(3, 3)(x))
+    assert y.shape == (3, 3)
+
+
+def test_input_is_converted():
+    tape = ember.Tape()
+    x = tape.input(np.arange(12, dtype=np.int64).reshape(3, 4)[:, ::2])
+    np.testing.assert_array_equal(x.numpy(), [[0, 2], [4, 6], [8, 10]])
+
+
+# --------------------------------------------------------------------------- #
+# Layers and optimizers
+# --------------------------------------------------------------------------- #
+
+
+def test_layers_on_arrays_match_the_tape():
+    ember.seed(1)
+    model = ember.Sequential(
+        ember.Conv2d(1, 4, 3, padding=1),
+        ember.ReLU(),
+        ember.MaxPool2d(2),
+        ember.Flatten(),
+        ember.Linear(64, 10),
+        ember.Sigmoid(),
+    )
+    x = rand(3, 1, 8, 8)
+    tape = ember.Tape()
+    np.testing.assert_allclose(model(x), model(tape.input(x)).numpy(), **TOL)
+    assert len(model.parameters()) == 4
+    assert [p.shape for p in model.parameters()] == [
+        (4, 1, 3, 3),
+        (4,),
+        (10, 64),
+        (1, 10),
+    ]
+
+
+def test_state_dict_round_trip():
+    a, b = ember.Linear(4, 2), ember.Linear(4, 2)
+    b.load_state_dict(a.state_dict())
+    x = rand(5, 4)
+    np.testing.assert_array_equal(a(x), b(x))
+    with pytest.raises(ValueError):
+        a.weight.assign(np.zeros((3, 3), np.float32))
+
+
+def test_sgd_step():
+    p = ember.Parameter(rand(3, 4))
+    before = p.numpy()
+    tape = ember.Tape()
+    x = rand(2, 4)
+    ember.linear(tape.input(x), p).sum().backward()
+    opt = ember.SGD([p], lr=0.1)
+    grad = p.grad
+    np.testing.assert_allclose(grad, np.tile(x.sum(axis=0), (3, 1)), **TOL)
+    opt.step()
+    np.testing.assert_allclose(p.numpy(), before - 0.1 * grad, **TOL)
+    opt.zero_grad()
+    assert p.grad is None or not np.any(p.grad)
+
+
+def test_adam_first_step():
+    p = ember.Parameter(rand(5, 3))
+    before = p.numpy()
+    tape = ember.Tape()
+    ember.linear(tape.input(rand(4, 3)), p).sum().backward()
+    g = p.grad
+    ember.Adam([p], lr=0.01).step()
+    # After one step m̂ = g and v̂ = g², so the step is lr * g / (|g| + eps).
+    np.testing.assert_allclose(p.numpy(), before - 0.01 * g / (np.abs(g) + 1e-8), **TOL)
+
+
+def test_gradients_accumulate_until_zero_grad():
+    fc = ember.Linear(3, 2)
+    x = rand(4, 3)
+    for _ in range(2):
+        tape = ember.Tape()
+        fc(tape.input(x)).sum().backward()
+    np.testing.assert_allclose(fc.bias.grad, np.full((1, 2), 8.0), **TOL)
+
+
+def test_training_reduces_the_loss():
+    ember.seed(3)
+    x = rand(128, 2)
+    y = (x[:, 0] * x[:, 1] > 0).astype(np.int64)  # XOR of the signs
+    model = ember.Sequential(ember.Linear(2, 32), ember.Tanh(), ember.Linear(32, 2))
+    opt = ember.Adam(model.parameters(), lr=0.05)
+    tape = ember.Tape()
+    losses = []
+    for _ in range(150):
+        loss = ember.cross_entropy(model(tape.input(x)), y)
+        tape.backward(loss)
+        losses.append(loss.item())
+        opt.step()
+        opt.zero_grad()
+        tape.reset()
+    assert losses[-1] < 0.25 * losses[0]
+    assert np.mean(model(x).argmax(axis=1) == y) > 0.9
+
+
+def test_optimizer_errors():
+    with pytest.raises(ValueError):
+        ember.SGD([], lr=0.1)
+    with pytest.raises(TypeError):
+        ember.SGD([np.zeros(3)], lr=0.1)
+
+
+# --------------------------------------------------------------------------- #
+# Against PyTorch
+# --------------------------------------------------------------------------- #
+
+
+def test_cnn_matches_torch():
+    torch = pytest.importorskip("torch")
+    ember.seed(5)
+    model = ember.Sequential(
+        ember.Conv2d(1, 6, 5, padding=2),
+        ember.ReLU(inplace=True),
+        ember.MaxPool2d(2),
+        ember.Conv2d(6, 8, 3, stride=2),
+        ember.ReLU(),
+        ember.Flatten(),
+        ember.Linear(72, 10),
+    )
+    ref = torch.nn.Sequential(
+        torch.nn.Conv2d(1, 6, 5, padding=2),
+        torch.nn.ReLU(),
+        torch.nn.MaxPool2d(2),
+        torch.nn.Conv2d(6, 8, 3, stride=2),
+        torch.nn.ReLU(),
+        torch.nn.Flatten(),
+        torch.nn.Linear(72, 10),
+    )
+    with torch.no_grad():
+        for p, q in zip(model.parameters(), ref.parameters()):
+            q.copy_(torch.from_numpy(p.numpy()).reshape(q.shape))
+    x = rand(4, 1, 14, 14)
+    y = RNG.integers(0, 10, 4)
+
+    opt = ember.SGD(model.parameters(), lr=0.1)
+    ref_opt = torch.optim.SGD(ref.parameters(), lr=0.1)
+    for _ in range(3):
+        tape = ember.Tape()
+        loss = ember.cross_entropy(model(tape.input(x)), y)
+        tape.backward(loss)
+        ref_loss = torch.nn.functional.cross_entropy(
+            ref(torch.from_numpy(x)), torch.from_numpy(y)
+        )
+        ref_opt.zero_grad()
+        ref_loss.backward()
+        assert loss.item() == pytest.approx(ref_loss.item(), rel=1e-4)
+        for p, q in zip(model.parameters(), ref.parameters()):
+            np.testing.assert_allclose(
+                p.grad.reshape(q.shape), q.grad.numpy(), rtol=1e-3, atol=1e-5
+            )
+        opt.step()
+        opt.zero_grad()
+        ref_opt.step()

@@ -682,7 +682,13 @@ def check_relu_inplace(mut results: TensorTestResults) raises:
         _ = linear(tape, z, w)  # z was overwritten by relu_
     except:
         refused += 1
-    results.assert_close(Float64(refused), 4, "refused uses")
+    # A view of a kept value: sigmoid keeps its output s.
+    var s = sigmoid(tape, linear(tape, x, w))
+    try:
+        _ = relu_(tape, reshape(tape, s, [20]))
+    except:
+        refused += 1
+    results.assert_close(Float64(refused), 5, "refused uses")
 
 
 def check_grad_reuse(mut results: TensorTestResults) raises:

@@ -6,7 +6,19 @@ from ember.ops import gather_rows
 import ember.autograd as ag
 from ember.autograd import Tape
 from ember.interop import from_numpy, numpy_view
-from ember.nn import Linear, ParamRef, cross_entropy
+from ember.nn import (
+    Conv2d,
+    Flatten,
+    Linear,
+    MaxPool2d,
+    ParamRef,
+    ReLU,
+    Sequential,
+    Sigmoid,
+    Tanh,
+    cross_entropy,
+    seed,
+)
 from ember.optim import SGD, Adam
 from test.utils.compare import check_tensor as _check, to_numpy as _to_numpy
 from test.utils.test_results import TensorTestResults
@@ -412,6 +424,84 @@ def check_adam_against_torch(mut results: TensorTestResults) raises:
     _check(results, "Adam bias after 5 steps", layer.bias.value, b)
 
 
+def _max_diff(a: Tensor[F32], b: Tensor[F32]) raises -> Float64:
+    if a.layout.shape != b.layout.shape:
+        return 1e9
+    var ac = a.reshape(a.layout.shape.copy())
+    var bc = b.reshape(b.layout.shape.copy())
+    var worst = 0.0
+    for i in range(ac.size):
+        worst = max(worst, abs(Float64(ac.load(i)) - Float64(bc.load(i))))
+    return worst
+
+
+def _cnn() -> Sequential[F32]:
+    var model = Sequential[F32]()
+    model.append(Conv2d[F32](1, 4, 3, padding=1))
+    model.append(ReLU[F32](inplace=True))
+    model.append(MaxPool2d[F32](2))
+    model.append(Flatten[F32]())
+    model.append(Linear[F32](4 * 4 * 4, 8))
+    model.append(Tanh[F32]())
+    model.append(Linear[F32](8, 3))
+    model.append(Sigmoid[F32]())
+    return model^
+
+
+def check_sequential(mut results: TensorTestResults) raises:
+    """Sequential and the layers without parameters: tape vs eager, seed."""
+    print("\nTest: Sequential, ReLU, Sigmoid, Tanh, MaxPool2d, Flatten, seed")
+    seed(11)
+    var model = _cnn()
+    seed(11)
+    var same = _cnn()
+    results.assert_close(Float64(len(model)), 8, "Sequential length")
+    results.assert_close(
+        Float64(len(model.parameters())), 6, "Sequential parameters"
+    )
+    results.assert_close(
+        _max_diff(
+            model.parameters()[4].tensor(), same.parameters()[4].tensor()
+        ),
+        0,
+        "seed gives the same weights",
+    )
+
+    var x = Tensor[F32]([5, 1, 8, 8])
+    x.rand()
+    x = x - 0.5
+    var eager = model.forward(x)
+    results.assert_shape_equal(eager.layout.shape, [5, 3], "eager shape")
+
+    var tape = Tape[F32]()
+    var y = model(tape, tape.input(x.copy()))
+    results.assert_close(
+        _max_diff(tape[y], eager), 0, "tape equals eager", atol=1e-6
+    )
+
+    # Gradients reach every parameter.
+    tape.backward(ag.sum(tape, y))
+    var with_grad = 0
+    for p in model.parameters():
+        if p.has_grad():
+            with_grad += 1
+    results.assert_close(
+        Float64(with_grad), 6, "every parameter has a gradient"
+    )
+
+    var text = String(model)
+    results.assert_close(
+        Float64(
+            Int(
+                "ReLU(inplace=True)" in text
+                and "MaxPool2d(2, stride=2)" in text
+            )
+        ),
+        1,
+        "Sequential text",
+    )
+
+
 def nn_test() raises:
     var results = TensorTestResults()
     check_mlp_against_autograd(results)
@@ -425,6 +515,7 @@ def nn_test() raises:
     check_grad_accumulation(results)
     check_cross_entropy_errors(results)
     check_adam_against_torch(results)
+    check_sequential(results)
     results.print_summary()
     if results.failed > 0:
         raise Error(String(results.failed) + " nn checks failed")
