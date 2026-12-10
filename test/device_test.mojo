@@ -1,5 +1,13 @@
 from ember import Device, Tensor, gpu_count, relu, relu_
-from ember.ops import relu_backward, sigmoid, tanh
+from ember.ops import (
+    max_pool2d,
+    max_pool2d_backward,
+    relu_backward,
+    sigmoid,
+    sum,
+    sum_rows,
+    tanh,
+)
 from test.utils.test_results import TensorTestResults
 
 comptime F32 = DType.float32
@@ -177,12 +185,91 @@ def check_gpu_elementwise(mut results: TensorTestResults) raises:
     )
 
 
+def check_gpu_reductions(mut results: TensorTestResults) raises:
+    if gpu_count() == 0:
+        print("\nSkipped: GPU reductions (no GPU)")
+        return
+    print("\nTest: reductions on the GPU")
+    # Around one block of 256 threads, and more blocks than the first pass.
+    for n in [1, 255, 256, 257, 300001]:
+        var a = Tensor[F32]([n])
+        a.rand()
+        var gpu = sum(a.gpu())
+        results.assert_close(
+            Float64(Int(gpu.device() == Device.gpu())), 1, "sum on the GPU"
+        )
+        results.assert_close(
+            Float64(gpu.cpu().item()),
+            Float64(sum(a).item()),
+            String("sum n=", n),
+        )
+    # One chunk of rows, several chunks, and few columns.
+    var shapes: List[List[Int]] = [[1, 1], [128, 10], [7, 3001], [5000, 3]]
+    for s in shapes:
+        var m = Tensor[F32](s)
+        m.rand()
+        results.assert_close(
+            _max_relative(sum_rows(m), sum_rows(m.gpu())),
+            0,
+            String("sum_rows ", s[0], "x", s[1]),
+            atol=1e-5,
+        )
+
+
+def check_gpu_pooling(mut results: TensorTestResults) raises:
+    if gpu_count() == 0:
+        print("\nSkipped: GPU pooling (no GPU)")
+        return
+    print("\nTest: max pooling on the GPU")
+    # [batch, channels, height, width, kernel, stride]: the 2x2 case, odd
+    # sizes, a stride larger than the window, overlapping windows.
+    var cases: List[List[Int]] = [
+        [2, 3, 8, 8, 2, 2],
+        [2, 3, 9, 7, 2, 2],
+        [1, 2, 9, 11, 2, 3],
+        [1, 2, 11, 13, 3, 2],
+        [1, 2, 10, 10, 3, 1],
+    ]
+    for c in cases:
+        var x = Tensor[F32]([c[0], c[1], c[2], c[3]])
+        x.rand()
+        # Four distinct values: many ties inside each window.
+        for i in range(x.size):
+            x.store(i, Float32(Int(x.load(i) * 4)))
+        var y = max_pool2d(x, c[4], c[5])
+        var dy = Tensor[F32](y.layout.shape)
+        dy.rand()
+        var tag = String(" ", c[2], "x", c[3], " k=", c[4], " s=", c[5])
+        results.assert_close(
+            _max_relative(y, max_pool2d(x.gpu(), c[4], c[5])),
+            0,
+            "max_pool2d" + tag,
+        )
+        results.assert_close(
+            _max_relative(
+                max_pool2d_backward(x, dy, c[4], c[5]),
+                max_pool2d_backward(x.gpu(), dy.gpu(), c[4], c[5]),
+            ),
+            0,
+            "max_pool2d_backward" + tag,
+        )
+    var raised = False
+    try:
+        var x = Tensor[F32]([1, 1, 4, 4])
+        _ = max_pool2d_backward(x.gpu(), Tensor[F32]([1, 1, 2, 2]), 2)
+    except:
+        raised = True
+    results.assert_close(Float64(Int(raised)), 1, "mixed devices refused")
+
+
 def device_test() raises:
     var results = TensorTestResults()
     check_device_type(results)
     check_cpu_tensors(results)
     check_gpu_tensors(results)
     check_gpu_elementwise(results)
+    check_gpu_reductions(results)
+    check_gpu_pooling(results)
     results.print_summary()
     if results.failed > 0:
         raise Error(String(results.failed) + " device checks failed")

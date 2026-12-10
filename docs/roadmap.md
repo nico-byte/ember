@@ -78,7 +78,29 @@ The steps:
    (`tanh`) or better. On the RTX 5060 Ti a large `add` moves 340-350 GB/s, 78 % of the
    memory's 448 GB/s; a small one costs about 15 µs, mostly allocating the output, which
    step 2 addresses. Tensors on two devices, or a failed launch, stop the process: these
-   operators cannot raise. Left: reductions and pooling.
+   operators cannot raise.
+
+   Reductions and pooling are in too. `ember.ops.sum` (accumulated in Float64) and `sum_rows`
+   (the bias gradient) run on either device, and so do `max_pool2d` and
+   `max_pool2d_backward`, which raise an error for inputs on two devices. None uses atomics,
+   so each result is the same on every run. Pooling matches the CPU exactly, ties included;
+   `sum_rows` adds the rows in chunks, so it differs from the CPU by rounding (1.2e-5
+   relative over 131,072 rows). On SD19-sized inputs (64 x 16 x 128 x 128):
+
+   | Operation | CPU | GPU | GPU bandwidth |
+   | --------- | --: | --: | ------------: |
+   | `max_pool2d` | 341 µs | 187 µs | 450 GB/s |
+   | `max_pool2d_backward` | 2207 µs | 408 µs | 370 GB/s |
+   | `sum` | 7235 µs | 172 µs | 390 GB/s |
+   | `sum_rows`, 131,072 x 128 | 731 µs | 190 µs | 353 GB/s |
+
+   Against PyTorch 2.15 (CUDA 13.2) on the same card: elementwise operations, `sum` and
+   `sum_rows` run within 3% of it, and max pooling is 1.7x faster forward and 1.8x
+   backward. Elementwise kernels use 16-byte loads when every pointer is 16-byte aligned,
+   as new buffers are; misaligned views fall back to 4-byte loads.
+
+   Step 3 is complete for these operations. The tape, the layers and the optimizers still
+   read host memory: they run on the GPU once the matmul and convolution of step 4 do.
 4. **Matmul and convolution, as structured kernels.** Modular's
    [Structured Mojo Kernels](https://www.modular.com/blog/structured-mojo-kernels-part-1-peak-performance-half-the-code)
    series (four parts, March to April 2026) splits a GPU kernel into three parts with fixed
@@ -120,5 +142,7 @@ Limits of the series for Ember:
 - Elementwise operators do not broadcast and do not check shapes.
 - `copy()`, `reshape()` and the elementwise operators do not support strided views.
 - Only stride-1 convolutions that keep the image size use the fast im2col.
-- On the GPU, only the elementwise operations run; the others stop the process with a
-  message. Only float types were tested.
+- On the GPU, only the elementwise operations, `sum`, `sum_rows` and max pooling run; the
+  others stop the process with a message. Only float types were tested.
+- `ember.ops.sum` of a large tensor on the CPU is a single-threaded Float64 loop (7 ms for
+  16.8 million elements).

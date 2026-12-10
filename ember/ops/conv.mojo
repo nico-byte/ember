@@ -16,7 +16,12 @@ same rows of the input gradient.
 
 from std.algorithm import vectorize
 from std.memory import unsafe_memset_zero
-from std.sys import num_logical_cores, num_physical_cores, simd_width_of
+from std.sys import (
+    has_accelerator,
+    num_logical_cores,
+    num_physical_cores,
+    simd_width_of,
+)
 from max.algorithm import parallelize
 
 from ember.kernels.cpu.conv import (
@@ -27,6 +32,8 @@ from ember.kernels.cpu.conv import (
     max_pool_backward,
 )
 from ember.kernels.cpu.gemm import gemm
+from ember.tensor._gpu import gpu_context
+import ember.kernels.gpu.pool as gpu_pool
 from ember.kernels.cpu.parallel import parallel_for
 from ember.tensor import Tensor, TensorLayout
 
@@ -862,10 +869,17 @@ def max_pool2d[
         An error if the input does not fit.
     """
     var g = pool_geometry(x, kernel, stride if stride > 0 else kernel)
+    var device = x.device()
     var y = Tensor[dtype].uninitialized(
-        [g.batch, g.channels, g.out_h(), g.out_w()]
+        [g.batch, g.channels, g.out_h(), g.out_w()], device
     )
-    max_pool(y.unsafe_ptr(), x.unsafe_ptr(), g)
+    if device.is_cpu():
+        max_pool(y.unsafe_ptr(), x.unsafe_ptr(), g)
+        return y^
+    comptime if has_accelerator():
+        gpu_pool.max_pool(
+            gpu_context(device), y._gpu_ptr(), x._gpu_ptr(), _pool_shape(g)
+        )
     return y^
 
 
@@ -902,6 +916,36 @@ def max_pool2d_backward[
         raise Error(
             "max_pool2d_backward: the gradient ", dy.layout, " does not fit ", g
         )
-    var dx = Tensor[dtype].uninitialized(x.layout.shape)
-    max_pool_backward(dx.unsafe_ptr(), x.unsafe_ptr(), dy.unsafe_ptr(), g)
+    var device = x.device()
+    if dy.device() != device:
+        raise Error(
+            "max_pool2d_backward: the input is on ",
+            device,
+            " and the gradient on ",
+            dy.device(),
+        )
+    var dx = Tensor[dtype].uninitialized(x.layout.shape, device)
+    if device.is_cpu():
+        max_pool_backward(dx.unsafe_ptr(), x.unsafe_ptr(), dy.unsafe_ptr(), g)
+        return dx^
+    comptime if has_accelerator():
+        gpu_pool.max_pool_backward(
+            gpu_context(device),
+            dx._gpu_ptr(),
+            x._gpu_ptr(),
+            dy._gpu_ptr(),
+            _pool_shape(g),
+        )
     return dx^
+
+
+def _pool_shape(g: ConvGeometry) -> gpu_pool.PoolShape:
+    return gpu_pool.PoolShape(
+        g.batch * g.channels,
+        g.height,
+        g.width,
+        g.kernel_h,
+        g.stride,
+        g.out_h(),
+        g.out_w(),
+    )

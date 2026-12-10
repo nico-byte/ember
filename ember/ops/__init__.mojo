@@ -1,5 +1,5 @@
-"""Tensor operations: matrix products, convolution, pooling, activations
-and batch gathering.
+"""Tensor operations: matrix products, convolution, pooling, activations,
+reductions and batch gathering.
 """
 
 from .matmul import (
@@ -11,5 +11,6 @@ from .matmul import (
     matmul_tn_into,
 )
 from .activation import relu, relu_, relu_backward, sigmoid, tanh
-from .conv import conv2d, max_pool2d
+from .conv import conv2d, max_pool2d, max_pool2d_backward
 from .gather import gather_rows
+from .reduce import sum, sum_rows

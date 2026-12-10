@@ -260,6 +260,23 @@ struct Tensor[dtype: DType](Copyable):
         return Self._allocate(TensorLayout(shape))
 
     @staticmethod
+    def uninitialized(shape: List[Int], device: Device) raises -> Self:
+        """Allocate a tensor on a device without zeroing it, for outputs
+        that a kernel fully overwrites.
+
+        Args:
+            shape: The size of each dimension.
+            device: Where the memory is.
+
+        Returns:
+            A new row-major tensor with undefined contents.
+
+        Raises:
+            An error if `device` is a GPU that Ember cannot use.
+        """
+        return Self._allocate_on(TensorLayout(shape), device)
+
+    @staticmethod
     def unsafe_from_pointer(
         data: Pointer[Scalar[Self.dtype], _], var layout: TensorLayout
     ) -> Self:

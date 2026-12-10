@@ -1,0 +1,238 @@
+"""Reductions on the GPU: the sum of all elements, and the sum of the rows
+of a matrix.
+
+`sum_all` runs in two kernels: blocks add strided parts of the input into
+Float64 partial sums, then one block adds the partial sums. No atomics, so
+the result is the same on every run.
+
+Adding every element in Float64, like the CPU `sum_all`, made the sum of
+16.8 million floats take 217 µs on an RTX 5060 Ti, against 170 µs for
+PyTorch, which adds in Float32: each slow Float64 add waited for the one
+before, and the thread's next load waited with it. So each thread loads
+`_UNROLL` vectors at once, adds them in Float32, and adds that to its
+Float64 total. The Float32 rounding is that of a 4-term sum, however large
+the tensor.
+"""
+
+from std.math import ceildiv
+from std.sys import size_of
+
+from max.gpu import block_dim, block_idx, global_idx, grid_dim, thread_idx
+from max.gpu.host import DeviceContext
+import max.gpu.primitives.block as block
+
+from ember.kernels.gpu.elementwise import GpuPointer
+
+comptime _BLOCK = 256
+"""Threads per block."""
+
+comptime _MAX_BLOCKS = 1024
+"""Blocks of the first pass; each thread then adds many elements."""
+
+comptime _WIDTH = 4
+"""Elements per load in the first pass of `sum_all`: 16 bytes of float32."""
+
+comptime _UNROLL = 4
+"""Vectors that a thread loads at once and adds in Float32 before one Float64
+add."""
+
+
+def _partial_sums_kernel[
+    dtype: DType, aligned: Bool
+](partials: GpuPointer[DType.float64], src: GpuPointer[dtype], size: Int64):
+    var n = Int(size)
+    var step = Int(grid_dim.x) * _BLOCK
+    var acc = SIMD[DType.float64, _WIDTH](0)
+    comptime if aligned:
+        # One 16-byte load of `_WIDTH` elements per step; the elements after
+        # the last full vector go to the first threads one by one.
+        comptime align = _WIDTH * size_of[dtype]()
+        comptime part_dtype = (
+            DType.float32 if size_of[dtype]() <= 4 else DType.float64
+        )
+        var vectors = n // _WIDTH
+        var v = Int(global_idx.x)
+        # `_UNROLL` independent loads per step keep several reads in
+        # flight; their sum, in Float32, is one Float64 add.
+        while v + (_UNROLL - 1) * step < vectors:
+            var part = SIMD[part_dtype, _WIDTH](0)
+            comptime for u in range(_UNROLL):
+                part += src.unsafe_load[width=_WIDTH, alignment=align]((v + u * step) * _WIDTH
+                ).cast[part_dtype]()
+            acc += part.cast[DType.float64]()
+            v += _UNROLL * step
+        while v < vectors:
+            acc += src.unsafe_load[width=_WIDTH, alignment=align](v * _WIDTH
+            ).cast[DType.float64]()
+            v += step
+        var tail = vectors * _WIDTH + Int(global_idx.x)
+        if tail < n:
+            acc[0] += Float64(src.unsafe_load(tail))
+    else:
+        var i = Int(global_idx.x)
+        while i < n:
+            acc[0] += Float64(src.unsafe_load(i))
+            i += step
+    var total = block.sum[block_size=_BLOCK, broadcast=False](acc.reduce_add())
+    if thread_idx.x == 0:
+        partials.unsafe_store(Int(block_idx.x), total)
+
+
+def _final_sum_kernel[
+    dtype: DType
+](dst: GpuPointer[dtype], partials: GpuPointer[DType.float64], count: Int64):
+    var acc = Float64(0)
+    var i = Int(thread_idx.x)
+    while i < Int(count):
+        acc += partials.unsafe_load(i)
+        i += _BLOCK
+    var total = block.sum[block_size=_BLOCK, broadcast=False](acc)
+    if thread_idx.x == 0:
+        dst.unsafe_store(0, total.cast[dtype]())
+
+
+def sum_all[
+    dtype: DType, //
+](
+    ctx: DeviceContext,
+    dst: GpuPointer[dtype],
+    src: GpuPointer[dtype],
+    size: Int,
+) raises:
+    """Queue dst[0] = the sum of `size` contiguous elements, accumulated in
+    Float64.
+
+    Parameters:
+        dtype: The element type.
+
+    Args:
+        ctx: The context of the GPU that holds the memory.
+        dst: The output, one element.
+        src: The elements.
+        size: The number of elements.
+
+    Raises:
+        An error if a launch fails.
+    """
+    var blocks = max(1, min(_MAX_BLOCKS, ceildiv(size, _BLOCK * _WIDTH)))
+    # Freed in stream order, after the second kernel has read it.
+    var partials = ctx.enqueue_create_buffer[DType.float64](blocks)
+    var p = partials.unsafe_ptr()
+    if Int(src) % (_WIDTH * size_of[dtype]()) == 0:
+        ctx.enqueue_function[_partial_sums_kernel[dtype, True]](
+            p, src, Int64(size), grid_dim=blocks, block_dim=_BLOCK
+        )
+    else:
+        ctx.enqueue_function[_partial_sums_kernel[dtype, False]](
+            p, src, Int64(size), grid_dim=blocks, block_dim=_BLOCK
+        )
+    ctx.enqueue_function[_final_sum_kernel[dtype]](
+        dst, p, Int64(blocks), grid_dim=1, block_dim=_BLOCK
+    )
+
+
+comptime _ROWS_PER_CHUNK = 64
+"""Rows that one thread adds in the first pass of `sum_rows`."""
+
+comptime _TARGET_THREADS = 1 << 16
+"""Enough threads to keep the GPU's memory busy."""
+
+
+def _sum_rows_kernel[
+    dtype: DType
+](
+    dst: GpuPointer[dtype],
+    src: GpuPointer[dtype],
+    rows: Int64,
+    cols: Int64,
+    rows_per_chunk: Int64,
+):
+    """dst[chunk, j] = the sum of src[i, j] over the rows of the chunk.
+    Threads of a block take neighbouring columns of the same rows."""
+    var j = Int(block_idx.x) * Int(block_dim.x) + Int(thread_idx.x)
+    var c = Int(cols)
+    if j >= c:
+        return
+    var chunk = Int(block_idx.y)
+    var first = chunk * Int(rows_per_chunk)
+    var last = min(Int(rows), first + Int(rows_per_chunk))
+    var acc = Scalar[dtype](0)
+    for i in range(first, last):
+        acc += src.unsafe_load(i * c + j)
+    dst.unsafe_store(chunk * c + j, acc)
+
+
+def sum_rows[
+    dtype: DType, //
+](
+    ctx: DeviceContext,
+    dst: GpuPointer[dtype],
+    src: GpuPointer[dtype],
+    rows: Int,
+    cols: Int,
+) raises:
+    """Queue dst[j] = the sum over i of src[i, j], for a row-major matrix.
+
+    A matrix with few columns, such as the [batch x 128] gradient of a
+    small layer, has too few columns for one thread each to fill the GPU.
+    So the rows are split into chunks: the first pass writes one row of
+    partial sums per chunk, and the second adds those rows. Each thread
+    adds its rows in order, in `dtype` like the CPU `sum_rows`; no atomics,
+    so the result is the same on every run.
+
+    Parameters:
+        dtype: The element type.
+
+    Args:
+        ctx: The context of the GPU that holds the memory.
+        dst: The output, `cols` elements.
+        src: The matrix, `rows` x `cols` contiguous elements.
+        rows: The number of rows.
+        cols: The number of columns.
+
+    Raises:
+        An error if a launch fails.
+    """
+    if cols == 0:
+        return
+    # Up to 256 threads per block, a multiple of a 32-thread warp.
+    var threads = min(_BLOCK, ceildiv(cols, 32) * 32)
+    var col_blocks = ceildiv(cols, threads)
+    var chunks = min(
+        max(1, ceildiv(rows, _ROWS_PER_CHUNK)),
+        max(1, ceildiv(_TARGET_THREADS, cols)),
+    )
+    var per_chunk = max(1, ceildiv(rows, chunks))
+    chunks = max(1, ceildiv(rows, per_chunk))
+    if chunks == 1:
+        ctx.enqueue_function[_sum_rows_kernel[dtype]](
+            dst,
+            src,
+            Int64(rows),
+            Int64(cols),
+            Int64(max(rows, 1)),
+            grid_dim=(col_blocks, 1),
+            block_dim=threads,
+        )
+        return
+    # Freed in stream order, after the second pass has read it.
+    var partials = ctx.enqueue_create_buffer[dtype](chunks * cols)
+    var p = partials.unsafe_ptr()
+    ctx.enqueue_function[_sum_rows_kernel[dtype]](
+        p,
+        src,
+        Int64(rows),
+        Int64(cols),
+        Int64(per_chunk),
+        grid_dim=(col_blocks, chunks),
+        block_dim=threads,
+    )
+    ctx.enqueue_function[_sum_rows_kernel[dtype]](
+        dst,
+        p,
+        Int64(chunks),
+        Int64(cols),
+        Int64(chunks),
+        grid_dim=(col_blocks, 1),
+        block_dim=threads,
+    )
