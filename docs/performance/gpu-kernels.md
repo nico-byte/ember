@@ -229,6 +229,92 @@ with cold caches and 2.6% with warm caches.
 Elements that are not 4 bytes wide, and operands that cannot copy whole tiles, use the older
 kernel, `_gemm_kernel`, which stages the next tile in registers (the `STAGED_*` tiles).
 
+### Tensor cores (TF32)
+
+After `set_float32_matmul_precision("high")`, float32 products of `Strided` operands run on
+the tensor cores instead (`tensor_core.mojo`), as PyTorch's do with the same setting. The
+kernel keeps the pipeline above and replaces the inner product: each warp multiplies a part
+of the block's tile with `mma.sync.m16n8k8` instructions in TF32 (`mma` from
+`max.gpu.compute.mma`, compiled to `HMMA.1688.F32.TF32`). A lane holds 4 elements of A, 2 of
+B and 4 of C per instruction, at positions the instruction fixes; the products are summed in
+float32.
+
+**Rounding.** The instruction reads only the top 19 bits of each input, so it truncates. Like
+cuBLAS, Ember first rounds every fragment element to nearest, ties away from zero
+(`cvt.rna.tf32.f32`, one instruction per element): truncating makes every product a little
+smaller in magnitude, and sums of thousands of them drift. On 300 x 200 x 1000 the largest
+relative error fell from 7e-4 to 5e-5. Adding half a TF32 place to the bits and letting the
+instruction truncate rounds the same way with an integer add, and was free; but the GPU's own
+NaN (all mantissa bits set) then carries into the sign bit and reads as 0, so a NaN would
+vanish from the result. Guarding it took three integer instructions per element, 3 to 8%
+slower than the conversion.
+
+**Shared memory.** A K-contiguous operand (A of `x @ W`, both operands of `x @ W.T`) is
+stored row-major in shared memory, rows `bk + 4` long, copied 16 bytes (4 k) at a time, and
+read with `ldmatrix`: one instruction gives a lane its whole A fragment, or the B fragments of
+two n8 tiles, already in the registers the instruction takes. With rows 4 elements longer than
+a multiple of 8, the 8 rows that one `ldmatrix` matrix reads start 4 banks apart and cover
+all 32. The other operands stay k-major as in the SIMT kernel, with rows padded by 8 instead
+of 4: lanes t = 0..3 read k rows t, which then lie 8 banks apart. In A, rows g and g + 8 of
+each m16 tile are stored next to each other, so a lane loads both with one 8-byte load, and
+the results are written to the matching rows. The partial tile at the end of K takes the next
+stage of the ring like a whole one, and the shared memory is dynamic: 4 stages of the 128 x
+128 tile need 70 to 82 KB, over the 48 KB a block can allocate statically.
+
+**Fragments.** The fragments of the next k step are loaded while the instructions of the
+current one run, and at the last k step of a tile the block waits for the next tile, so the
+tensor cores do not wait for shared memory. On 4096 x 4096 they are busy 97% of the time.
+
+**Tiles and split K.** `choose_mma` picks among five tiles (128 x 128 with 8 warps of
+64 x 32; 64 x 64, 64 x 32, 32 x 64 and 32 x 32 with 4 warps), all with 4 stages and depth 16,
+and splits K like the SIMT kernel: the chunks write partial products and `_add_partials` adds
+them in a fixed order. Its rules come from a sweep of 6 tiles and 1 to 64 splits over the 24
+shapes below and the 4096 squares with A or B transposed, timing both kernels of a split; the
+picks are 0.4% slower than the best of the sweep on average. 128 x 128 tiles need K of at
+least 512 and a block for every multiprocessor; with short K, smaller tiles that give 1.5
+blocks per multiprocessor hide the latency of the few tiles each block copies. Below K = 256
+nothing is split, as the second kernel costs more than it saves. Split shapes use 64 x 64
+tiles when the chunks are at least 192 long, else 32 x 32.
+
+**Speed.** Thousands of cycles for one product with TF32 on, PyTorch (cuBLAS with
+`torch.set_float32_matmul_precision("high")`) in brackets; negative is faster. Split products
+include the kernel that adds the partials.
+
+| Product | Cold | Warm |
+| ------- | ---: | ---: |
+| 1024 x 1024 x 1024 | 298 (279), +6.7% | 297 (279), +6.5% |
+| 4096 x 4096 x 4096 | 16082 (15626), +2.9% | 16087 (15684), +2.6% |
+| 4096 x 4096 x 4096, A transposed | 16168 (15571), +3.8% | 16442 (15896), +3.4% |
+| 4096 x 4096 x 4096, B transposed | 15947 (15555), +2.5% | 16046 (15832), +1.3% |
+| `Linear` forward, 64 x 784 to 128 | 20.5 (22.5), -8.9% | 18.6 (20.9), -11% |
+| its weight gradient | 11.0 (10.9), +0.9% | 10.8 (11.1), -2.7% |
+| its input gradient | 12.0 (12.2), -1.6% | 11.8 (12.9), -8.5% |
+| `Linear` forward, 256 x 784 to 128 | 28.3 (27.4), +3.3% | 28.2 (28.4), -0.7% |
+| its weight gradient | 18.4 (17.6), +4.5% | 18.5 (18.2), +1.6% |
+| its input gradient | 17.4 (18.8), -7.4% | 17.4 (18.8), -7.4% |
+| `Linear` forward, 256 x 128 to 10 | 11.6 (16.2), -28% | 11.6 (16.2), -28% |
+| its weight gradient | 15.9 (15.7), +1.3% | 16.3 (15.7), +3.8% |
+| its input gradient | 8.3 (17.0), -51% | 8.6 (17.4), -51% |
+| `Linear` forward, 64 x 128 to 10 | 11.7 (15.7), -26% | 11.3 (15.9), -29% |
+| its weight gradient | 10.0 (15.3), -35% | 9.8 (15.2), -36% |
+| its input gradient | 8.5 (16.4), -48% | 8.3 (16.6), -50% |
+| `Linear` forward, 64 x 3136 to 128 | 36.1 (33.4), +8.1% | 35.0 (34.2), +2.3% |
+| its weight gradient | 20.7 (22.1), -6.3% | 22.0 (21.8), +0.9% |
+| its input gradient | 19.3 (21.4), -9.8% | 18.9 (21.7), -13% |
+| `Linear` forward, 256 x 3136 to 128 | 57.1 (50.6), +13% | 57.4 (51.5), +12% |
+| its weight gradient | 40.4 (47.0), -14% | 43.5 (47.3), -8.0% |
+| its input gradient | 49.4 (50.9), -2.9% | 50.8 (51.0), -0.4% |
+| `Linear` forward, 256 x 4096 to 4096 | 1111 (1064), +4.4% | 1112 (1059), +5.0% |
+| its weight gradient | 1153 (1152), +0.1% | 1151 (1150), +0.1% |
+| 16 x 144 times 144 x 50176 | 203 (206), -1.3% | 162 (214), -24% |
+| 64 x 65536 times 65536 x 64 | 237 (228), +4.2% | 240 (233), +3.2% |
+
+Three shapes take more than 5% longer than cuBLAS. The 1024 product: cuBLAS runs 6 stages of
+64 x 64 tiles swizzled instead of padded, and with padded rows Ember fits 4. The forward passes
+of 256 and 64 x 3136 to 128 split K into 8 or 4 chunks, and adding the partials takes a second
+kernel of about 8,000 cycles (adding them in the same kernel was slower, see below); no tile
+and split of the sweep reached cuBLAS on the 256-row one.
+
 ## Convolution
 
 The three products of a convolution are matrix products whose operands are gathered from the
@@ -454,6 +540,13 @@ to move the 4096 product by up to 7%.
 | 5 stages for the large tile | One block per multiprocessor instead of two. |
 | Each element's address computed before each copy, for convolutions | Slower than staging the tiles in registers; replaced by `PIPELINED` operands. |
 | Two to eight lanes per element in the split-K sum | As fast as one lane. |
+| TF32 by adding half a place to the bits (`+ 0x1000`) and letting `mma` truncate | Free, but the GPU's NaN (all mantissa bits set) carries into the sign and reads as 0. Guarding it with integer min/max cost 3 to 8%; with a compare and select, much more. |
+| Rounding to TF32 once in shared memory, per tile, instead of per fragment | Slower: another pass over the tile and a barrier. |
+| Accumulators of the tensor-core kernel as `SIMD` vectors | 3.5 times the register moves and 50 more registers than scalars copied around each `mma`. |
+| 16-byte loads of k-major A fragments | More register moves than two 8-byte loads. |
+| Depth 32 with 64 x 64 warp tiles | Spilled registers. |
+| Tensor-core tiles for 2 blocks per multiprocessor, or 6 stages | With padded rows, 6 stages of 64 x 64 do not fit twice in shared memory; the 2-block tiles were not faster. cuBLAS's 1024 x 1024 kernel uses 6 stages of unpadded (swizzled) tiles, which is where Ember's 1024 product loses its 6%. |
+| Adding the split-K partials in the same kernel: the last block of a tile (counted with an atomic) sums them in split order | Deterministic and one launch less, but one block per tile does the whole sum while the others have finished: 33,000 cycles for the sum of 8 splits of a 256 x 128 tile against 8,000 for the separate kernel. |
 | The direct weight-gradient kernel reading the output gradient straight from global memory | Each lane read its own channel's plane: 29% hits in L1, 25 to 35% slower than the GEMM. Staging the rows in shared memory made it 20 to 32% faster than the GEMM. |
 | A cost model for the tile and split, fitted to the sweep (block waves, occupancy, chunk length, partial sums) | Its best fit still picked tiles up to 3.4 times slower than the best on some shapes. Rules by tile count and chunk length came within 6%. |
 | 64 x 64 tiles with K = 65536 split 64 times | 285,000 cycles, against 228,000 for the 256-thread 64 x 64 tile split 36 times. |

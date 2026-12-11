@@ -177,6 +177,18 @@ note = "Python passes devices as strings: `\"cpu\"`, `\"gpu\"`, `\"gpu:N\"`."
 status = "bound"
 python = "gpu_count"
 
+["ember.ops.set_float32_matmul_precision"]
+status = "bound"
+python = "set_float32_matmul_precision"
+
+["ember.ops.get_float32_matmul_precision"]
+status = "bound"
+python = "get_float32_matmul_precision"
+
+["ember.ops.allow_tf32"]
+status = "skip"
+note = "`get_float32_matmul_precision() != \"highest\"` says the same."
+
 ["ember.tensor.capture"]
 status = "bound"
 python = "capture"

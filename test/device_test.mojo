@@ -1,12 +1,16 @@
+from std.math import isinf, isnan
+
 from ember import Device, Tensor, gpu_count, matmul, relu, relu_
 from ember.ops import (
     conv2d,
+    get_float32_matmul_precision,
     matmul_nt,
     matmul_tn,
     matmul_tn_into,
     max_pool2d,
     max_pool2d_backward,
     relu_backward,
+    set_float32_matmul_precision,
     sigmoid,
     sum,
     sum_rows,
@@ -366,6 +370,129 @@ def check_gpu_matmul(mut results: TensorTestResults) raises:
     results.assert_close(Float64(Int(raised)), 1, "mixed devices refused")
 
 
+def check_precision_setting(mut results: TensorTestResults) raises:
+    print("\nTest: float32 matmul precision")
+    results.assert_close(
+        Float64(Int(get_float32_matmul_precision() == "highest")),
+        1,
+        "highest by default",
+    )
+    set_float32_matmul_precision("medium")
+    results.assert_close(
+        Float64(Int(get_float32_matmul_precision() == "high")),
+        1,
+        "medium reads back as high",
+    )
+    set_float32_matmul_precision("highest")
+    var raised = False
+    try:
+        set_float32_matmul_precision("low")
+    except:
+        raised = True
+    results.assert_close(Float64(Int(raised)), 1, "unknown precision refused")
+
+
+def check_gpu_tf32(mut results: TensorTestResults) raises:
+    if gpu_count() == 0:
+        print("\nSkipped: TF32 matmul (no GPU)")
+        return
+    print("\nTest: TF32 matmul on the GPU")
+    set_float32_matmul_precision("high")
+    # [m, n, k], one per branch of the tile choice: 128 x 128 tiles, 64 x 64
+    # without and with a split, 32 x 32 split, long K on 32 x 64 tiles;
+    # sizes off the tiles, and odd K, which copies element by element.
+    var shapes: List[List[Int]] = [
+        [300, 260, 600],
+        [256, 1000, 64],
+        [256, 128, 3136],
+        [64, 128, 784],
+        [7, 9, 20000],
+        [33, 65, 129],
+        [5, 7, 3],
+        [16, 3000, 9],
+    ]
+    for s in shapes:
+        var m = s[0]
+        var n = s[1]
+        var k = s[2]
+        var a = _rand([m, k])
+        var b = _rand([k, n])
+        var bt = _rand([n, k])
+        var at = _rand([k, m])
+        var tag = String(" ", m, "x", n, "x", k)
+        # Inputs rounded to 10 bits of mantissa: about 1e-4 relative.
+        results.assert_close(
+            _max_relative(matmul(a, b), matmul(a.gpu(), b.gpu())),
+            0,
+            "tf32 matmul" + tag,
+            atol=2e-3,
+        )
+        results.assert_close(
+            _max_relative(matmul_nt(a, bt), matmul_nt(a.gpu(), bt.gpu())),
+            0,
+            "tf32 matmul_nt" + tag,
+            atol=2e-3,
+        )
+        var c = _rand([m, n])
+        var cg = c.gpu()
+        matmul_tn_into(c, at, b, accumulate=True)
+        matmul_tn_into(cg, at.gpu(), b.gpu(), accumulate=True)
+        results.assert_close(
+            _max_relative(c, cg),
+            0,
+            "tf32 matmul_tn accumulate" + tag,
+            atol=2e-3,
+        )
+    var x = _rand([2, 3, 17, 33])
+    var y = _rand([2, 3, 33, 9])
+    results.assert_close(
+        _max_relative(matmul(x, y), matmul(x.gpu(), y.gpu())),
+        0,
+        "tf32 batched",
+        atol=2e-3,
+    )
+
+    # A split K adds its partial products in a fixed order, whichever
+    # block finishes a tile last: two runs give the same bits.
+    var la = _rand([64, 3136]).gpu()
+    var lb = _rand([3136, 128]).gpu()
+    var first = matmul(la, lb).cpu()
+    var second = matmul(la, lb).cpu()
+    var same = True
+    for i in range(first.size):
+        if first.load(i) != second.load(i):
+            same = False
+    results.assert_close(Float64(Int(same)), 1, "split K deterministic")
+
+    # 1 + 3/4 of a TF32 place rounds up to 1 + 2^-10, to nearest; dropping
+    # the low bits would give 1. A sum of 8 such products is then exactly
+    # 8 (1 + 2^-10); in float32 it would be 8 (1 + 3 * 2^-12).
+    var near = Tensor[F32]([32, 8])
+    var ones = Tensor[F32]([8, 32])
+    for i in range(256):
+        near.store(i, Float32(1.0 + 3.0 / 4096.0))
+        ones.store(i, 1.0)
+    var r = matmul(near.gpu(), ones.gpu()).cpu()
+    results.assert_close(
+        Float64(r.load(0)), 8.0 * (1.0 + 1.0 / 1024.0), "tf32 rounds to nearest"
+    )
+
+    # NaN and infinity reach the results they touch, and only those.
+    var inf = Float32.MAX * 2
+    var p = _rand([40, 50])
+    p.store(0, inf)  # row 0
+    p.store(50, inf - inf)  # row 1: NaN
+    var q = matmul(p.gpu(), _rand([50, 30]).gpu()).cpu()
+    results.assert_close(Float64(Int(isinf(q.load(0)))), 1, "inf kept")
+    results.assert_close(Float64(Int(isnan(q.load(30)))), 1, "NaN kept")
+    results.assert_close(
+        Float64(Int(not isnan(q.load(60)) and not isinf(q.load(60)))),
+        1,
+        "other rows finite",
+    )
+    set_float32_matmul_precision("highest")
+
+
 def check_gpu_conv(mut results: TensorTestResults) raises:
     if gpu_count() == 0:
         print("\nSkipped: GPU convolution (no GPU)")
@@ -449,6 +576,8 @@ def device_test() raises:
     check_gpu_reductions(results)
     check_gpu_pooling(results)
     check_gpu_matmul(results)
+    check_precision_setting(results)
+    check_gpu_tf32(results)
     check_gpu_conv(results)
     results.print_summary()
     if results.failed > 0:

@@ -241,3 +241,23 @@ def test_capture_raises_what_step_raises():
     t = ember.Tensor.zeros((3,), device="gpu")
     graph = ember.capture(lambda: t.copy_from(t))
     graph.replay()
+
+
+def test_float32_matmul_precision():
+    assert ember.get_float32_matmul_precision() == "highest"
+    with pytest.raises(Exception, match="highest"):
+        ember.set_float32_matmul_precision("low")
+    ember.set_float32_matmul_precision("high")
+    try:
+        assert ember.get_float32_matmul_precision() == "high"
+        # A layer on the GPU now multiplies in TF32: inputs with 10 bits of
+        # mantissa, so about 1e-3 from the float32 result instead of 1e-6.
+        model = mlp("gpu")
+        x = rand(64, 20)
+        tape = ember.Tape()
+        h = model[0](tape.input(ember.Tensor(x, device="gpu")))
+        w = model[0].weight.numpy()
+        b = model[0].bias.numpy()
+        np.testing.assert_allclose(h.numpy(), x @ w.T + b, rtol=1e-2, atol=5e-3)
+    finally:
+        ember.set_float32_matmul_precision("highest")

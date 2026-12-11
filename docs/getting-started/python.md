@@ -77,6 +77,7 @@ Everything is float32.
 | `seed(n)` | Seeds the initialization of new layers. |
 | `Tensor(array, device)`, `Tensor.zeros(shape, dtype, device)` | Data on the CPU or a GPU, float32 or int32. `numpy()`, `item()`, `to(device)`, `copy_from(src)`, `shape`, `dtype`, `device`. |
 | `gpu_count()`, `capture(step)`, `StepGraph` | The GPUs Ember can use, and a training step recorded once to `replay()`. See [Training on a GPU](#training-on-a-gpu). |
+| `set_float32_matmul_precision(p)`, `get_float32_matmul_precision()` | `"high"` (or `"medium"`) runs float32 matrix products on the GPU in TF32 on tensor cores; `"highest"`, the default, keeps them in float32. As in PyTorch. |
 
 Rules of the tape:
 
@@ -129,6 +130,10 @@ for images, labels in batches:  # float32 [64, 784] and int labels [64]
   each call.
 - Layers called on a NumPy array still run on the CPU, with a copy of the GPU weights. An
   `ember.Tensor` is not an array: pass it to `tape.input()`.
+- `ember.set_float32_matmul_precision("high")` lets matrix products on the GPU use tensor
+  cores in TF32, as `torch.set_float32_matmul_precision` does: large products take about a
+  quarter less time, and results differ from float32 by about 1e-4 relative. Convolutions stay
+  in float32. A captured step keeps the precision it was recorded with.
 
 ### Capturing the step
 

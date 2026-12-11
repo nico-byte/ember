@@ -28,6 +28,8 @@ from ember.interop import from_numpy, numpy_view
 from ember.nn import Conv2d, Linear, Parameter, ParamRef
 from ember.nn import seed as seed_layers
 from ember.ops import (
+    get_float32_matmul_precision,
+    set_float32_matmul_precision,
     conv2d as conv2d_eager,
     max_pool2d as max_pool2d_eager,
     relu as relu_eager,
@@ -65,6 +67,8 @@ def PyInit__ext() abi("C") -> PythonObject:
         m.def_function[seed]("seed")
         # Devices, tensors and step capture.
         m.def_function[gpus]("gpu_count")
+        m.def_function[set_precision]("set_float32_matmul_precision")
+        m.def_function[get_precision]("get_float32_matmul_precision")
         m.def_function[tensor]("tensor")
         m.def_function[tensor_zeros]("tensor_zeros")
         m.def_function[capture_step]("capture")
@@ -580,6 +584,17 @@ def tensor_zeros(
 def gpus() raises -> PythonObject:
     """The number of GPUs Ember can use."""
     return PythonObject(gpu_count())
+
+
+def set_precision(precision: PythonObject) raises -> PythonObject:
+    """Set the precision of float32 products on the GPU."""
+    set_float32_matmul_precision(String(py=precision))
+    return PythonObject(None)
+
+
+def get_precision() raises -> PythonObject:
+    """The precision of float32 products on the GPU."""
+    return PythonObject(get_float32_matmul_precision())
 
 
 struct PyStepGraph(Movable, Writable):

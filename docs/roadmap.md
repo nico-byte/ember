@@ -127,7 +127,12 @@ The steps:
    take at most 5.1% longer than cuBLAS (with TF32 off), and the measured convolution passes at
    most 1.1% longer than cuDNN, most of them 20 to 55% less;
    [How the GPU kernels work](performance/gpu-kernels.md#matrix-product) has the numbers.
-   Tensor-core kernels (TF32, BF16) are not written yet.
+   With `set_float32_matmul_precision("high")`, float32 matrix products run on tensor cores in
+   TF32 (Ember's own `mma.sync` kernel, `tensor_core.mojo`): 4096 x 4096 x 4096 takes 24% less
+   time than in float32, within 4% of cuBLAS with TF32; of 26 measured products, three take 6
+   to 13% longer than cuBLAS, the rest at most 5% longer or less.
+   [Tensor cores](performance/gpu-kernels.md#tensor-cores-tf32) has the numbers. Not yet on
+   tensor cores: convolutions, and BF16.
 5. **Step capture**: done. Every operation of a training step runs on the GPU, including the
    loss and the optimizers, and `capture` records a step as a CUDA graph to replay. Captured
    steps of the MNIST MLP and CNN run as fast as PyTorch's CUDA graphs or up to a quarter faster;

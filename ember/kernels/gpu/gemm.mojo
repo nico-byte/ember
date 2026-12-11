@@ -50,6 +50,7 @@ from max.gpu.memory import (
 )
 
 from ember.kernels.gpu.elementwise import GpuPointer, sm_count
+from ember.kernels.gpu.tensor_core import choose_mma
 
 comptime Geometry = SIMD[DType.int64, 16]
 """The sizes and strides an operand needs, passed to the kernel as one
@@ -228,10 +229,12 @@ trait Operand:
         ...
 
     comptime RUNS: Bool
-    """Whether, along `outer` (for an operand that is not K_CONTIGUOUS), 4
-    elements from a multiple of 4 on are adjacent in memory with the first
-    16-byte aligned, and the ones `offsets` marks -1 come last: then one
-    16-byte copy moves them."""
+    """Whether, along the contiguous axis (k if K_CONTIGUOUS, otherwise
+    `outer`), 4 elements from a multiple of 4 on are adjacent in memory
+    with the first 16-byte aligned, and the ones `offsets` marks -1 come
+    last: then one 16-byte copy moves them. (The tensor-core kernel copies
+    K_CONTIGUOUS operands that way; the others copy them element by
+    element.)"""
 
     @staticmethod
     def cursor(g: Geometry, batch: Int, outer: Int) -> Cursor:
@@ -365,7 +368,7 @@ struct Strided[k_contiguous: Bool, vector: Bool](Operand):
 
     comptime K_CONTIGUOUS = Self.k_contiguous
     """See `Operand.K_CONTIGUOUS`."""
-    comptime RUNS = Self.vector and not Self.k_contiguous
+    comptime RUNS = Self.vector
     """See `Operand.RUNS`."""
     comptime AFFINE = True
     """See `Operand.AFFINE`."""
@@ -1103,6 +1106,7 @@ def _issue_tile[
     outer_tile: Int,
     bk: Int,
     threads: Int,
+    pad: Int = _PAD,
 ](
     p: _Global[dtype],
     g: Geometry,
@@ -1121,7 +1125,7 @@ def _issue_tile[
     otherwise each thread copies groups of 4 consecutive rows of one k, as
     one 16-byte copy if `X.RUNS`. This general form serves the first tiles
     and the last, partial one; `_issue_affine` the others."""
-    comptime row = outer_tile + _PAD
+    comptime row = outer_tile + pad
     comptime size = size_of[dtype]()
     var t = Int(thread_idx.x)
     comptime if X.K_CONTIGUOUS:
@@ -1258,6 +1262,7 @@ def _issue_affine[
     outer_tile: Int,
     bk: Int,
     threads: Int,
+    pad: Int = _PAD,
 ](
     p: _Global[dtype],
     offs: SIMD[DType.int64, outer_tile * bk // threads],
@@ -1267,7 +1272,7 @@ def _issue_affine[
 ):
     """`_issue_tile` for an AFFINE operand, from `_affine_start`'s offsets
     (moved along k), distance and sizes."""
-    comptime row = outer_tile + _PAD
+    comptime row = outer_tile + pad
     comptime size = size_of[dtype]()
     var t = Int(thread_idx.x)
     comptime if X.K_CONTIGUOUS:
@@ -1307,6 +1312,7 @@ def _issue_whole[
     outer_tile: Int,
     bk: Int,
     threads: Int,
+    pad: Int = _PAD,
 ](
     p: _Global[dtype],
     g: Geometry,
@@ -1322,11 +1328,12 @@ def _issue_whole[
     running offsets, which move on to the next tile; a PIPELINED one from
     its state (`offs`) and `k0`."""
     comptime if X.AFFINE:
-        _issue_affine[dtype, X, outer_tile, bk, threads](
+        _issue_affine[dtype, X, outer_tile, bk, threads, pad](
             p, offs, apart, sizes, s
         )
         offs += step
     else:
+        comptime assert pad == _PAD, "PIPELINED operands copy with _PAD"
         X.copy[dtype, outer_tile, bk, threads](p, g, state, k0, s)
 
 
@@ -2153,11 +2160,14 @@ def gemm[
     n: Int,
     k: Int,
     batches: Int = 1,
+    tf32: Bool = False,
 ) raises:
     """Queue C = A B (or C += A B) for each batch.
 
     It picks the tile size from the shape, and splits K when the tiles
-    alone cannot fill the GPU but K is long.
+    alone cannot fill the GPU but K is long. With `tf32`, float32 operands
+    that move by a step along K (not a convolution's gathers) go to the
+    tensor cores (`tensor_core.mojo`).
 
     Parameters:
         dtype: The element type.
@@ -2178,6 +2188,8 @@ def gemm[
         n: Columns of B and C.
         k: Columns of A and rows of B.
         batches: The number of products.
+        tf32: Whether float32 products may round their inputs to TF32 on
+            tensor cores.
 
     Raises:
         An error if a launch fails.
@@ -2201,6 +2213,22 @@ def gemm[
     ):
         _gather[A, B, C, accumulate](ctx, c, a, b, ga, gb, gc, m, n, k, batches)
     elif size_of[dtype]() == 4 and A.AFFINE and B.AFFINE:
+        comptime if dtype == DType.float32:
+            if tf32:
+                choose_mma[A, B, C, accumulate](
+                    ctx,
+                    rebind[GpuPointer[DType.float32]](c),
+                    rebind[GpuPointer[DType.float32]](a),
+                    rebind[GpuPointer[DType.float32]](b),
+                    ga,
+                    gb,
+                    gc,
+                    m,
+                    n,
+                    k,
+                    batches,
+                )
+                return
         _choose_async[A, B, C, accumulate](
             ctx, c, a, b, ga, gb, gc, m, n, k, batches
         )

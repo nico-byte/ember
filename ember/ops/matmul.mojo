@@ -12,6 +12,7 @@ from std.sys import has_accelerator, size_of
 from ember.tensor import Tensor
 from ember.tensor._gpu import gpu_context
 import ember.kernels.gpu.gemm as gpu_gemm
+from ember.ops.precision import allow_tf32
 from ember.kernels.cpu.gemm import gemm
 from ember.kernels.cpu.skinny import SKINNY_ROWS, skinny_nt
 
@@ -587,6 +588,7 @@ def _gpu_product[
             lead_a | lead_b | n | a_batch | b_batch
         ) % 4 == 0
         var ctx = gpu_context(device)
+        var tf32 = allow_tf32()
         comptime A = gpu_gemm.Strided[not transpose_a, True]
         comptime B = gpu_gemm.Strided[transpose_b, True]
         comptime A_ = gpu_gemm.Strided[not transpose_a, False]
@@ -604,6 +606,7 @@ def _gpu_product[
                 n,
                 k,
                 batches,
+                tf32,
             )
         else:
             gpu_gemm.gemm[A_, B_, gpu_gemm.StridedOutput[False], accumulate](
@@ -618,6 +621,7 @@ def _gpu_product[
                 n,
                 k,
                 batches,
+                tf32,
             )
 
 

@@ -66,6 +66,7 @@ __all__ = [
     "capture",
     "conv2d",
     "cross_entropy",
+    "get_float32_matmul_precision",
     "gpu_count",
     "linear",
     "matmul",
@@ -75,6 +76,7 @@ __all__ = [
     "relu",
     "relu_",
     "seed",
+    "set_float32_matmul_precision",
     "sigmoid",
     "tanh",
 ]

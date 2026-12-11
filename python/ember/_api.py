@@ -59,6 +59,7 @@ __all__ = [
     "capture",
     "conv2d",
     "cross_entropy",
+    "get_float32_matmul_precision",
     "gpu_count",
     "linear",
     "max_pool2d",
@@ -66,6 +67,7 @@ __all__ = [
     "relu",
     "relu_",
     "seed",
+    "set_float32_matmul_precision",
     "sigmoid",
     "tanh",
 ]
@@ -98,6 +100,18 @@ def _device(device) -> str:
 def gpu_count() -> int:
     """The number of GPUs Ember can use; 0 without one."""
     return int(_ext.gpu_count())
+
+
+def set_float32_matmul_precision(precision: str) -> None:
+    """Set the precision of float32 matrix products and convolutions on the
+    GPU, as `torch.set_float32_matmul_precision`: "highest" (the default)
+    computes in float32, "high" and "medium" allow TF32 tensor cores."""
+    _ext.set_float32_matmul_precision(str(precision))
+
+
+def get_float32_matmul_precision() -> str:
+    """The precision of float32 products on the GPU: "highest" or "high"."""
+    return str(_ext.get_float32_matmul_precision())
 
 
 class Tensor:

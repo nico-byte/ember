@@ -13,4 +13,9 @@ from .matmul import (
 from .activation import relu, relu_, relu_backward, sigmoid, tanh
 from .conv import conv2d, max_pool2d, max_pool2d_backward
 from .gather import gather_rows
+from .precision import (
+    allow_tf32,
+    get_float32_matmul_precision,
+    set_float32_matmul_precision,
+)
 from .reduce import sum, sum_rows

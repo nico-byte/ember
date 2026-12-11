@@ -1,0 +1,927 @@
+"""Matrix products on tensor cores, in TF32.
+
+The kernel has the shape of `gemm.mojo`'s `cp.async` kernel: the same
+`Operand` and `Output` types read A and B and write C, a ring of
+`stages` shared tiles is filled with `cp.async` copies, and a split K is
+added by `_add_partials` in a fixed order. Instead of each thread
+multiplying a block of results with FMAs, each warp multiplies a
+`wm` x `wn` part of the tile with `mma.sync.m16n8k8` instructions in TF32:
+each input is rounded to nearest (`cvt.rna.tf32.f32`, which keeps NaN and
+infinity) as its fragment is loaded, and the products are summed in
+float32.
+
+Fragments. One m16n8k8 instruction takes, per lane (`g = lane / 4`,
+`q = lane % 4`), A at rows g and g + 8 and k q and q + 4, and B at k q and
+q + 4 and column g; it returns C at rows g and g + 8 and columns 2q and
+2q + 1. The shared layout depends on which axis of an operand is
+contiguous in memory:
+
+- k contiguous (A not transposed, B transposed): rows of `bk + 4`
+  elements, copied 16 bytes at a time when rows allow it, and read with
+  `ldmatrix`, which hands each lane exactly its A fragment (or B's for two
+  n8 tiles) with no bank conflicts, as rows 4 elements longer than a
+  multiple of 32 start 4 banks apart.
+- k-major: rows of `outer + 8` elements, one per k. The order of the rows
+  of a warp tile does not change the product as long as C is written in
+  the same order, so lane g of an A fragment takes rows 2g and 2g + 1 (one
+  8-byte load per k) and C's row 16 mi + g + 8h becomes 16 mi + 2g + h.
+  Rows 8 elements longer than a multiple of 32 put k q and q + 1 8 banks
+  apart, so the 8-byte loads of a warp do not conflict.
+
+The accumulators are kept as scalars, copied into a vector only around
+each `mma`: as vectors they took 3.5 times the moves and 50 more
+registers.
+"""
+
+from std.collections import Array
+from std.math import ceildiv
+from std.memory import bitcast
+from std.sys import inlined_assembly, size_of
+from std.utils.static_tuple import StaticTuple
+
+from max.gpu import (
+    MAX_THREADS_PER_BLOCK_METADATA,
+    barrier,
+    block_idx,
+    thread_idx,
+)
+from max.gpu.compute.mma import ld_matrix, mma
+from max.gpu.host import DeviceContext, FuncAttribute
+from max.gpu.memory import (
+    AddressSpace,
+    async_copy,
+    async_copy_commit_group,
+    async_copy_wait_group,
+    external_memory,
+)
+
+from ember.kernels.gpu.elementwise import GpuPointer, sm_count
+from ember.kernels.gpu.gemm import (
+    Geometry,
+    Operand,
+    Output,
+    PipeState,
+    StridedOutput,
+    _GROUP,
+    _Global,
+    _add_partials,
+    _affine_start,
+    _issue_tile,
+    _issue_whole,
+)
+
+
+struct MmaTiles(ImplicitlyCopyable):
+    """A tile configuration of the tensor-core kernel: the block tile and
+    each warp's part of it."""
+
+    var bm: Int
+    """Rows of C per block."""
+    var bn: Int
+    """Columns of C per block."""
+    var bk: Int
+    """Depth of one k step, a multiple of 8."""
+    var wm: Int
+    """Rows of C per warp, a multiple of 16."""
+    var wn: Int
+    """Columns of C per warp, a multiple of 8."""
+    var stages: Int
+    """Tiles of A and B in shared memory at once."""
+    var min_blocks: Int
+    """Blocks per SM to keep room for, as in `Tiles`."""
+
+    def __init__(
+        out self,
+        bm: Int,
+        bn: Int,
+        bk: Int,
+        wm: Int,
+        wn: Int,
+        stages: Int,
+        min_blocks: Int,
+    ):
+        """Set every field.
+
+        Args:
+            bm: Rows of C per block.
+            bn: Columns of C per block.
+            bk: Depth of one k step.
+            wm: Rows of C per warp.
+            wn: Columns of C per warp.
+            stages: Tiles in shared memory at once.
+            min_blocks: Blocks per SM to keep room for.
+        """
+        self.bm = bm
+        self.bn = bn
+        self.bk = bk
+        self.wm = wm
+        self.wn = wn
+        self.stages = stages
+        self.min_blocks = min_blocks
+
+    def threads(self) -> Int:
+        """Threads per block.
+
+        Returns:
+            32 per warp tile.
+        """
+        return 32 * (self.bm // self.wm) * (self.bn // self.wn)
+
+
+comptime MMA_LARGE = MmaTiles(128, 128, 16, 64, 32, 4, 1)
+"""128 x 128 tiles, 8 warps of 64 x 32, 4 stages of k 16: for products
+that give every multiprocessor a block. k 32 with 3 stages, as cuBLAS's
+`s1688gemm_128x128_32x3`, needs more shared memory than a block may have
+with padded rows; 64 x 64 warp tiles ran out of registers."""
+
+comptime MMA_64 = MmaTiles(64, 64, 16, 32, 32, 4, 1)
+"""64 x 64 tiles, 4 warps of 32 x 32."""
+
+comptime MMA_64x32 = MmaTiles(64, 32, 16, 32, 16, 4, 1)
+"""64 x 32 tiles, 4 warps of 32 x 16."""
+
+comptime MMA_32x64 = MmaTiles(32, 64, 16, 16, 32, 4, 1)
+"""32 x 64 tiles, 4 warps of 16 x 32."""
+
+comptime MMA_32 = MmaTiles(32, 32, 16, 16, 16, 4, 1)
+"""32 x 32 tiles, 4 warps of 16 x 16."""
+
+
+comptime _SharedF32 = Pointer[
+    Float32, MutUntrackedOrigin, address_space=AddressSpace.SHARED
+]
+
+comptime _KPAD = 8
+"""Padding of a k-major tile's rows (`outer + _KPAD` long): with `outer` a
+multiple of 32 they start 8 banks apart, so the fragment reads of lanes
+t = 0..3 (k rows t) fall in different banks."""
+
+comptime _RPAD = 4
+"""Padding of a row-major tile's rows (`bk + _RPAD` long, `bk` a multiple
+of 8): the 8 rows that one `ldmatrix` matrix reads then start 4 banks
+apart, so its 8 x 16 bytes fall in all 32 banks."""
+
+
+@always_inline
+def _stage[X: Operand, outer: Int, bk: Int]() -> Int:
+    """The floats of one stage of X's tiles: row-major (`outer` rows of
+    `bk + _RPAD`) for a K_CONTIGUOUS operand, k-major (`bk` rows of
+    `outer + _KPAD`) for the others."""
+    comptime if X.K_CONTIGUOUS:
+        return outer * (bk + _RPAD)
+    else:
+        return bk * (outer + _KPAD)
+
+
+def shared_bytes[A: Operand, B: Operand, tiles: MmaTiles]() -> Int:
+    """The dynamic shared memory of a block of the tensor-core kernel.
+
+    Parameters:
+        A: How A is read.
+        B: How B is read.
+        tiles: The tile configuration.
+
+    Returns:
+        `tiles.stages` tiles of A and of B.
+    """
+    return (
+        tiles.stages
+        * (
+            _stage[A, tiles.bm, tiles.bk]()
+            + _stage[B, tiles.bn, tiles.bk]()
+        )
+        * size_of[DType.float32]()
+    )
+
+
+@always_inline
+def _row_groups[outer_tile: Int, bk: Int, threads: Int]() -> Int:
+    """Groups of 4 k each thread copies of a row-major tile."""
+    comptime assert (
+        outer_tile * bk // 4 % threads == 0
+    ), "each thread copies whole groups of 4 k of the tile"
+    comptime assert (
+        threads % (bk // 4) == 0
+    ), "threads: a multiple of the groups of 4 in a row"
+    return outer_tile * bk // 4 // threads
+
+
+@always_inline
+def _row_place[bk: Int, threads: Int](t: Int, q: Int) -> Tuple[Int, Int]:
+    """The row and first k of thread t's q-th group of 4 k in a row-major
+    tile: consecutive threads read consecutive groups of a row, and a
+    thread's groups lie `threads / (bk / 4)` rows apart."""
+    comptime per_row = bk // 4
+    return (t // per_row + q * (threads // per_row), 4 * (t % per_row))
+
+
+@always_inline
+def _row_start[
+    X: Operand, outer_tile: Int, bk: Int, threads: Int
+](g: Geometry, batch: Int, outer0: Int, k0: Int, outer_size: Int) -> Tuple[
+    SIMD[DType.int64, _row_groups[outer_tile, bk, threads]()],
+    SIMD[DType.int32, _row_groups[outer_tile, bk, threads]()],
+]:
+    """For an AFFINE, K_CONTIGUOUS operand: where this thread's groups of
+    the tile at `k0` start, and how many bytes they copy. A row outside
+    the matrix takes the offset of the last row inside it and copies 0
+    bytes, so every read stays inside the matrix."""
+    comptime L = _row_groups[outer_tile, bk, threads]()
+    var t = Int(thread_idx.x)
+    var offs = SIMD[DType.int64, L](0)
+    var sizes = SIMD[DType.int32, L](0)
+    comptime for q in range(L):
+        var place = _row_place[bk, threads](t, q)
+        var o = outer0 + place[0]
+        var inside = o < outer_size
+        if not inside:
+            o = outer_size - 1
+        var v = X.offsets[1](
+            g, X.cursor(g, batch, o), o, k0 + place[1], outer_size, 1 << 62
+        )
+        offs[q] = v[0]
+        sizes[q] = Int32(16) if inside else Int32(0)
+    return (offs, sizes)
+
+
+@always_inline
+def _row_issue[
+    X: Operand, outer_tile: Int, bk: Int, threads: Int
+](
+    p: _Global[DType.float32],
+    offs: SIMD[DType.int64, _row_groups[outer_tile, bk, threads]()],
+    sizes: SIMD[DType.int32, _row_groups[outer_tile, bk, threads]()],
+    s: _SharedF32,
+):
+    """Start copying this thread's groups of a whole row-major tile, from
+    `_row_start`'s offsets (moved along k): one 16-byte copy each if
+    `X.RUNS`, otherwise 4 of 4 bytes."""
+    comptime row = bk + _RPAD
+    var t = Int(thread_idx.x)
+    comptime for q in range(_row_groups[outer_tile, bk, threads]()):
+        var place = _row_place[bk, threads](t, q)
+        var dst = s.unsafe_offset(place[0] * row + place[1])
+        comptime if X.RUNS:
+            async_copy[16, fill=Float32(0)](
+                p.unsafe_offset(Int(offs[q])), dst, src_size=sizes[q]
+            )
+        else:
+            comptime for i in range(4):
+                async_copy[4, fill=Float32(0)](
+                    p.unsafe_offset(Int(offs[q]) + i),
+                    dst.unsafe_offset(i),
+                    src_size=sizes[q] // 4,
+                )
+
+
+@always_inline
+def _row_issue_tile[
+    X: Operand, outer_tile: Int, bk: Int, threads: Int
+](
+    p: _Global[DType.float32],
+    g: Geometry,
+    batch: Int,
+    outer0: Int,
+    k0: Int,
+    outer_size: Int,
+    depth: Int,
+    s: _SharedF32,
+):
+    """Start copying this thread's groups of a row-major tile that may end
+    inside a group: elements outside the matrix or past `depth` are 0."""
+    comptime row = bk + _RPAD
+    var t = Int(thread_idx.x)
+    comptime for q in range(_row_groups[outer_tile, bk, threads]()):
+        var place = _row_place[bk, threads](t, q)
+        var o = outer0 + place[0]
+        var offs = X.offsets[4](
+            g, X.cursor(g, batch, o), o, k0 + place[1], outer_size, depth
+        )
+        var dst = s.unsafe_offset(place[0] * row + place[1])
+        comptime if X.RUNS:
+            var count = 0
+            comptime for i in range(4):
+                if offs[i] >= 0:
+                    count += 1
+            async_copy[16, fill=Float32(0)](
+                p.unsafe_offset(Int(offs[0]) if count > 0 else 0),
+                dst,
+                src_size=Int32(4 * count),
+            )
+        else:
+            comptime for i in range(4):
+                var ok = offs[i] >= 0
+                async_copy[4, fill=Float32(0)](
+                    p.unsafe_offset(Int(offs[i]) if ok else 0),
+                    dst.unsafe_offset(i),
+                    src_size=Int32(4) if ok else Int32(0),
+                )
+
+
+@always_inline
+def _tf32x[w: Int](v: SIMD[DType.float32, w]) -> SIMD[DType.float32, w]:
+    """`v` rounded to TF32, to nearest with ties away from zero, as cuBLAS
+    rounds; the instruction itself would drop the low 13 bits, which makes
+    every product a little smaller in magnitude. Adding half of the last
+    TF32 place to the bits and letting the instruction truncate rounds the
+    same way with an integer add, but turns the GPU's NaNs (full mantissa)
+    into 0, and guarding them took 3 instructions per element: 3-8% slower
+    than this conversion, which keeps infinities and NaNs."""
+    var r = SIMD[DType.uint32, w](0)
+    comptime for i in range(w):
+        r[i] = inlined_assembly[
+            "cvt.rna.tf32.f32 $0, $1;",
+            UInt32,
+            constraints="=r,f",
+            has_side_effect=False,
+        ](v[i])
+    return bitcast[DType.float32, w](r)
+
+
+@always_inline
+def _lane_a[A: Operand, BM: Int, BK: Int](lane: Int, wm0: Int) -> Int:
+    """This lane's first element of A in a stage. Row-major: the row and k
+    group whose address this lane gives `ldmatrix` (lanes 8j to 8j + 7
+    give the rows of matrix j: rows 0-7 and 8-15 at k 0-3, then at k 4-7).
+    K-major: k row t, rows 2g and 2g + 1, which hold the fragment's rows g
+    and g + 8 (see `_gemm_mma_kernel`)."""
+    comptime if A.K_CONTIGUOUS:
+        var j = lane // 8
+        return (wm0 + lane % 8 + 8 * (j % 2)) * (BK + _RPAD) + 4 * (j // 2)
+    else:
+        return (lane % 4) * (BM + _KPAD) + wm0 + 2 * (lane // 4)
+
+
+@always_inline
+def _lane_b[B: Operand, BN: Int, BK: Int](lane: Int, wn0: Int) -> Int:
+    """This lane's first element of B in a stage. Row-major: as `_lane_a`,
+    for 2 n8 tiles at once (matrices: columns 0-7 at k 0-3 and 4-7, then
+    columns 8-15). K-major: k row t, column g."""
+    comptime if B.K_CONTIGUOUS:
+        var j = lane // 8
+        return (wn0 + lane % 8 + 8 * (j // 2)) * (BK + _RPAD) + 4 * (j % 2)
+    else:
+        return (lane % 4) * (BN + _KPAD) + wn0 + lane // 4
+
+
+@always_inline
+def _load_a[
+    A: Operand, MI: Int, BM: Int, BK: Int, kb: Int
+](pa: _SharedF32) -> Array[SIMD[DType.float32, 4], MI]:
+    """This lane's A fragments of k step `kb`, rounded to TF32."""
+    var fa = Array[SIMD[DType.float32, 4], MI](fill=0)
+    comptime for mi in range(MI):
+        comptime if A.K_CONTIGUOUS:
+            comptime R = BK + _RPAD
+            fa[mi] = _tf32x[4](
+                ld_matrix[4](pa.unsafe_offset(16 * mi * R + kb))
+            )
+        else:
+            # Rows g and g + 8 lie next to each other, so each k row is
+            # one 8-byte load into the register pair the instruction takes.
+            comptime R = BM + _KPAD
+            var lo = pa.unsafe_load[width=2, alignment=8](kb * R + 16 * mi)
+            var hi = pa.unsafe_load[width=2, alignment=8](
+                (kb + 4) * R + 16 * mi
+            )
+            fa[mi] = _tf32x[4](lo.join(hi))
+    return fa^
+
+
+@always_inline
+def _load_b[
+    B: Operand, NI: Int, BN: Int, BK: Int, kb: Int
+](pb: _SharedF32) -> Array[SIMD[DType.float32, 2], NI]:
+    """This lane's B fragments of k step `kb`, rounded to TF32."""
+    var fb = Array[SIMD[DType.float32, 2], NI](fill=0)
+    comptime if B.K_CONTIGUOUS:
+        comptime R = BK + _RPAD
+        comptime assert NI % 2 == 0, "pairs of n8 tiles"
+        comptime for p in range(NI // 2):
+            var v = _tf32x[4](ld_matrix[4](pb.unsafe_offset(16 * p * R + kb)))
+            fb[2 * p] = SIMD[DType.float32, 2](v[0], v[1])
+            fb[2 * p + 1] = SIMD[DType.float32, 2](v[2], v[3])
+    else:
+        comptime R = BN + _KPAD
+        comptime for ni in range(NI):
+            fb[ni] = _tf32x[2](
+                SIMD[DType.float32, 2](
+                    pb.unsafe_load(kb * R + 8 * ni),
+                    pb.unsafe_load((kb + 4) * R + 8 * ni),
+                )
+            )
+    return fb^
+
+
+@always_inline
+def _mma_step[
+    MI: Int, NI: Int
+](
+    fa: Array[SIMD[DType.float32, 4], MI],
+    fb: Array[SIMD[DType.float32, 2], NI],
+    mut acc: Array[Array[Float32, 4], MI * NI],
+):
+    """The MI x NI instructions of one k step of 8."""
+    comptime for mi in range(MI):
+        comptime for ni in range(NI):
+            # Scalars, not one vector, between the instructions: as in
+            # gemm.mojo, LLVM otherwise moves the vectors' halves between
+            # registers at every turn of the loop.
+            ref x = acc[mi * NI + ni]
+            var c = SIMD[DType.float32, 4](x[0], x[1], x[2], x[3])
+            var d = c
+            mma(d, fa[mi], fb[ni], c)
+            x[0] = d[0]
+            x[1] = d[1]
+            x[2] = d[2]
+            x[3] = d[3]
+
+
+@__llvm_metadata(
+    MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](
+        Int32(tiles.threads() * tiles.min_blocks)
+    )
+)
+def _gemm_mma_kernel[
+    A: Operand,
+    B: Operand,
+    C: Output,
+    tiles: MmaTiles,
+    accumulate: Bool,
+](
+    c: GpuPointer[DType.float32],
+    a: GpuPointer[DType.float32],
+    b: GpuPointer[DType.float32],
+    ga: Geometry,
+    gb: Geometry,
+    gc: Geometry,
+    m: Int64,
+    n: Int64,
+    k: Int64,
+    splits: Int64,
+    k_chunk: Int64,
+):
+    """The product of float32 operands on tensor cores in TF32, with a
+    `tiles.stages`-deep pipeline of `cp.async` copies."""
+    comptime dtype = DType.float32
+    comptime BM = tiles.bm
+    comptime BN = tiles.bn
+    comptime BK = tiles.bk
+    comptime WM = tiles.wm
+    comptime WN = tiles.wn
+    comptime MI = WM // 16
+    comptime NI = WN // 8
+    comptime WARPS_N = BN // WN
+    comptime THREADS = tiles.threads()
+    comptime S = tiles.stages
+    comptime SA = _stage[A, BM, BK]()
+    comptime SB = _stage[B, BN, BK]()
+    comptime assert A.AFFINE and B.AFFINE, "operands that move by a step"
+    comptime assert S >= 2, "at least two stages"
+    comptime assert BK % 8 == 0, "bk: a multiple of 8"
+    comptime assert WM % 16 == 0 and WN % 16 == 0, "whole m16 and n16 tiles"
+    comptime assert (
+        BM % 32 == 0 and BN % 32 == 0
+    ), "bm and bn: multiples of 32, for conflict-free fragment reads"
+
+    var M = Int(m)
+    var N = Int(n)
+    # Dynamic shared memory: S stages of A, then S of B.
+    var As = external_memory[
+        Scalar[dtype], address_space=AddressSpace.SHARED, alignment=16
+    ]()
+    var Bs = As.unsafe_offset(S * SA)
+    var ag = a.unsafe_address_space_cast[AddressSpace.GLOBAL]()
+    var bg = b.unsafe_address_space_cast[AddressSpace.GLOBAL]()
+    var t = Int(thread_idx.x)
+    var lane = t % 32
+    var warp = t // 32
+    var g = lane // 4
+    var q = lane % 4
+    var wm0 = (warp // WARPS_N) * WM
+    var wn0 = (warp % WARPS_N) * WN
+
+    var tiles_n = ceildiv(N, BN)
+    var tiles_m = ceildiv(M, BM)
+    var bid = Int(block_idx.x)
+    var first = bid // (_GROUP * tiles_n) * _GROUP
+    var group_rows = min(tiles_m - first, _GROUP)
+    var in_group = bid % (_GROUP * tiles_n)
+    var row0 = (first + in_group % group_rows) * BM
+    var col0 = (in_group // group_rows) * BN
+
+    var z = Int(block_idx.z)
+    var batch = z // Int(splits)
+    var k_begin = (z % Int(splits)) * Int(k_chunk)
+    var k_end = min(Int(k), k_begin + Int(k_chunk))
+
+    var acc = Array[Array[Float32, 4], MI * NI](
+        fill=Array[Float32, 4](fill=0)
+    )
+    var lane_a = _lane_a[A, BM, BK](lane, wm0)
+    var lane_b = _lane_b[B, BN, BK](lane, wn0)
+    if k_begin < k_end:
+        # Whole tiles, then the rest of the chunk as a last, partial tile,
+        # which takes the next stage in the ring like a whole one.
+        var n_full = (k_end - k_begin) // BK
+        var k_tail = k_begin + n_full * BK
+        var n_tiles = n_full + (1 if k_tail < k_end else 0)
+        # Copy state: per group for a row-major tile, one offset and the
+        # distance between copies for a k-major one.
+        comptime LA = BM * BK // THREADS
+        comptime LB = BN * BK // THREADS
+        comptime GA = _row_groups[BM, BK, THREADS]() if A.K_CONTIGUOUS else 1
+        comptime GB = _row_groups[BN, BK, THREADS]() if B.K_CONTIGUOUS else 1
+        var oa = SIMD[DType.int64, LA](0)
+        var apart_a = 0
+        var size_a = SIMD[DType.int32, LA](0)
+        var ra = SIMD[DType.int64, GA](0)
+        var rsa = SIMD[DType.int32, GA](0)
+        comptime if A.K_CONTIGUOUS:
+            var r = _row_start[A, BM, BK, THREADS](ga, batch, row0, k_begin, M)
+            ra = rebind[SIMD[DType.int64, GA]](r[0])
+            rsa = rebind[SIMD[DType.int32, GA]](r[1])
+        else:
+            var r = _affine_start[A, BM, BK, THREADS, size_of[dtype]()](
+                ga, batch, row0, k_begin, M
+            )
+            oa = r[0]
+            apart_a = r[1]
+            size_a = r[2]
+        var ob = SIMD[DType.int64, LB](0)
+        var apart_b = 0
+        var size_b = SIMD[DType.int32, LB](0)
+        var rb = SIMD[DType.int64, GB](0)
+        var rsb = SIMD[DType.int32, GB](0)
+        comptime if B.K_CONTIGUOUS:
+            var r = _row_start[B, BN, BK, THREADS](gb, batch, col0, k_begin, N)
+            rb = rebind[SIMD[DType.int64, GB]](r[0])
+            rsb = rebind[SIMD[DType.int32, GB]](r[1])
+        else:
+            var r = _affine_start[B, BN, BK, THREADS, size_of[dtype]()](
+                gb, batch, col0, k_begin, N
+            )
+            ob = r[0]
+            apart_b = r[1]
+            size_b = r[2]
+        var step_a = Int64(BK * A.k_step(ga))
+        var step_b = Int64(BK * B.k_step(gb))
+
+        @always_inline
+        @__parameter
+        def issue(i: Int):
+            """Start the copies of tile i into its stage, if it exists. Tiles
+            are issued in order, so the offsets move one tile per call."""
+            var st = i % S
+            var sa = As.unsafe_offset(st * SA)
+            var sb = Bs.unsafe_offset(st * SB)
+            if i < n_full:
+                comptime if A.K_CONTIGUOUS:
+                    _row_issue[A, BM, BK, THREADS](
+                        ag,
+                        rebind[SIMD[DType.int64, _row_groups[BM, BK, THREADS]()]](ra),
+                        rebind[SIMD[DType.int32, _row_groups[BM, BK, THREADS]()]](rsa),
+                        sa,
+                    )
+                    ra += step_a
+                else:
+                    _issue_whole[dtype, A, BM, BK, THREADS, _KPAD](
+                        ag,
+                        ga,
+                        oa,
+                        apart_a,
+                        size_a,
+                        step_a,
+                        PipeState(0),
+                        k_begin + i * BK,
+                        sa,
+                    )
+                comptime if B.K_CONTIGUOUS:
+                    _row_issue[B, BN, BK, THREADS](
+                        bg,
+                        rebind[SIMD[DType.int64, _row_groups[BN, BK, THREADS]()]](rb),
+                        rebind[SIMD[DType.int32, _row_groups[BN, BK, THREADS]()]](rsb),
+                        sb,
+                    )
+                    rb += step_b
+                else:
+                    _issue_whole[dtype, B, BN, BK, THREADS, _KPAD](
+                        bg,
+                        gb,
+                        ob,
+                        apart_b,
+                        size_b,
+                        step_b,
+                        PipeState(0),
+                        k_begin + i * BK,
+                        sb,
+                    )
+            elif i < n_tiles:
+                comptime if A.K_CONTIGUOUS:
+                    _row_issue_tile[A, BM, BK, THREADS](
+                        ag, ga, batch, row0, k_tail, M, k_end, sa
+                    )
+                else:
+                    _issue_tile[dtype, A, BM, BK, THREADS, _KPAD](
+                        ag, ga, batch, row0, k_tail, M, k_end, sa
+                    )
+                comptime if B.K_CONTIGUOUS:
+                    _row_issue_tile[B, BN, BK, THREADS](
+                        bg, gb, batch, col0, k_tail, N, k_end, sb
+                    )
+                else:
+                    _issue_tile[dtype, B, BN, BK, THREADS, _KPAD](
+                        bg, gb, batch, col0, k_tail, N, k_end, sb
+                    )
+
+        # One commit group per tile, empty ones too, so that "all but the
+        # newest S - 2 groups done" means "tile j + 1 done".
+        comptime for s in range(S - 1):
+            issue(s)
+            async_copy_commit_group()
+
+        # CUTLASS's order: the copies of tile j + S - 1 start at the first
+        # k step of tile j, into the stage tile j - 1 left; every k step
+        # loads the fragments of the next one before its instructions run,
+        # and at the last k step the block waits for tile j + 1 and loads
+        # its first fragments, so the instructions never wait on a barrier
+        # or a fresh shared load.
+        async_copy_wait_group(Int32(S - 2))
+        barrier()
+        var pa = As.unsafe_offset(lane_a)
+        var pb = Bs.unsafe_offset(lane_b)
+        var fa = _load_a[A, MI, BM, BK, 0](pa)
+        var fb = _load_b[B, NI, BN, BK, 0](pb)
+        for j in range(n_tiles):
+            comptime for kb in range(0, BK, 8):
+                comptime if kb == 0:
+                    issue(j + S - 1)
+                    async_copy_commit_group()
+                var na: Array[SIMD[DType.float32, 4], MI]
+                var nb: Array[SIMD[DType.float32, 2], NI]
+                comptime if kb == BK - 8:
+                    # After the last tile this reads a stage that holds
+                    # nothing useful, harmlessly.
+                    async_copy_wait_group(Int32(S - 2))
+                    barrier()
+                    var stage = (j + 1) % S
+                    pa = As.unsafe_offset(stage * SA + lane_a)
+                    pb = Bs.unsafe_offset(stage * SB + lane_b)
+                    na = _load_a[A, MI, BM, BK, 0](pa)
+                    nb = _load_b[B, NI, BN, BK, 0](pb)
+                else:
+                    na = _load_a[A, MI, BM, BK, kb + 8](pa)
+                    nb = _load_b[B, NI, BN, BK, kb + 8](pb)
+                _mma_step[MI, NI](fa, fb, acc)
+                fa = na^
+                fb = nb^
+
+    # Row h of m16 tile mi (h = 0: g, 1: g + 8) is row 16 mi + g + 8h of
+    # the warp tile, or 16 mi + 2g + h if A is k-major; columns 2q and
+    # 2q + 1 of n8 tile ni are columns 8 ni + 2q and 8 ni + 2q + 1.
+    comptime for mi in range(MI):
+        comptime for h in range(2):
+            var r: Int
+            comptime if A.K_CONTIGUOUS:
+                r = row0 + wm0 + 16 * mi + g + 8 * h
+            else:
+                r = row0 + wm0 + 16 * mi + 2 * g + h
+            if r < M:
+                comptime for ni in range(NI):
+                    ref v = acc[mi * NI + ni]
+                    C.store[dtype, 2, accumulate](
+                        c,
+                        gc,
+                        z,
+                        r,
+                        col0 + wn0 + 8 * ni + 2 * q,
+                        SIMD[dtype, 2](v[2 * h], v[2 * h + 1]),
+                        M,
+                        N,
+                    )
+
+
+def launch_mma[
+    A: Operand,
+    B: Operand,
+    C: Output,
+    tiles: MmaTiles,
+    accumulate: Bool,
+](
+    ctx: DeviceContext,
+    c: GpuPointer[DType.float32],
+    a: GpuPointer[DType.float32],
+    b: GpuPointer[DType.float32],
+    ga: Geometry,
+    gb: Geometry,
+    gc: Geometry,
+    m: Int,
+    n: Int,
+    k: Int,
+    batches: Int,
+    splits: Int,
+) raises:
+    """Queue the tensor-core product with K split `splits` times.
+
+    Parameters:
+        A: How A is read.
+        B: How B is read.
+        C: How C is written.
+        tiles: The tile configuration.
+        accumulate: Add to C instead of overwriting it.
+
+    Args:
+        ctx: The GPU's context.
+        c: C.
+        a: A.
+        b: B.
+        ga: A's geometry.
+        gb: B's geometry.
+        gc: C's geometry.
+        m: Rows of C.
+        n: Columns of C.
+        k: The inner dimension.
+        batches: Independent products.
+        splits: Chunks of K, each a partial product.
+
+    Raises:
+        An error if a launch fails.
+    """
+    var grid = ceildiv(m, tiles.bm) * ceildiv(n, tiles.bn)
+    comptime smem = shared_bytes[A, B, tiles]()
+    if splits == 1:
+        ctx.enqueue_function[_gemm_mma_kernel[A, B, C, tiles, accumulate]](
+            c,
+            a,
+            b,
+            ga,
+            gb,
+            gc,
+            Int64(m),
+            Int64(n),
+            Int64(k),
+            Int64(1),
+            Int64(k),
+            grid_dim=(grid, 1, batches),
+            block_dim=tiles.threads(),
+            shared_mem_bytes=smem,
+            func_attribute=FuncAttribute.MAX_DYNAMIC_SHARED_SIZE_BYTES(
+                UInt32(smem)
+            ),
+        )
+        return
+    # The partial products, then a kernel that adds them in a fixed order.
+    var chunk = ceildiv(ceildiv(k, splits), tiles.bk) * tiles.bk
+    var parts = ctx.enqueue_create_buffer[DType.float32](
+        batches * splits * m * n
+    )
+    var p = GpuPointer[DType.float32](
+        unsafe_from_address=Int(parts.unsafe_ptr())
+    )
+    var gp = Geometry(0)
+    gp[0] = Int64(n)
+    gp[1] = Int64(m * n)
+    ctx.enqueue_function[
+        _gemm_mma_kernel[A, B, StridedOutput[False], tiles, False]
+    ](
+        p,
+        a,
+        b,
+        ga,
+        gb,
+        gp,
+        Int64(m),
+        Int64(n),
+        Int64(k),
+        Int64(splits),
+        Int64(chunk),
+        grid_dim=(grid, 1, batches * splits),
+        block_dim=tiles.threads(),
+        shared_mem_bytes=smem,
+        func_attribute=FuncAttribute.MAX_DYNAMIC_SHARED_SIZE_BYTES(UInt32(smem)),
+    )
+    _add_partials[C, accumulate](ctx, c, gc, p, m, n, batches, splits)
+
+
+def _mma_blocks(t: MmaTiles, m: Int, n: Int, batches: Int) -> Int:
+    return ceildiv(m, t.bm) * ceildiv(n, t.bn) * batches
+
+
+def _pow2_floor(x: Int) -> Int:
+    var p = 1
+    while 2 * p <= x:
+        p *= 2
+    return p
+
+
+def choose_mma[
+    A: Operand,
+    B: Operand,
+    C: Output,
+    accumulate: Bool,
+](
+    ctx: DeviceContext,
+    c: GpuPointer[DType.float32],
+    a: GpuPointer[DType.float32],
+    b: GpuPointer[DType.float32],
+    ga: Geometry,
+    gb: Geometry,
+    gc: Geometry,
+    m: Int,
+    n: Int,
+    k: Int,
+    batches: Int,
+) raises:
+    """Launch the tensor-core product with the tile and K split for the
+    shape.
+
+    The rules come from a sweep of 6 tiles and 1 to 64 splits over 26
+    shapes (the 24 of `_choose_async` and the 4096 squares with A or B
+    transposed), measured in cycles with the kernel that adds the partial
+    products; the picks are 0.4% slower than the best of the sweep on
+    average. In order:
+
+    1. 128 x 128 tiles, if every multiprocessor gets a block and K is at
+       least 512.
+    2. 64 x 64, 32 x 64 or 64 x 32 tiles, the first that gives every
+       multiprocessor 1.5 blocks: with short K, more blocks hide the
+       latency of the few tiles each one copies.
+    3. 32 x 32 tiles, if K is below 256: a split would cost more than the
+       product (the partial sums take a second kernel).
+    4. 64 x 64 tiles with K split in powers of 2, if chunks of at least
+       192 make the blocks fill the GPU: about 1.8 blocks per
+       multiprocessor in all.
+    5. Otherwise 32 x 32 tiles, K split for about 0.9 blocks per
+       multiprocessor with chunks of at least 64; 32 x 64 tiles if the
+       chunks would be longer than 1024 (long K, few rows).
+
+    Parameters:
+        A: How A is read.
+        B: How B is read.
+        C: How C is written.
+        accumulate: Add to C instead of overwriting it.
+
+    Args:
+        ctx: The GPU's context.
+        c: C.
+        a: A.
+        b: B.
+        ga: A's geometry.
+        gb: B's geometry.
+        gc: C's geometry.
+        m: Rows of C.
+        n: Columns of C.
+        k: The inner dimension.
+        batches: Independent products.
+
+    Raises:
+        An error if a launch fails.
+    """
+    var sms = sm_count(ctx)
+
+    @always_inline
+    @__parameter
+    def run[T: MmaTiles](splits: Int) raises:
+        launch_mma[A, B, C, T, accumulate](
+            ctx, c, a, b, ga, gb, gc, m, n, k, batches, splits
+        )
+
+    if _mma_blocks(MMA_LARGE, m, n, batches) >= sms and k >= 512:
+        run[MMA_LARGE](1)
+        return
+    var fill = 3 * sms // 2
+    if _mma_blocks(MMA_64, m, n, batches) >= fill:
+        run[MMA_64](1)
+        return
+    if _mma_blocks(MMA_32x64, m, n, batches) >= fill:
+        run[MMA_32x64](1)
+        return
+    if _mma_blocks(MMA_64x32, m, n, batches) >= fill:
+        run[MMA_64x32](1)
+        return
+    if k < 256:
+        run[MMA_32](1)
+        return
+    var b64 = _mma_blocks(MMA_64, m, n, batches)
+    var s64 = _pow2_floor(max(1, min(16 * sms // 9 // b64, k // 192)))
+    if s64 >= 2 and b64 * s64 >= sms:
+        run[MMA_64](s64)
+        return
+    var small = 8 * sms // 9
+    var s = _pow2_floor(
+        max(1, min(small // _mma_blocks(MMA_32, m, n, batches), k // 64))
+    )
+    if k // s <= 1024:
+        run[MMA_32](s)
+    else:
+        run[MMA_32x64](
+            _pow2_floor(
+                max(
+                    1,
+                    min(
+                        small // _mma_blocks(MMA_32x64, m, n, batches),
+                        k // 64,
+                    ),
+                )
+            )
+        )
