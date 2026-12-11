@@ -349,6 +349,84 @@ long. With few channels, K is too short for the 16-deep tiles. Thousands of cycl
 The two TF32 forward passes take 13 to 14% less time than in float32. cuDNN's times include
 its layout conversions and, in the forward pass, its separate bias kernel.
 
+### Tensor cores (bfloat16)
+
+`bfloat16` products run on the tensor cores whenever both operands' rows start on 16-byte
+boundaries (lengths a multiple of 8), with no setting: `_gemm_mma16_kernel` in
+`tensor_core.mojo`, `mma.sync.m16n8k16` with bfloat16 inputs and float32 sums
+(`HMMA.16816.F32.BF16`). A lane holds 8 elements of A, 4 of B and 4 of C per instruction, and
+every fragment, of either operand in either layout, comes from one `ldmatrix`: a k-major tile
+is read with `ldmatrix.trans`, which hands each lane the same registers a k-contiguous tile
+would. Rows of C stay in order.
+
+**Shared memory.** The tiles are stored without padding and swizzled: the 16-byte chunks of
+a row are permuted by XOR with the low bits of the row (`_swz`), so the 8 rows one `ldmatrix`
+matrix reads fall in all 32 banks. Unpadded, 4 stages of 64 x 64 tiles at depth 32 take 32 KB.
+Each lane computes its `ldmatrix` addresses once, for all stages. The first version, with rows
+padded by 16 bytes and the addresses computed per fragment, took 157,500 cycles on 1024 x 1024
+x 1024 with the tensor pipe busy 85% of the time; this one takes 146,600 at 92.5%, cuBLAS
+144,000 at 94.9%.
+
+**Tiles.** The tiles are those of the TF32 kernel, but the depth of a stage is 32 instead of
+16: a stage holds the same bytes. `choose_mma` applies the TF32 rules, set again from a sweep
+of 7 tiles and 1 to 32 splits over the 20 shapes whose sizes are multiples of 8: 128 x 128 tiles
+were never the fastest, and splits pay later (0.9 blocks per multiprocessor instead of 1.8),
+since a chunk takes half the time and the partial sums weigh more.
+
+**Other shapes.** A product whose operand rows do not start on 16-byte boundaries is widened:
+both operands are cast to float32 and the float32 product runs in TF32, which holds every
+bfloat16 value, so the result is the same as on the bfloat16 tensor cores. The float32 kernels
+need rows of only 4 bytes, but are the kernel the TF32 setting selects. Only C's rows not
+being aligned keeps the tensor cores, with C written element by element. Before, these shapes
+ran on the register-staged SIMT kernel, 2 to 7 times slower than cuBLAS. The casts cost about
+5,000 cycles each, which is most of the time of the small products that need them.
+
+Convolutions are widened the same way, forward and backward: the gathers of the float32
+kernels copy 4 bytes at a time with `cp.async`, which has no 2-byte form, so a 16-bit gather
+could only be staged in registers. The forward pass with at least 256 inputs per output runs on
+the TF32 tensor cores; the gradients run on the float32 kernels. The bias gradient sums the
+16-bit output gradient directly.
+
+**Speed.** Thousands of cycles for one bfloat16 product, PyTorch (cuBLAS in bfloat16) in
+brackets; negative is faster.
+
+| Product | Cold | Warm |
+| ------- | ---: | ---: |
+| 1024 x 1024 x 1024 | 146.9 (143.2), +2.6% | 147.6 (144.4), +2.2% |
+| 4096 x 4096 x 4096 | 7721 (7625), +1.3% | 7722 (7628), +1.2% |
+| 4096 x 4096 x 4096, A transposed | 7745 (7617), +1.7% | 7739 (7619), +1.6% |
+| 4096 x 4096 x 4096, B transposed | 7633 (7588), +0.6% | 7634 (7591), +0.6% |
+| `Linear` forward, 64 x 784 to 128 | 13.9 (15.9), -13% | 17.2 (16.9), +1.8% |
+| its weight gradient | 9.1 (9.7), -6.2% | 9.4 (10.2), -7.8% |
+| its input gradient | 8.8 (9.3), -5.4% | 9.5 (10.1), -5.9% |
+| `Linear` forward, 256 x 784 to 128 | 14.7 (21.1), -30% | 17.3 (20.3), -15% |
+| its weight gradient | 12.5 (20.7), -40% | 12.9 (21.5), -40% |
+| its input gradient | 12.0 (16.9), -29% | 13.1 (17.4), -25% |
+| `Linear` forward, 256 x 128 to 10 | 8.4 (15.9), -47% | 8.5 (16.1), -47% |
+| its weight gradient (widened) | 30.8 (14.9), +107% | 31.8 (14.3), +122% |
+| its input gradient (widened) | 24.5 (17.0), +44% | 24.8 (17.1), +45% |
+| `Linear` forward, 64 x 128 to 10 | 8.1 (16.0), -49% | 8.3 (16.2), -49% |
+| its weight gradient (widened) | 23.7 (8.7), +172% | 25.9 (8.7), +198% |
+| its input gradient (widened) | 22.4 (18.6), +20% | 24.4 (18.4), +33% |
+| `Linear` forward, 64 x 3136 to 128 | 18.4 (23.8), -23% | 24.6 (26.0), -5.4% |
+| its weight gradient | 12.3 (16.6), -26% | 14.0 (17.4), -20% |
+| its input gradient | 11.6 (14.7), -21% | 13.7 (15.9), -14% |
+| `Linear` forward, 256 x 3136 to 128 | 32.6 (28.0), +16% | 39.5 (34.1), +16% |
+| its weight gradient | 22.8 (38.2), -40% | 23.9 (39.4), -39% |
+| its input gradient | 24.6 (37.4), -34% | 26.2 (38.3), -32% |
+| `Linear` forward, 256 x 4096 to 4096 | 550 (508), +8.3% | 551 (507), +8.7% |
+| its weight gradient | 519 (519), +0.0% | 526 (519), +1.3% |
+| 16 x 144 times 144 x 50176 | 60.3 (79.9), -25% | 98.8 (105.3), -6.2% |
+| 64 x 65536 times 65536 x 64 | 103.6 (100.6), +3.0% | 122.4 (122.1), +0.2% |
+
+Seven take more than 5% longer than cuBLAS. Four are the widened gradients of the 10-output
+layers, whose three casts alone take about 15,000 cycles; a kernel that copies unaligned 16-bit
+tiles through registers into the tensor cores would remove them, and is not written. The others
+are the forward passes of 256 x 3136 to 128 (as in TF32, cuBLAS splits K with 6 stages) and
+256 x 4096 to 4096, where the best tile of the sweep, 32 x 64, was 1.5% faster than the 64 x 64
+one chosen. On 1024 x 1024 x 1024 Ember issues 3.6 million instructions against cuBLAS's 3.2
+million, with the same number of `ldmatrix` and `mma`.
+
 ## Convolution
 
 The three products of a convolution are matrix products whose operands are gathered from the
@@ -465,6 +543,47 @@ The MLP step at batch 256 first replayed 42% slower than PyTorch's graph. Its ke
 114 µs against 98 µs for PyTorch's, almost all of the gap in the matrix products of the first
 layer, whose tile choice had not been tuned on these shapes (see
 [Tile sizes and split K](#tile-sizes-and-split-k)). With the new rules they take 68 µs.
+
+## Mixed-precision training
+
+`Tape[DType.bfloat16]` computes a step in bfloat16, as `torch.autocast` does: the model, its
+gradients and the optimizer stay in float32. `Tape.param_cast` adds a float32 parameter as a
+bfloat16 copy, rounded to nearest by a cast kernel queued on the stream; at the end of the
+backward pass the bfloat16 gradient is widened and written, or added, to the parameter's
+float32 gradient. Products and convolutions sum in float32, as do the reductions: `sum_rows`
+(the bias gradient of `linear`), `channel_sums` (that of `conv2d`), and the softmax of the
+cross-entropy. The tape is of one
+type, so the casts happen as values enter it; in PyTorch, autocast picks a type per
+operation, and keeps the softmax of the loss in float32. In Python, `Tape("bfloat16")` uses
+`param_cast` for every parameter, and casts inputs and the values it returns.
+
+The optimizers can also hold 16-bit parameters themselves (`SGD[DType.bfloat16]`): they then
+keep a float32 master copy of each, update it, and round it into the parameter. Their state,
+settings and Adam's moments are float32 for 16-bit parameters, as `beta2 = 0.999` rounds to
+1 in bfloat16, which makes `1 - beta2` zero, and Adam's denominator, and its first step, NaN.
+
+Milliseconds per captured step, same loop as in [Step capture](#step-capture) (no copy of a
+new batch), PyTorch's float32 with TF32 off and its bfloat16 with `torch.autocast`, both CUDA
+graphs:
+
+| Model | Batch | Ember float32 | Ember bfloat16 | PyTorch float32 | PyTorch bfloat16 |
+| ----- | ----: | ------------: | -------------: | --------------: | ---------------: |
+| MLP 784-128-10 | 64 | 0.039 | 0.047 | 0.079 | 0.065 |
+| | 256 | 0.051 | 0.052 | 0.077 | 0.066 |
+| CNN of the MNIST experiment | 64 | 0.34 | 0.36 | 0.53 | 0.43 |
+| | 256 | 1.42 | 1.32 | 2.10 | 1.23 |
+
+The MLP is too small to gain from bfloat16: its step is bound by launches, and the casts add
+some. The CNN at batch 256 gains 7%, and takes 7% longer than PyTorch's bfloat16 step: cuDNN
+runs its convolutions in bfloat16, while Ember widens them and spends about 700,000 cycles a
+step (16%) in about 40 casts. A profile of that step also showed the bias gradient of the
+convolutions, `channel_sums`, at 475,000 cycles: it added in Float64, which a consumer GPU runs
+at 1/64 of the float32 rate. Each thread now adds in float32 and the block in Float64: 316,000
+cycles in float32 steps, and about half in bfloat16 ones, which read 2 bytes per element.
+
+With the same start, 3 steps of the test network in bfloat16 give losses within 2% of float32,
+and SGD weights within 0.02; captured and eager bfloat16 steps agree to 1e-6
+(`test/training_gpu_test.mojo`).
 
 ## Measuring kernels
 
@@ -585,3 +704,6 @@ to move the 4096 product by up to 7%.
 | The direct weight-gradient kernel reading the output gradient straight from global memory | Each lane read its own channel's plane: 29% hits in L1, 25 to 35% slower than the GEMM. Staging the rows in shared memory made it 20 to 32% faster than the GEMM. |
 | A cost model for the tile and split, fitted to the sweep (block waves, occupancy, chunk length, partial sums) | Its best fit still picked tiles up to 3.4 times slower than the best on some shapes. Rules by tile count and chunk length came within 6%. |
 | 64 x 64 tiles with K = 65536 split 64 times | 285,000 cycles, against 228,000 for the 256-thread 64 x 64 tile split 36 times. |
+| bfloat16 tiles with 6 stages, swizzled to fit two blocks per multiprocessor as cuBLAS's | 154,800 cycles on 1024 x 1024 x 1024 against 147,100 with 4 stages, and slower on the other shapes of the sweep. |
+| Separate copy code for whole bfloat16 tiles (no bounds checks) and the last partial tile | 0.8 million fewer instructions on 1024 x 1024 x 1024, but 115 registers instead of 96 and 1% more cycles. |
+| bfloat16 products on unaligned rows in the register-staged SIMT kernel, with K split as for float32 | One or two blocks for the 10-output layers of the MNIST models: 2 to 7 times cuBLAS's time. Widening to float32 TF32 brings the forward passes to half of cuBLAS's time. |

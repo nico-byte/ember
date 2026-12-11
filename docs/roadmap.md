@@ -133,8 +133,17 @@ The steps:
    15% longer than cuBLAS, a third 6% with warm caches only, the rest at most 5% longer or less. Convolution forward passes with
    at least 256 inputs per output use it too, 13 to 14% faster than in float32; the other
    passes stay in float32, which is faster for them and mostly faster than cuDNN with TF32.
-   [Tensor cores](performance/gpu-kernels.md#tensor-cores-tf32) has the numbers. Not yet
-   written: BF16.
+   [Tensor cores](performance/gpu-kernels.md#tensor-cores-tf32) has the numbers.
+   bfloat16 products run on tensor cores too (`mma.sync.m16n8k16`, float32 sums), within 3% of
+   cuBLAS in bfloat16 on the large squares; products with unaligned rows and convolutions are
+   widened to float32 and run in TF32, which holds bfloat16 exactly.
+   `Tape[DType.bfloat16]` with `param_cast` (Python: `Tape("bfloat16")`) trains in bfloat16
+   with float32 parameters and optimizers, as `torch.autocast`; a captured MNIST CNN step at
+   batch 256 then takes 7% less time than in float32 and 7% more than PyTorch's.
+   [Tensor cores (bfloat16)](performance/gpu-kernels.md#tensor-cores-bfloat16) and
+   [Mixed-precision training](performance/gpu-kernels.md#mixed-precision-training) have the
+   numbers. Not yet written: bfloat16 convolutions on the tensor cores, which need 2-byte
+   gathers staged through registers.
 5. **Step capture**: done. Every operation of a training step runs on the GPU, including the
    loss and the optimizers, and `capture` records a step as a CUDA graph to replay. Captured
    steps of the MNIST MLP and CNN run as fast as PyTorch's CUDA graphs or up to a quarter faster;

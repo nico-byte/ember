@@ -32,6 +32,7 @@ from std.collections import Array
 from std.math import ceildiv
 from std.memory import bitcast, stack_allocation
 from std.sys import size_of
+from std.utils.numerics import get_accum_type
 from std.utils.static_tuple import StaticTuple
 
 from max.gpu import (
@@ -916,8 +917,9 @@ def _gemm_kernel[
     C: Output,
     tiles: Tiles,
     accumulate: Bool,
+    cdtype: DType = dtype,
 ](
-    c: GpuPointer[dtype],
+    c: GpuPointer[cdtype],
     a: GpuPointer[dtype],
     b: GpuPointer[dtype],
     ga: Geometry,
@@ -983,7 +985,9 @@ def _gemm_kernel[
     var k_begin = (z % Int(splits)) * Int(k_chunk)
     var k_end = min(Int(k), k_begin + Int(k_chunk))
 
-    var acc = SIMD[dtype, TM * TN](0)
+    # 16-bit elements are multiplied and summed in float32.
+    comptime AT = get_accum_type[dtype]()
+    var acc = SIMD[AT, TM * TN](0)
     if k_begin < k_end:
         var ca = _cursors[A, BM, BK, THREADS](ga, batch, row0)
         var cb = _cursors[B, BN, BK, THREADS](gb, batch, col0)
@@ -1022,10 +1026,12 @@ def _gemm_kernel[
                     var next_k = kk + 1 if kk + 1 < BK else kk
                     var na_f = _fragment[dtype, TM, BM, TY](sa, next_k, ty)
                     var nb_f = _fragment[dtype, TN, BN, TX](sb, next_k, tx)
+                    var fa32 = fa.cast[AT]()
+                    var fb32 = fb.cast[AT]()
                     comptime for i in range(TM):
                         acc = acc.insert[offset=i * TN](
-                            SIMD[dtype, TN](fa[i]).fma(
-                                fb, acc.slice[TN, offset=i * TN]()
+                            SIMD[AT, TN](fa32[i]).fma(
+                                fb32, acc.slice[TN, offset=i * TN]()
                             )
                         )
                     fa = na_f
@@ -1042,10 +1048,12 @@ def _gemm_kernel[
                         # The next k row's fragments load while these FMAs run.
                         var na_f = _fragment_at[dtype, TM, TY, (u + 1) * RA](sa)
                         var nb_f = _fragment_at[dtype, TN, TX, (u + 1) * RB](sb)
+                        var fa32 = fa.cast[AT]()
+                        var fb32 = fb.cast[AT]()
                         comptime for i in range(TM):
                             acc = acc.insert[offset=i * TN](
-                                SIMD[dtype, TN](fa[i]).fma(
-                                    fb, acc.slice[TN, offset=i * TN]()
+                                SIMD[AT, TN](fa32[i]).fma(
+                                    fb32, acc.slice[TN, offset=i * TN]()
                                 )
                             )
                         fa = na_f
@@ -1067,13 +1075,13 @@ def _gemm_kernel[
         if r < M:
             comptime for h in range(TN // 4):
                 var col = col0 + h * 4 * TX + tx * 4
-                C.store[dtype, 4, accumulate](
+                C.store[cdtype, 4, accumulate](
                     c,
                     gc,
                     z,
                     r,
                     col,
-                    acc.slice[4, offset=i * TN + h * 4](),
+                    acc.slice[4, offset=i * TN + h * 4]().cast[cdtype](),
                     M,
                     N,
                 )
@@ -1608,11 +1616,11 @@ def _gemm_async_kernel[
 
 
 def _add_partials_kernel[
-    dtype: DType, C: Output, accumulate: Bool
+    dtype: DType, pdtype: DType, C: Output, accumulate: Bool
 ](
     c: GpuPointer[dtype],
     gc: Geometry,
-    partials: GpuPointer[dtype],
+    partials: GpuPointer[pdtype],
     m: Int64,
     n: Int64,
     batches: Int64,
@@ -1633,7 +1641,7 @@ def _add_partials_kernel[
     var at = i % size
     var p = partials.unsafe_offset(batch * Int(splits) * size + at)
     var S = Int(splits)
-    var s = SIMD[dtype, 4](0)
+    var s = SIMD[pdtype, 4](0)
     var j = 0
     while j + 4 <= S:
         comptime for q in range(4):
@@ -1644,24 +1652,25 @@ def _add_partials_kernel[
         j += 1
     var total = (s[0] + s[1]) + (s[2] + s[3])
     C.store[dtype, 1, accumulate](
-        c, gc, batch, at // N, at % N, SIMD[dtype, 1](total), M, N
+        c, gc, batch, at // N, at % N, SIMD[dtype, 1](total.cast[dtype]()), M, N
     )
 
 
 def _add_partials[
-    dtype: DType, //, C: Output, accumulate: Bool
+    dtype: DType, pdtype: DType, //, C: Output, accumulate: Bool
 ](
     ctx: DeviceContext,
     c: GpuPointer[dtype],
     gc: Geometry,
-    p: GpuPointer[dtype],
+    p: GpuPointer[pdtype],
     m: Int,
     n: Int,
     batches: Int,
     splits: Int,
 ) raises:
-    """Queue C = (or +=) the sum of the split-K partials `p`."""
-    ctx.enqueue_function[_add_partials_kernel[dtype, C, accumulate]](
+    """Queue C = (or +=) the sum of the split-K partials `p`, which may be
+    wider than C (float32 partials of 16-bit products)."""
+    ctx.enqueue_function[_add_partials_kernel[dtype, pdtype, C, accumulate]](
         c,
         gc,
         p,
@@ -1726,14 +1735,16 @@ def _launch[
             )
             return
         # Split-K: partial products of each K chunk, then their sum.
+        # The partials keep float32 sums of 16-bit products.
+        comptime AT = get_accum_type[dtype]()
         var chunk = ceildiv(ceildiv(k, splits), tiles.bk) * tiles.bk
-        var parts = ctx.enqueue_create_buffer[dtype](batches * splits * m * n)
+        var parts = ctx.enqueue_create_buffer[AT](batches * splits * m * n)
         var p = parts.unsafe_ptr()
         var gp = Geometry(0)
         gp[0] = Int64(n)
         gp[1] = Int64(m * n)
         ctx.enqueue_function[
-            _gemm_kernel[dtype, A, B, StridedOutput[False], tiles, False],
+            _gemm_kernel[dtype, A, B, StridedOutput[False], tiles, False, AT],
         ](
             p,
             a,
@@ -1753,7 +1764,7 @@ def _launch[
             ctx,
             c,
             gc,
-            GpuPointer[dtype](unsafe_from_address=Int(p)),
+            GpuPointer[AT](unsafe_from_address=Int(p)),
             m,
             n,
             batches,
@@ -2208,6 +2219,13 @@ def gemm[
         return
 
     comptime if (
+        dtype == DType.bfloat16 and A.AFFINE and B.AFFINE and A.RUNS and B.RUNS
+    ):
+        # bfloat16 on tensor cores, float32 sums.
+        choose_mma[A, B, C, accumulate](
+            ctx, c, a, b, ga, gb, gc, m, n, k, batches
+        )
+    elif (
         size_of[dtype]() == 4
         and (A.AFFINE or A.PIPELINED)
         and (B.AFFINE or B.PIPELINED)

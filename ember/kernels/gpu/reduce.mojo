@@ -17,6 +17,7 @@ the tensor.
 from std.math import ceildiv
 from std.memory import stack_allocation
 from std.sys import size_of
+from std.utils.numerics import get_accum_type
 
 from max.gpu import (
     barrier,
@@ -150,9 +151,9 @@ comptime _TARGET_THREADS = 1 << 16
 
 
 def _sum_rows_kernel[
-    dtype: DType
+    dtype: DType, odtype: DType
 ](
-    dst: GpuPointer[dtype],
+    dst: GpuPointer[odtype],
     src: GpuPointer[dtype],
     rows: Int64,
     cols: Int64,
@@ -167,10 +168,10 @@ def _sum_rows_kernel[
     var chunk = Int(block_idx.y)
     var first = chunk * Int(rows_per_chunk)
     var last = min(Int(rows), first + Int(rows_per_chunk))
-    var acc = Scalar[dtype](0)
+    var acc = Scalar[get_accum_type[dtype]()](0)
     for i in range(first, last):
-        acc += src.unsafe_load(i * c + j)
-    dst.unsafe_store(chunk * c + j, acc)
+        acc += src.unsafe_load(i * c + j).cast[acc.dtype]()
+    dst.unsafe_store(chunk * c + j, acc.cast[odtype]())
 
 
 comptime _GROUPS = 8
@@ -190,26 +191,27 @@ def _sum_rows_block_kernel[
     var j = Int(block_idx.x) * 32 + lane
     var c = Int(cols)
     var r = Int(rows)
+    comptime AT = get_accum_type[dtype]()
     var sums = stack_allocation[
-        _GROUPS * 32, Scalar[dtype], address_space=AddressSpace.SHARED
+        _GROUPS * 32, Scalar[AT], address_space=AddressSpace.SHARED
     ]()
-    var acc0 = Scalar[dtype](0)
-    var acc1 = Scalar[dtype](0)
+    var acc0 = Scalar[AT](0)
+    var acc1 = Scalar[AT](0)
     if j < c:
         var i = group
         while i + _GROUPS < r:
-            acc0 += src.unsafe_load(i * c + j)
-            acc1 += src.unsafe_load((i + _GROUPS) * c + j)
+            acc0 += src.unsafe_load(i * c + j).cast[AT]()
+            acc1 += src.unsafe_load((i + _GROUPS) * c + j).cast[AT]()
             i += 2 * _GROUPS
         if i < r:
-            acc0 += src.unsafe_load(i * c + j)
+            acc0 += src.unsafe_load(i * c + j).cast[AT]()
     sums.unsafe_store(group * 32 + lane, acc0 + acc1)
     barrier()
     if group == 0 and j < c:
         var total = sums.unsafe_load(lane)
         comptime for g in range(1, _GROUPS):
             total += sums.unsafe_load(g * 32 + lane)
-        dst.unsafe_store(j, total)
+        dst.unsafe_store(j, total.cast[dtype]())
 
 
 def sum_rows[
@@ -232,8 +234,9 @@ def sum_rows[
     gradient of a small layer, has too few columns for one thread each to
     fill the GPU. So the rows are split into chunks: the first pass writes one row of
     partial sums per chunk, and the second adds those rows. Each thread
-    adds its rows in order, in `dtype` like the CPU `sum_rows`; no atomics,
-    so the result is the same on every run.
+    adds its rows in order, in `dtype` like the CPU `sum_rows` (16-bit
+    elements in float32, partial sums included); no atomics, so the result
+    is the same on every run.
 
     Parameters:
         dtype: The element type.
@@ -271,7 +274,7 @@ def sum_rows[
     var per_chunk = max(1, ceildiv(rows, chunks))
     chunks = max(1, ceildiv(rows, per_chunk))
     if chunks == 1:
-        ctx.enqueue_function[_sum_rows_kernel[dtype]](
+        ctx.enqueue_function[_sum_rows_kernel[dtype, dtype]](
             dst,
             src,
             Int64(rows),
@@ -282,9 +285,10 @@ def sum_rows[
         )
         return
     # Freed in stream order, after the second pass has read it.
-    var partials = ctx.enqueue_create_buffer[dtype](chunks * cols)
+    comptime AT = get_accum_type[dtype]()
+    var partials = ctx.enqueue_create_buffer[AT](chunks * cols)
     var p = partials.unsafe_ptr()
-    ctx.enqueue_function[_sum_rows_kernel[dtype]](
+    ctx.enqueue_function[_sum_rows_kernel[dtype, AT]](
         p,
         src,
         Int64(rows),
@@ -293,7 +297,7 @@ def sum_rows[
         grid_dim=(col_blocks, chunks),
         block_dim=threads,
     )
-    ctx.enqueue_function[_sum_rows_kernel[dtype]](
+    ctx.enqueue_function[_sum_rows_kernel[AT, dtype]](
         dst,
         p,
         Int64(chunks),
@@ -315,19 +319,26 @@ def _channel_partials_kernel[
     per_chunk: Int64,
 ):
     """Block (channel, chunk): the sum of the channel over the images of
-    the chunk, in Float64."""
+    the chunk. Each thread adds its elements in float32 (Float64 for
+    Float64 data), a few hundred at most; the block adds the threads in
+    Float64. Float64 throughout ran at the Float64 rate of a consumer GPU,
+    1/64 of float32: 237k cycles for 256 x 32 x 28 x 28, 3x the time to
+    read it."""
+    comptime AT = DType.float64 if dtype == DType.float64 else DType.float32
     var c = Int(block_idx.x)
     var chunk = Int(block_idx.y)
     var first = chunk * Int(per_chunk)
     var last = min(Int(batch), first + Int(per_chunk))
-    var acc = Float64(0)
+    var acc = Scalar[AT](0)
     for img in range(first, last):
         var base = (img * Int(channels) + c) * Int(plane)
         var q = Int(thread_idx.x)
         while q < Int(plane):
-            acc += Float64(src.unsafe_load(base + q))
+            acc += src.unsafe_load(base + q).cast[AT]()
             q += _BLOCK
-    var total = block.sum[block_size=_BLOCK, broadcast=False](acc)
+    var total = block.sum[block_size=_BLOCK, broadcast=False](
+        acc.cast[DType.float64]()
+    )
     if thread_idx.x == 0:
         partials.unsafe_store(chunk * Int(channels) + c, total)
 
@@ -364,8 +375,9 @@ def channel_sums[
     """Queue dst[c] = (or +=) the sum of channel c of an NCHW tensor: the
     bias gradient of a convolution.
 
-    Blocks add a channel over a chunk of images in Float64, and one thread
-    per channel adds the chunks in order: no atomics.
+    Blocks add a channel over a chunk of images, each thread in float32
+    and the threads in Float64, and one thread per channel adds the chunks
+    in order: no atomics.
 
     Parameters:
         dtype: The element type.

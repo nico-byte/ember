@@ -27,6 +27,15 @@ def sum_rows[
         rows: The number of rows.
         cols: The number of columns.
     """
+    comptime if dtype.is_half_float():
+        # 16-bit elements are summed in float32.
+        var acc = List[Float32](length=cols, fill=0)
+        for i in range(rows):
+            for j in range(cols):
+                acc[j] += src.unsafe_load(i * cols + j).cast[DType.float32]()
+        for j in range(cols):
+            dst.unsafe_store(j, acc[j].cast[dtype]())
+        return
     for j in range(cols):
         dst.unsafe_store(j, 0)
     for i in range(rows):

@@ -12,19 +12,58 @@ from ember.tensor._pointer import DataPointer
 
 
 @always_inline
-def adam_update[
-    dtype: DType, //
+def sgd_master[
+    dtype: DType, sdtype: DType, //
 ](
     param: MutPointer[Scalar[dtype], _],
+    master: MutPointer[Scalar[sdtype], _],
     grad: Pointer[Scalar[dtype], _],
-    m: MutPointer[Scalar[dtype], _],
-    v: MutPointer[Scalar[dtype], _],
+    alpha: Scalar[sdtype],
     size: Int,
-    beta1: Scalar[dtype],
-    beta2: Scalar[dtype],
-    eps: Scalar[dtype],
-    step_size: Scalar[dtype],
-    bias_correction2_sqrt: Scalar[dtype],
+):
+    """The SGD update of a 16-bit parameter with a wider master copy:
+    master[i] += alpha * grad[i] in `sdtype`, as `axpy` computes it, then
+    param[i] = master[i] rounded to `dtype`.
+
+    Parameters:
+        dtype: The element type of the parameter and the gradient.
+        sdtype: The element type of the master copy.
+
+    Args:
+        param: The parameter, overwritten.
+        master: The master copy, updated in place.
+        grad: The gradient.
+        alpha: The factor of the gradient, minus the learning rate.
+        size: The number of elements.
+    """
+
+    def body[w: Int](i: Int) {imm param, imm master, imm grad, imm alpha}:
+        var x = (
+            grad.unsafe_load[width=w](i)
+            .cast[sdtype]()
+            .fma(alpha, master.unsafe_load[width=w](i))
+        )
+        master.unsafe_store(i, x)
+        param.unsafe_store(i, x.cast[dtype]())
+
+    parallel_vectorize[simd_width_of[sdtype]()](size, body)
+
+
+@always_inline
+def adam_update[
+    dtype: DType, sdtype: DType, //
+](
+    param: MutPointer[Scalar[dtype], _],
+    master: MutPointer[Scalar[sdtype], _],
+    grad: Pointer[Scalar[dtype], _],
+    m: MutPointer[Scalar[sdtype], _],
+    v: MutPointer[Scalar[sdtype], _],
+    size: Int,
+    beta1: Scalar[sdtype],
+    beta2: Scalar[sdtype],
+    eps: Scalar[sdtype],
+    step_size: Scalar[sdtype],
+    bias_correction2_sqrt: Scalar[sdtype],
 ):
     """One Adam step for `size` contiguous elements, in place.
 
@@ -36,11 +75,18 @@ def adam_update[
     p = p - step_size * m / (sqrt(v) / bias_correction2_sqrt + eps)
     ```
 
+    The moments and the update are in `sdtype`. If it differs from `dtype`
+    (a 16-bit parameter), the update goes to `master` and the parameter
+    becomes it rounded; otherwise `master` is the parameter itself.
+
     Parameters:
-        dtype: The element type.
+        dtype: The element type of the parameter and the gradient.
+        sdtype: The element type of the moments and the master copy.
 
     Args:
-        param: The parameter, updated in place.
+        param: The parameter.
+        master: The master copy, updated in place; `param` if the types
+            are the same.
         grad: The gradient.
         m: The first moment, updated in place.
         v: The second moment, updated in place.
@@ -58,6 +104,7 @@ def adam_update[
         w: Int
     ](i: Int) {
         imm param,
+        imm master,
         imm grad,
         imm m,
         imm v,
@@ -68,7 +115,7 @@ def adam_update[
         imm one_minus_beta1,
         imm one_minus_beta2,
     }:
-        var g = grad.unsafe_load[width=w](i)
+        var g = grad.unsafe_load[width=w](i).cast[sdtype]()
         var m_old = m.unsafe_load[width=w](i)
         var m_new = (g - m_old).fma(one_minus_beta1, m_old)
         var v_new = (g * g).fma(
@@ -77,8 +124,9 @@ def adam_update[
         var denom = sqrt(v_new) / bias_correction2_sqrt + eps
         m.unsafe_store(i, m_new)
         v.unsafe_store(i, v_new)
-        param.unsafe_store(
-            i, param.unsafe_load[width=w](i) - step_size * m_new / denom
-        )
+        var p = master.unsafe_load[width=w](i) - step_size * m_new / denom
+        master.unsafe_store(i, p)
+        comptime if dtype != sdtype:
+            param.unsafe_store(i, p.cast[dtype]())
 
-    parallel_vectorize[simd_width_of[dtype]()](size, body)
+    parallel_vectorize[simd_width_of[sdtype]()](size, body)

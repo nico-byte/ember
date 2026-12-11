@@ -510,6 +510,53 @@ struct Tensor[dtype: DType](Copyable):
                 ctx.enqueue_copy(self._data, src._gpu_buffer(ctx))
             ctx.synchronize()
 
+    def cast[dst: DType](self) raises -> Tensor[dst]:
+        """A copy with every element converted to `dst`, on the same device.
+
+        Floats narrow to nearest, ties to even (float32 to bfloat16 keeps
+        8 bits of mantissa); widening is exact. On a GPU the copy is queued
+        on the stream, so a captured step can record it.
+
+        Parameters:
+            dst: The element type of the copy.
+
+        Returns:
+            A row-major tensor of `dst` with the same shape.
+
+        Raises:
+            An error if the tensor is not contiguous or a launch fails.
+        """
+        if not self.is_contiguous():
+            raise Error("cast: the tensor is not contiguous")
+        var device = self.device()
+        var result = Tensor[dst]._allocate_on(
+            TensorLayout(self.layout.shape), device
+        )
+        if self.size == 0:
+            return result^
+        if device.is_gpu():
+            comptime if not has_accelerator():
+                raise Error(_NO_GPU)
+            else:
+                gpu_elementwise.cast(
+                    gpu_context(device),
+                    result._gpu_ptr(),
+                    self._gpu_ptr(),
+                    self.size,
+                )
+            return result^
+        var src = self._data
+        var out_ = result._data
+        comptime W = 8
+        var i = 0
+        while i + W <= self.size:
+            out_.unsafe_store(i, src.unsafe_load[width=W](i).cast[dst]())
+            i += W
+        while i < self.size:
+            out_.unsafe_store(i, src.unsafe_load(i).cast[dst]())
+            i += 1
+        return result^
+
     def cpu(self) raises -> Self:
         """This tensor in host memory: `to(Device.cpu())`.
 

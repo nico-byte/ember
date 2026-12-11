@@ -9,6 +9,7 @@ A together.
 """
 
 from std.sys import num_physical_cores, simd_width_of
+from std.utils.numerics import get_accum_type
 
 from max.algorithm import parallelize
 
@@ -36,46 +37,48 @@ def _dots[
     # `unroll` vector registers, so the adds of one row do not wait on each
     # other.
     comptime step = simd_width_of[dtype]() * 4
+    # 16-bit elements are multiplied and summed in float32.
+    comptime AT = get_accum_type[dtype]()
     var main = k // step * step
     var a1 = a.unsafe_offset(k * min(1, rows - 1))
     var a2 = a.unsafe_offset(k * min(2, rows - 1))
     var a3 = a.unsafe_offset(k * min(3, rows - 1))
     for j in range(j0, j1):
         var brow = b.unsafe_offset(j * k)
-        var acc0 = SIMD[dtype, step](0)
-        var acc1 = SIMD[dtype, step](0)
-        var acc2 = SIMD[dtype, step](0)
-        var acc3 = SIMD[dtype, step](0)
+        var acc0 = SIMD[AT, step](0)
+        var acc1 = SIMD[AT, step](0)
+        var acc2 = SIMD[AT, step](0)
+        var acc3 = SIMD[AT, step](0)
         for i in range(0, main, step):
-            var bv = brow.unsafe_load[width=step](i)
-            acc0 += a.unsafe_load[width=step](i) * bv
+            var bv = brow.unsafe_load[width=step](i).cast[AT]()
+            acc0 += a.unsafe_load[width=step](i).cast[AT]() * bv
             comptime if rows > 1:
-                acc1 += a1.unsafe_load[width=step](i) * bv
+                acc1 += a1.unsafe_load[width=step](i).cast[AT]() * bv
             comptime if rows > 2:
-                acc2 += a2.unsafe_load[width=step](i) * bv
+                acc2 += a2.unsafe_load[width=step](i).cast[AT]() * bv
             comptime if rows > 3:
-                acc3 += a3.unsafe_load[width=step](i) * bv
-        var sums = SIMD[dtype, 4](
+                acc3 += a3.unsafe_load[width=step](i).cast[AT]() * bv
+        var sums = SIMD[AT, 4](
             acc0.reduce_add(),
             acc1.reduce_add(),
             acc2.reduce_add(),
             acc3.reduce_add(),
         )
         for i in range(main, k):
-            var bv = brow.unsafe_load(i)
-            sums[0] += a.unsafe_load(i) * bv
+            var bv = brow.unsafe_load(i).cast[AT]()
+            sums[0] += a.unsafe_load(i).cast[AT]() * bv
             comptime if rows > 1:
-                sums[1] += a1.unsafe_load(i) * bv
+                sums[1] += a1.unsafe_load(i).cast[AT]() * bv
             comptime if rows > 2:
-                sums[2] += a2.unsafe_load(i) * bv
+                sums[2] += a2.unsafe_load(i).cast[AT]() * bv
             comptime if rows > 3:
-                sums[3] += a3.unsafe_load(i) * bv
+                sums[3] += a3.unsafe_load(i).cast[AT]() * bv
         comptime for r in range(rows):
             var dst = c.unsafe_offset(r * ldc + j)
             comptime if accumulate:
-                dst.unsafe_store(dst.unsafe_load() + sums[r])
+                dst.unsafe_store(dst.unsafe_load() + sums[r].cast[dtype]())
             else:
-                dst.unsafe_store(sums[r])
+                dst.unsafe_store(sums[r].cast[dtype]())
 
 
 def skinny_nt[

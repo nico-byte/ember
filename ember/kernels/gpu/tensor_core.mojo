@@ -65,6 +65,7 @@ from ember.kernels.gpu.gemm import (
     StridedOutput,
     _GROUP,
     _Global,
+    _Shared,
     _add_partials,
     _affine_start,
     _issue_tile,
@@ -175,23 +176,30 @@ def _stage[X: Operand, outer: Int, bk: Int]() -> Int:
         return bk * (outer + _KPAD)
 
 
-def shared_bytes[A: Operand, B: Operand, tiles: MmaTiles]() -> Int:
+def shared_bytes[
+    A: Operand, B: Operand, tiles: MmaTiles, dtype: DType = DType.float32
+]() -> Int:
     """The dynamic shared memory of a block of the tensor-core kernel.
 
     Parameters:
         A: How A is read.
         B: How B is read.
         tiles: The tile configuration.
+        dtype: The element type of A and B.
 
     Returns:
         `tiles.stages` tiles of A and of B.
     """
+    comptime if size_of[dtype]() == 2:
+        comptime bk = _bk[dtype, tiles]()
+        return (
+            tiles.stages
+            * (_stage16[A, tiles.bm, bk]() + _stage16[B, tiles.bn, bk]())
+            * 2
+        )
     return (
         tiles.stages
-        * (
-            _stage[A, tiles.bm, tiles.bk]()
-            + _stage[B, tiles.bn, tiles.bk]()
-        )
+        * (_stage[A, tiles.bm, tiles.bk]() + _stage[B, tiles.bn, tiles.bk]())
         * size_of[DType.float32]()
     )
 
@@ -384,9 +392,7 @@ def _load_a[
     comptime for mi in range(MI):
         comptime if A.K_CONTIGUOUS and A.AFFINE:
             comptime R = BK + _RPAD
-            fa[mi] = _tf32x[4](
-                ld_matrix[4](pa.unsafe_offset(16 * mi * R + kb))
-            )
+            fa[mi] = _tf32x[4](ld_matrix[4](pa.unsafe_offset(16 * mi * R + kb)))
         else:
             # Rows g and g + 8 lie next to each other, so each k row is
             # one 8-byte load into the register pair the instruction takes.
@@ -528,9 +534,7 @@ def _gemm_mma_kernel[
     var k_begin = (z % Int(splits)) * Int(k_chunk)
     var k_end = min(Int(k), k_begin + Int(k_chunk))
 
-    var acc = Array[Array[Float32, 4], MI * NI](
-        fill=Array[Float32, 4](fill=0)
-    )
+    var acc = Array[Array[Float32, 4], MI * NI](fill=Array[Float32, 4](fill=0))
     var lane_a = _lane_a[A, BM, BK](lane, wm0)
     var lane_b = _lane_b[B, BN, BK](lane, wn0)
     if k_begin < k_end:
@@ -544,14 +548,10 @@ def _gemm_mma_kernel[
         comptime LA = BM * BK // THREADS
         comptime LB = BN * BK // THREADS
         comptime GA = (
-            _row_groups[BM, BK, THREADS]()
-            if A.K_CONTIGUOUS and A.AFFINE
-            else 1
+            _row_groups[BM, BK, THREADS]() if A.K_CONTIGUOUS and A.AFFINE else 1
         )
         comptime GB = (
-            _row_groups[BN, BK, THREADS]()
-            if B.K_CONTIGUOUS and B.AFFINE
-            else 1
+            _row_groups[BN, BK, THREADS]() if B.K_CONTIGUOUS and B.AFFINE else 1
         )
         var oa = SIMD[DType.int64, LA](0)
         var apart_a = 0
@@ -606,8 +606,12 @@ def _gemm_mma_kernel[
                 comptime if A.K_CONTIGUOUS and A.AFFINE:
                     _row_issue[A, BM, BK, THREADS](
                         ag,
-                        rebind[SIMD[DType.int64, _row_groups[BM, BK, THREADS]()]](ra),
-                        rebind[SIMD[DType.int32, _row_groups[BM, BK, THREADS]()]](rsa),
+                        rebind[
+                            SIMD[DType.int64, _row_groups[BM, BK, THREADS]()]
+                        ](ra),
+                        rebind[
+                            SIMD[DType.int32, _row_groups[BM, BK, THREADS]()]
+                        ](rsa),
                         sa,
                     )
                     ra += step_a
@@ -626,8 +630,12 @@ def _gemm_mma_kernel[
                 comptime if B.K_CONTIGUOUS and B.AFFINE:
                     _row_issue[B, BN, BK, THREADS](
                         bg,
-                        rebind[SIMD[DType.int64, _row_groups[BN, BK, THREADS]()]](rb),
-                        rebind[SIMD[DType.int32, _row_groups[BN, BK, THREADS]()]](rsb),
+                        rebind[
+                            SIMD[DType.int64, _row_groups[BN, BK, THREADS]()]
+                        ](rb),
+                        rebind[
+                            SIMD[DType.int32, _row_groups[BN, BK, THREADS]()]
+                        ](rsb),
                         sb,
                     )
                     rb += step_b
@@ -728,7 +736,416 @@ def _gemm_mma_kernel[
                     )
 
 
+# ===----------------------------------------------------------------------=== #
+# bfloat16
+# ===----------------------------------------------------------------------=== #
+
+
+@always_inline
+def _swz[row_elems: Int](row: Int, chunk: Int) -> Int:
+    """The element offset of 16-byte chunk `chunk` of row `row` in a 16-bit
+    tile with rows `row_elems` long and no padding.
+
+    The chunks of a row are permuted by XOR with bits of the row, so that
+    the 8 rows that one `ldmatrix` matrix reads (8 consecutive rows, one
+    chunk column) fall in all 32 banks: with 8 or more chunks per row the
+    low 3 bits of the row, with 4 (64-byte rows, two to a 128-byte line)
+    bits 1 and 2. Without padding, 6 stages of 64 x 64 tiles take 48 KB, and
+    two blocks fit on a multiprocessor, as in cuBLAS; padded rows took 60 KB.
+    Moving 16 rows (or a multiple of 16) keeps the permutation."""
+    comptime cpr = row_elems // 8
+    comptime assert cpr >= 4, "rows of at least 4 chunks"
+    comptime if cpr >= 8:
+        return row * row_elems + 8 * (chunk ^ (row & 7))
+    else:
+        return row * row_elems + 8 * (chunk ^ ((row >> 1) & 3))
+
+
+@always_inline
+def _bk[dtype: DType, tiles: MmaTiles]() -> Int:
+    """The depth of a k step of `tiles` for `dtype`: `bk` counts float32
+    elements, so a 16-bit tile goes twice as deep in the same bytes."""
+    return tiles.bk * 4 // size_of[dtype]()
+
+
+@always_inline
+def _stage16[X: Operand, outer: Int, bk: Int]() -> Int:
+    """The elements of one stage of X's 16-bit tiles: `outer` rows of `bk`
+    if k is contiguous, else `bk` rows of `outer`, swizzled (`_swz`)."""
+    return outer * bk
+
+
+@always_inline
+def _groups16[outer: Int, bk: Int, threads: Int]() -> Int:
+    """The 16-byte groups of 8 elements that each thread copies of a tile."""
+    comptime assert (
+        outer * bk // 8 % threads == 0
+    ), "each thread copies whole groups of 8 of the tile"
+    return outer * bk // 8 // threads
+
+
+@always_inline
+def _place16[
+    X: Operand, outer: Int, bk: Int, threads: Int
+](t: Int, q: Int) -> Tuple[Int, Int, Int]:
+    """The `outer` index, the k and the shared offset of thread t's q-th
+    group: consecutive threads take consecutive groups along the contiguous
+    axis, so a warp reads whole lines."""
+    var idx = t + q * threads
+    comptime if X.K_CONTIGUOUS:
+        comptime per_row = bk // 8
+        var o = idx // per_row
+        var c = idx % per_row
+        return (o, 8 * c, _swz[bk](o, c))
+    else:
+        comptime per_row = outer // 8
+        var kk = idx // per_row
+        var c = idx % per_row
+        return (8 * c, kk, _swz[outer](kk, c))
+
+
+@always_inline
+def _start16[
+    X: Operand, outer: Int, bk: Int, threads: Int
+](g: Geometry, batch: Int, outer0: Int, k0: Int, outer_size: Int) -> Tuple[
+    SIMD[DType.int64, _groups16[outer, bk, threads]()],
+    SIMD[DType.int32, _groups16[outer, bk, threads]()],
+]:
+    """Where this thread's groups of the tile at `k0` start, and how many
+    bytes each copies (16 or 0). A group outside the matrix reads at the
+    last row (or group) inside it and copies nothing, so every address
+    stays inside the matrix; along k, a k-contiguous operand's rows hold
+    whole groups because K is a multiple of 8 (`RUNS`)."""
+    comptime L = _groups16[outer, bk, threads]()
+    var t = Int(thread_idx.x)
+    var offs = SIMD[DType.int64, L](0)
+    var sizes = SIMD[DType.int32, L](0)
+    comptime for q in range(L):
+        var place = _place16[X, outer, bk, threads](t, q)
+        var o = outer0 + place[0]
+        var inside = o < outer_size
+        if not inside:
+            o = outer_size - 1
+            comptime if not X.K_CONTIGUOUS:
+                o = o // 8 * 8
+        var v = X.offsets[1](
+            g, X.cursor(g, batch, o), o, k0 + place[1], outer_size, 1 << 62
+        )
+        offs[q] = v[0]
+        sizes[q] = Int32(16) if inside else Int32(0)
+    return (offs, sizes)
+
+
+@always_inline
+def _issue16[
+    dtype: DType, X: Operand, outer: Int, bk: Int, threads: Int
+](
+    p: _Global[dtype],
+    offs: SIMD[DType.int64, _groups16[outer, bk, threads]()],
+    sizes: SIMD[DType.int32, _groups16[outer, bk, threads]()],
+    s: _Shared[dtype],
+):
+    """Start this thread's 16-byte copies of a whole tile from the running
+    offsets."""
+    var t = Int(thread_idx.x)
+    comptime for q in range(_groups16[outer, bk, threads]()):
+        var place = _place16[X, outer, bk, threads](t, q)
+        async_copy[16, fill=Scalar[dtype](0)](
+            p.unsafe_offset(Int(offs[q])),
+            s.unsafe_offset(place[2]),
+            src_size=sizes[q],
+        )
+
+
+@always_inline
+def _issue16_tail[
+    dtype: DType, X: Operand, outer: Int, bk: Int, threads: Int
+](
+    p: _Global[dtype],
+    offs: SIMD[DType.int64, _groups16[outer, bk, threads]()],
+    sizes: SIMD[DType.int32, _groups16[outer, bk, threads]()],
+    s: _Shared[dtype],
+    k0: Int,
+    k_end: Int,
+):
+    """`_issue16` for the last, partial tile: k from `k_end` on is 0. K is a
+    multiple of 8, so a group of a k-contiguous row is all in or all
+    out."""
+    var t = Int(thread_idx.x)
+    comptime for q in range(_groups16[outer, bk, threads]()):
+        var place = _place16[X, outer, bk, threads](t, q)
+        var size = sizes[q] if k0 + place[1] < k_end else Int32(0)
+        async_copy[16, fill=Scalar[dtype](0)](
+            p.unsafe_offset(Int(offs[q]) if size > 0 else 0),
+            s.unsafe_offset(place[2]),
+            src_size=size,
+        )
+
+
+@always_inline
+def _lanes16[
+    X: Operand, outer: Int, BK: Int, count: Int, a: Bool
+](lane: Int, w0: Int) -> Array[Int, count]:
+    """This lane's `ldmatrix` addresses in a stage of X, for the fragments
+    of the warp tile at `w0`: per k step of 16 if k is contiguous (moving
+    16 rows of the tile adds `16 * BK`), otherwise per m16 (A) or pair of
+    n8 tiles (B) (moving 16 k adds `16 * outer`).
+
+    Lanes 8j to 8j + 7 address the rows of matrix j. For A it holds rows
+    0-7 (j even) or 8-15 of k 0-7 (j < 2) or 8-15; for B, columns 0-7
+    (j < 2) or 8-15 of k 0-7 (j even) or 8-15. Rows of a k-major tile are
+    k, read transposed."""
+    var j = lane // 8
+    var r = lane % 8
+    # Which 8 of the 16 rows (outer) and which 8 of the 16 k.
+    var o8 = j % 2 if a else j // 2
+    var k8 = j // 2 if a else j % 2
+    var offs = Array[Int, count](fill=0)
+    comptime for i in range(count):
+        comptime if X.K_CONTIGUOUS:
+            offs[i] = _swz[BK](w0 + r + 8 * o8, 2 * i + k8)
+        else:
+            offs[i] = _swz[outer](r + 8 * k8, (w0 + 16 * i) // 8 + o8)
+    return offs^
+
+
+@always_inline
+def _load16_a[
+    dtype: DType, A: Operand, MI: Int, BM: Int, BK: Int, step: Int, LA: Int
+](st: _Shared[dtype], la: Array[Int, LA]) -> Array[SIMD[dtype, 8], MI]:
+    """This lane's A fragments of k step `step` (of 16) in the stage at
+    `st`."""
+    var fa = Array[SIMD[dtype, 8], MI](fill=0)
+    comptime for mi in range(MI):
+        comptime if A.K_CONTIGUOUS:
+            fa[mi] = ld_matrix[8](st.unsafe_offset(la[step] + 16 * mi * BK))
+        else:
+            fa[mi] = ld_matrix[8, transpose=True](
+                st.unsafe_offset(la[mi] + 16 * step * BM)
+            )
+    return fa^
+
+
+@always_inline
+def _load16_b[
+    dtype: DType, B: Operand, NI: Int, BN: Int, BK: Int, step: Int, LB: Int
+](st: _Shared[dtype], lb: Array[Int, LB]) -> Array[SIMD[dtype, 4], NI]:
+    """This lane's B fragments of k step `step`, two n8 tiles per load."""
+    comptime assert NI % 2 == 0, "pairs of n8 tiles"
+    var fb = Array[SIMD[dtype, 4], NI](fill=0)
+    comptime for p in range(NI // 2):
+        var v: SIMD[dtype, 8]
+        comptime if B.K_CONTIGUOUS:
+            v = ld_matrix[8](st.unsafe_offset(lb[step] + 16 * p * BK))
+        else:
+            v = ld_matrix[8, transpose=True](
+                st.unsafe_offset(lb[p] + 16 * step * BN)
+            )
+        fb[2 * p] = v.slice[4, offset=0]()
+        fb[2 * p + 1] = v.slice[4, offset=4]()
+    return fb^
+
+
+@always_inline
+def _mma16_step[
+    dtype: DType, MI: Int, NI: Int
+](
+    fa: Array[SIMD[dtype, 8], MI],
+    fb: Array[SIMD[dtype, 4], NI],
+    mut acc: Array[Array[Float32, 4], MI * NI],
+):
+    """The MI x NI instructions of one k step of 16."""
+    comptime for mi in range(MI):
+        comptime for ni in range(NI):
+            ref x = acc[mi * NI + ni]
+            var c = SIMD[DType.float32, 4](x[0], x[1], x[2], x[3])
+            var d = c
+            mma(d, fa[mi], fb[ni], c)
+            x[0] = d[0]
+            x[1] = d[1]
+            x[2] = d[2]
+            x[3] = d[3]
+
+
+@__llvm_metadata(
+    MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](
+        Int32(tiles.threads() * tiles.min_blocks)
+    )
+)
+def _gemm_mma16_kernel[
+    dtype: DType,
+    A: Operand,
+    B: Operand,
+    C: Output,
+    tiles: MmaTiles,
+    accumulate: Bool,
+    cdtype: DType,
+](
+    c: GpuPointer[cdtype],
+    a: GpuPointer[dtype],
+    b: GpuPointer[dtype],
+    ga: Geometry,
+    gb: Geometry,
+    gc: Geometry,
+    m: Int64,
+    n: Int64,
+    k: Int64,
+    splits: Int64,
+    k_chunk: Int64,
+):
+    """The product of 16-bit operands on tensor cores
+    (`mma.sync.m16n8k16`, float32 sums), with the pipeline of
+    `_gemm_mma_kernel`. Both operands are AFFINE with 16-byte runs, copied
+    in groups of 8 along their contiguous axis into swizzled tiles
+    (`_swz`); every fragment comes from `ldmatrix`, transposed for a
+    k-major tile, so C's rows keep their order."""
+    comptime BM = tiles.bm
+    comptime BN = tiles.bn
+    comptime BK = _bk[dtype, tiles]()
+    comptime WM = tiles.wm
+    comptime WN = tiles.wn
+    comptime MI = WM // 16
+    comptime NI = WN // 8
+    comptime WARPS_N = BN // WN
+    comptime THREADS = tiles.threads()
+    comptime S = tiles.stages
+    comptime SA = _stage16[A, BM, BK]()
+    comptime SB = _stage16[B, BN, BK]()
+    comptime LA = _groups16[BM, BK, THREADS]()
+    comptime LB = _groups16[BN, BK, THREADS]()
+    comptime assert size_of[dtype]() == 2, "16-bit elements"
+    comptime assert A.AFFINE and B.AFFINE, "operands that move by a step"
+    comptime assert A.RUNS and B.RUNS, "16-byte aligned runs of 8"
+    comptime assert S >= 2, "at least two stages"
+    comptime assert BK % 16 == 0, "bk: a multiple of 16"
+    comptime assert WM % 16 == 0 and WN % 16 == 0, "whole m16 and n16 tiles"
+
+    var M = Int(m)
+    var N = Int(n)
+    var As = external_memory[
+        Scalar[dtype], address_space=AddressSpace.SHARED, alignment=16
+    ]()
+    var Bs = As.unsafe_offset(S * SA)
+    var ag = a.unsafe_address_space_cast[AddressSpace.GLOBAL]()
+    var bg = b.unsafe_address_space_cast[AddressSpace.GLOBAL]()
+    var t = Int(thread_idx.x)
+    var lane = t % 32
+    var warp = t // 32
+    var g = lane // 4
+    var q = lane % 4
+    var wm0 = (warp // WARPS_N) * WM
+    var wn0 = (warp % WARPS_N) * WN
+
+    var tiles_n = ceildiv(N, BN)
+    var tiles_m = ceildiv(M, BM)
+    var bid = Int(block_idx.x)
+    var first = bid // (_GROUP * tiles_n) * _GROUP
+    var group_rows = min(tiles_m - first, _GROUP)
+    var in_group = bid % (_GROUP * tiles_n)
+    var row0 = (first + in_group % group_rows) * BM
+    var col0 = (in_group // group_rows) * BN
+
+    var z = Int(block_idx.z)
+    var batch = z // Int(splits)
+    var k_begin = (z % Int(splits)) * Int(k_chunk)
+    var k_end = min(Int(k), k_begin + Int(k_chunk))
+
+    var acc = Array[Array[Float32, 4], MI * NI](fill=Array[Float32, 4](fill=0))
+    if k_begin < k_end:
+        var n_full = (k_end - k_begin) // BK
+        var n_tiles = ceildiv(k_end - k_begin, BK)
+        var ra = _start16[A, BM, BK, THREADS](ga, batch, row0, k_begin, M)
+        var oa = ra[0]
+        var rb = _start16[B, BN, BK, THREADS](gb, batch, col0, k_begin, N)
+        var ob = rb[0]
+        var step_a = Int64(BK * A.k_step(ga))
+        var step_b = Int64(BK * B.k_step(gb))
+
+        @always_inline
+        @__parameter
+        def issue(i: Int):
+            """Start the copies of tile i into its stage, if it exists. Tiles
+            are issued in order, so the offsets move one tile per call."""
+            var st = i % S
+            if i < n_full:
+                _issue16[dtype, A, BM, BK, THREADS](
+                    ag, oa, ra[1], As.unsafe_offset(st * SA)
+                )
+                _issue16[dtype, B, BN, BK, THREADS](
+                    bg, ob, rb[1], Bs.unsafe_offset(st * SB)
+                )
+                oa += step_a
+                ob += step_b
+            elif i < n_tiles:
+                var k0 = k_begin + i * BK
+                _issue16_tail[dtype, A, BM, BK, THREADS](
+                    ag, oa, ra[1], As.unsafe_offset(st * SA), k0, k_end
+                )
+                _issue16_tail[dtype, B, BN, BK, THREADS](
+                    bg, ob, rb[1], Bs.unsafe_offset(st * SB), k0, k_end
+                )
+
+        comptime for s in range(S - 1):
+            issue(s)
+            async_copy_commit_group()
+
+        async_copy_wait_group(Int32(S - 2))
+        barrier()
+        comptime NA = BK // 16 if A.K_CONTIGUOUS else MI
+        comptime NB = BK // 16 if B.K_CONTIGUOUS else NI // 2
+        var la = _lanes16[A, BM, BK, NA, True](lane, wm0)
+        var lb = _lanes16[B, BN, BK, NB, False](lane, wn0)
+        var pa = As
+        var pb = Bs
+        var fa = _load16_a[dtype, A, MI, BM, BK, 0](pa, la)
+        var fb = _load16_b[dtype, B, NI, BN, BK, 0](pb, lb)
+        for j in range(n_tiles):
+            comptime for step in range(BK // 16):
+                comptime if step == 0:
+                    issue(j + S - 1)
+                    async_copy_commit_group()
+                var na: Array[SIMD[dtype, 8], MI]
+                var nb: Array[SIMD[dtype, 4], NI]
+                comptime if step == BK // 16 - 1:
+                    async_copy_wait_group(Int32(S - 2))
+                    barrier()
+                    var stage = (j + 1) % S
+                    pa = As.unsafe_offset(stage * SA)
+                    pb = Bs.unsafe_offset(stage * SB)
+                    na = _load16_a[dtype, A, MI, BM, BK, 0](pa, la)
+                    nb = _load16_b[dtype, B, NI, BN, BK, 0](pb, lb)
+                else:
+                    na = _load16_a[dtype, A, MI, BM, BK, step + 1](pa, la)
+                    nb = _load16_b[dtype, B, NI, BN, BK, step + 1](pb, lb)
+                _mma16_step[dtype, MI, NI](fa, fb, acc)
+                fa = na^
+                fb = nb^
+
+    # Row h of m16 tile mi is row 16 mi + g + 8h of the warp tile; columns
+    # 2q and 2q + 1 of n8 tile ni are columns 8 ni + 2q and 8 ni + 2q + 1.
+    comptime for mi in range(MI):
+        comptime for h in range(2):
+            var r = row0 + wm0 + 16 * mi + g + 8 * h
+            if r < M:
+                comptime for ni in range(NI):
+                    ref v = acc[mi * NI + ni]
+                    C.store[cdtype, 2, accumulate](
+                        c,
+                        gc,
+                        z,
+                        r,
+                        col0 + wn0 + 8 * ni + 2 * q,
+                        SIMD[DType.float32, 2](v[2 * h], v[2 * h + 1]).cast[
+                            cdtype
+                        ](),
+                        M,
+                        N,
+                    )
+
+
 def launch_mma[
+    dtype: DType,
+    //,
     A: Operand,
     B: Operand,
     C: Output,
@@ -736,9 +1153,9 @@ def launch_mma[
     accumulate: Bool,
 ](
     ctx: DeviceContext,
-    c: GpuPointer[DType.float32],
-    a: GpuPointer[DType.float32],
-    b: GpuPointer[DType.float32],
+    c: GpuPointer[dtype],
+    a: GpuPointer[dtype],
+    b: GpuPointer[dtype],
     ga: Geometry,
     gb: Geometry,
     gc: Geometry,
@@ -748,9 +1165,11 @@ def launch_mma[
     batches: Int,
     splits: Int,
 ) raises:
-    """Queue the tensor-core product with K split `splits` times.
+    """Queue the tensor-core product with K split `splits` times: in TF32
+    for float32, with `_gemm_mma16_kernel` for 16-bit types.
 
     Parameters:
+        dtype: The element type.
         A: How A is read.
         B: How B is read.
         C: How C is written.
@@ -775,12 +1194,20 @@ def launch_mma[
         An error if a launch fails.
     """
     var grid = ceildiv(m, tiles.bm) * ceildiv(n, tiles.bn)
-    comptime smem = shared_bytes[A, B, tiles]()
+    comptime smem = shared_bytes[A, B, tiles, dtype]()
+    comptime if size_of[dtype]() == 2:
+        _launch_mma16[A, B, C, tiles, accumulate](
+            ctx, c, a, b, ga, gb, gc, m, n, k, batches, splits
+        )
+        return
+    var cf = rebind[GpuPointer[DType.float32]](c)
+    var af = rebind[GpuPointer[DType.float32]](a)
+    var bf = rebind[GpuPointer[DType.float32]](b)
     if splits == 1:
         ctx.enqueue_function[_gemm_mma_kernel[A, B, C, tiles, accumulate]](
-            c,
-            a,
-            b,
+            cf,
+            af,
+            bf,
             ga,
             gb,
             gc,
@@ -812,6 +1239,91 @@ def launch_mma[
         _gemm_mma_kernel[A, B, StridedOutput[False], tiles, False]
     ](
         p,
+        af,
+        bf,
+        ga,
+        gb,
+        gp,
+        Int64(m),
+        Int64(n),
+        Int64(k),
+        Int64(splits),
+        Int64(chunk),
+        grid_dim=(grid, 1, batches * splits),
+        block_dim=tiles.threads(),
+        shared_mem_bytes=smem,
+        func_attribute=FuncAttribute.MAX_DYNAMIC_SHARED_SIZE_BYTES(
+            UInt32(smem)
+        ),
+    )
+    _add_partials[C, accumulate](ctx, cf, gc, p, m, n, batches, splits)
+
+
+def _launch_mma16[
+    dtype: DType,
+    //,
+    A: Operand,
+    B: Operand,
+    C: Output,
+    tiles: MmaTiles,
+    accumulate: Bool,
+](
+    ctx: DeviceContext,
+    c: GpuPointer[dtype],
+    a: GpuPointer[dtype],
+    b: GpuPointer[dtype],
+    ga: Geometry,
+    gb: Geometry,
+    gc: Geometry,
+    m: Int,
+    n: Int,
+    k: Int,
+    batches: Int,
+    splits: Int,
+) raises:
+    """`launch_mma` for 16-bit operands: a split K adds float32 partials."""
+    var grid = ceildiv(m, tiles.bm) * ceildiv(n, tiles.bn)
+    comptime smem = shared_bytes[A, B, tiles, dtype]()
+    comptime bk = _bk[dtype, tiles]()
+    if splits == 1:
+        ctx.enqueue_function[
+            _gemm_mma16_kernel[dtype, A, B, C, tiles, accumulate, dtype]
+        ](
+            c,
+            a,
+            b,
+            ga,
+            gb,
+            gc,
+            Int64(m),
+            Int64(n),
+            Int64(k),
+            Int64(1),
+            Int64(k),
+            grid_dim=(grid, 1, batches),
+            block_dim=tiles.threads(),
+            shared_mem_bytes=smem,
+            func_attribute=FuncAttribute.MAX_DYNAMIC_SHARED_SIZE_BYTES(
+                UInt32(smem)
+            ),
+        )
+        return
+    var chunk = ceildiv(ceildiv(k, splits), bk) * bk
+    var parts = ctx.enqueue_create_buffer[DType.float32](
+        batches * splits * m * n
+    )
+    var p = GpuPointer[DType.float32](
+        unsafe_from_address=Int(parts.unsafe_ptr())
+    )
+    var gp = Geometry(0)
+    gp[0] = Int64(n)
+    gp[1] = Int64(m * n)
+    ctx.enqueue_function[
+        _gemm_mma16_kernel[
+            dtype, A, B, StridedOutput[False], tiles, False, DType.float32
+        ]
+    ](
+        p,
         a,
         b,
         ga,
@@ -825,7 +1337,9 @@ def launch_mma[
         grid_dim=(grid, 1, batches * splits),
         block_dim=tiles.threads(),
         shared_mem_bytes=smem,
-        func_attribute=FuncAttribute.MAX_DYNAMIC_SHARED_SIZE_BYTES(UInt32(smem)),
+        func_attribute=FuncAttribute.MAX_DYNAMIC_SHARED_SIZE_BYTES(
+            UInt32(smem)
+        ),
     )
     _add_partials[C, accumulate](ctx, c, gc, p, m, n, batches, splits)
 
@@ -842,15 +1356,17 @@ def _pow2_floor(x: Int) -> Int:
 
 
 def choose_mma[
+    dtype: DType,
+    //,
     A: Operand,
     B: Operand,
     C: Output,
     accumulate: Bool,
 ](
     ctx: DeviceContext,
-    c: GpuPointer[DType.float32],
-    a: GpuPointer[DType.float32],
-    b: GpuPointer[DType.float32],
+    c: GpuPointer[dtype],
+    a: GpuPointer[dtype],
+    b: GpuPointer[dtype],
     ga: Geometry,
     gb: Geometry,
     gc: Geometry,
@@ -866,13 +1382,16 @@ def choose_mma[
     shapes (the 24 of `_choose_async` and the 4096 squares with A or B
     transposed), measured in cycles with the kernel that adds the partial
     products; the picks are 0.4% slower than the best of the sweep on
-    average. In order:
+    average. A second sweep, in bfloat16 (7 tiles, 1 to 32 splits, the 20
+    shapes whose sizes are multiples of 8), set the rules for 16-bit types.
+    In order:
 
     Tiles taller than the product are skipped: 128 x 128 needs more than 64
     rows, 64-row tiles more than 32.
 
     1. 128 x 128 tiles, if every multiprocessor gets a block and K is at
-       least 512.
+       least 512 (not for 16-bit types: in a sweep of the same shapes in
+       bfloat16 they were never the fastest).
     2. 64 x 64, 32 x 64 or 64 x 32 tiles, the first that gives every
        multiprocessor 1.5 blocks: with short K, more blocks hide the
        latency of the few tiles each one copies.
@@ -880,12 +1399,14 @@ def choose_mma[
        product (the partial sums take a second kernel).
     4. 64 x 64 tiles with K split in powers of 2 (at most 32), if chunks of
        at least 192 make the blocks fill the GPU: about 1.8 blocks per
-       multiprocessor in all.
+       multiprocessor in all, 0.9 for 16-bit types, whose chunks take half
+       the time, so the partial sums weigh more.
     5. Otherwise 32 x 32 tiles, K split for about 0.9 blocks per
        multiprocessor with chunks of at least 64; 32 x 64 tiles if the
        chunks would be longer than 1024 (long K, few rows).
 
     Parameters:
+        dtype: The element type: float32 (in TF32) or a 16-bit type.
         A: How A is read.
         B: How B is read.
         C: How C is written.
@@ -916,9 +1437,13 @@ def choose_mma[
             ctx, c, a, b, ga, gb, gc, m, n, k, batches, splits
         )
 
-    if m > 64 and _mma_blocks(MMA_LARGE, m, n, batches) >= sms and k >= 512:
-        run[MMA_LARGE](1)
-        return
+    # 16-bit tiles go twice as deep per stage: 128 x 128 never won, and
+    # split chunks finish sooner, so fewer splits pay for their sums.
+    comptime half = size_of[dtype]() == 2
+    comptime if not half:
+        if m > 64 and _mma_blocks(MMA_LARGE, m, n, batches) >= sms and k >= 512:
+            run[MMA_LARGE](1)
+            return
     var fill = 3 * sms // 2
     if m > 32 and _mma_blocks(MMA_64, m, n, batches) >= fill:
         run[MMA_64](1)
@@ -933,7 +1458,8 @@ def choose_mma[
         run[MMA_32](1)
         return
     var b64 = _mma_blocks(MMA_64, m, n, batches)
-    var s64 = _pow2_floor(max(1, min(16 * sms // 9 // b64, k // 192, 32)))
+    comptime per_sm = 8 if half else 16
+    var s64 = _pow2_floor(max(1, min(per_sm * sms // 9 // b64, k // 192, 32)))
     if m > 32 and s64 >= 2 and b64 * s64 >= sms:
         run[MMA_64](s64)
         return

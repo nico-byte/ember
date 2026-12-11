@@ -286,6 +286,15 @@ def _micro_kernel[
                 )
 
 
+def _widen[dtype: DType](x: Tensor[dtype]) -> Tensor[DType.float32]:
+    """A row-major float32 copy of a 2D tensor."""
+    var r = Tensor[DType.float32](x.layout.shape.copy())
+    for i in range(x.layout.shape[0]):
+        for j in range(x.layout.shape[1]):
+            r[i, j] = x[i, j].cast[DType.float32]()
+    return r^
+
+
 def gemm[
     dtype: DType,
     //,
@@ -320,6 +329,24 @@ def gemm[
         A: The left operand, shape [M, K], or [K, M] with `transpose_a`.
         B: The right operand, shape [K, N], or [N, K] with `transpose_b`.
     """
+    comptime if dtype.is_half_float():
+        # 16-bit products run in float32, as on the GPU: widened copies of
+        # the operands, the product, and C rounded back. Slow, but exact up
+        # to the final rounding.
+        var a32 = _widen(A)
+        var b32 = _widen(B)
+        var c32: Tensor[DType.float32]
+        comptime if accumulate:
+            c32 = _widen(C)
+        else:
+            c32 = Tensor[DType.float32](C.layout.shape.copy())
+        gemm[m, n, k, transpose_a, transpose_b, accumulate, serial](
+            c32, a32, b32
+        )
+        for i in range(C.layout.shape[0]):
+            for j in range(C.layout.shape[1]):
+                C[i, j] = c32[i, j].cast[dtype]()
+        return
     comptime params = matmul_params[dtype]()
     comptime mr = params[0]
     comptime nr = params[1]

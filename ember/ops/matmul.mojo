@@ -12,6 +12,7 @@ from std.sys import has_accelerator, size_of
 from ember.tensor import Tensor
 from ember.tensor._gpu import gpu_context
 import ember.kernels.gpu.gemm as gpu_gemm
+import ember.kernels.gpu.elementwise as gpu_elementwise
 from ember.ops.precision import allow_tf32
 from ember.kernels.cpu.gemm import gemm
 from ember.kernels.cpu.skinny import SKINNY_ROWS, skinny_nt
@@ -532,6 +533,7 @@ def _gpu_product[
     batches: Int = 1,
     a_batch: Int = 0,
     b_batch: Int = 0,
+    exact_tf32: Bool = False,
 ) raises:
     """Queue c = a @ b (or c += a @ b) on the GPU that holds all three.
 
@@ -539,6 +541,14 @@ def _gpu_product[
     with `transpose_b`; `c` is [m, n]. With several batches, the matrices
     of `a` and `b` lie `a_batch` and `b_batch` elements apart (0 to reuse
     one matrix), and those of `c` follow each other.
+
+    16-bit operands go to the tensor cores when their rows start on 16-byte
+    boundaries. Otherwise they are widened to float32 and the float32
+    product runs in TF32 (`exact_tf32`): TF32 holds every bfloat16 value,
+    so the result is the same, and the float32 kernels need rows of only 4
+    bytes. A copy per operand beats the kernel for unaligned 16-bit
+    operands, which stages them in registers: a 256 x 128 by 128 x 10
+    product took 59k cycles in it, 4x cuBLAS.
     """
     var device = c.device()
     if a.device() != device or b.device() != device:
@@ -578,17 +588,67 @@ def _gpu_product[
         gc[0] = Int64(n)
         gc[1] = Int64(m * n)
         # 16-byte loads and stores need every row of every operand to start
-        # on a 16-byte boundary.
-        comptime vector_bytes = 4 * size_of[dtype]()
+        # on a 16-byte boundary: rows a multiple of 4 float32 or 8 bfloat16
+        # elements long.
+        comptime run = max(4, 16 // size_of[dtype]())
+        comptime vector_bytes = run * size_of[dtype]()
         var lead_a = m if transpose_a else k
         var lead_b = k if transpose_b else n
-        var vector = (
-            Int(a._gpu_ptr()) | Int(b._gpu_ptr()) | Int(c._gpu_ptr())
+        var vector_ab = (
+            Int(a._gpu_ptr()) | Int(b._gpu_ptr())
         ) % vector_bytes == 0 and (
-            lead_a | lead_b | n | a_batch | b_batch
-        ) % 4 == 0
+            lead_a | lead_b | a_batch | b_batch
+        ) % run == 0
+        var vector = (
+            vector_ab and Int(c._gpu_ptr()) % vector_bytes == 0 and n % run == 0
+        )
         var ctx = gpu_context(device)
-        var tf32 = allow_tf32()
+        comptime if dtype.is_half_float():
+            if not vector_ab:
+                comptime F32 = DType.float32
+                var c32: Tensor[F32]
+                comptime if accumulate:
+                    c32 = c.cast[F32]()
+                else:
+                    c32 = Tensor[F32].uninitialized(c.layout.shape, device)
+                _gpu_product[transpose_a, transpose_b, accumulate](
+                    c32,
+                    a.cast[F32](),
+                    b.cast[F32](),
+                    m,
+                    n,
+                    k,
+                    name,
+                    batches,
+                    a_batch,
+                    b_batch,
+                    exact_tf32=True,
+                )
+                gpu_elementwise.cast(ctx, c._gpu_ptr(), c32._gpu_ptr(), c.size)
+                return
+            if not vector:
+                # Rows of C that are not 16-byte aligned: the tensor cores
+                # store them element by element.
+                gpu_gemm.gemm[
+                    gpu_gemm.Strided[not transpose_a, True],
+                    gpu_gemm.Strided[transpose_b, True],
+                    gpu_gemm.StridedOutput[False],
+                    accumulate,
+                ](
+                    ctx,
+                    c._gpu_ptr(),
+                    a._gpu_ptr(),
+                    b._gpu_ptr(),
+                    ga,
+                    gb,
+                    gc,
+                    m,
+                    n,
+                    k,
+                    batches,
+                )
+                return
+        var tf32 = allow_tf32() or exact_tf32
         comptime A = gpu_gemm.Strided[not transpose_a, True]
         comptime B = gpu_gemm.Strided[transpose_b, True]
         comptime A_ = gpu_gemm.Strided[not transpose_a, False]

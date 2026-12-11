@@ -65,7 +65,7 @@ Everything is float32.
 
 | Name | What it is |
 | --- | --- |
-| `Tape()` | Records the operations of one step. `input(array)` adds data, `leaf(array)` a value that gets a gradient, `backward(loss)` calculates the gradients, `reset()` clears the tape for the next step. `summary()` and `memory()` describe the step. |
+| `Tape(dtype="float32")` | Records the operations of one step; `"bfloat16"` computes it in bfloat16 with float32 parameters, as `torch.autocast`. `input(array)` adds data, `leaf(array)` a value that gets a gradient, `backward(loss)` calculates the gradients, `reset()` clears the tape for the next step. `summary()` and `memory()` describe the step. |
 | `Value` | A tensor on a tape. `x + y`, `x * y`, `x.sum()`, `x.mean()`, `x.reshape(...)`, `x.flatten()`, `x.relu()`, `x.relu_()`; `x.numpy()`, `x.item()`, `x.grad`, `x.shape`, `x.retain()`. |
 | `relu`, `relu_`, `sigmoid`, `tanh`, `linear`, `conv2d`, `max_pool2d` | On a `Value` they are recorded; on an array they run directly and return an array. |
 | `cross_entropy(logits, labels)`, `mse(prediction, target)` | Losses. On arrays they return a float. |
@@ -136,6 +136,12 @@ for images, labels in batches:  # float32 [64, 784] and int labels [64]
   the forward pass of convolutions with at least 256 inputs per output (channels x kernel);
   the other convolution passes are faster in float32 and stay there. A captured step keeps the
   precision it was recorded with.
+- `ember.Tape("bfloat16")` computes the step in bfloat16, as `torch.autocast` does: the
+  layers, their gradients and the optimizer stay float32, parameters and inputs are rounded as
+  they enter the tape, products sum in float32, and `numpy()`, `item()` and `grad` return
+  float32. Matrix products run on bfloat16 tensor cores; see
+  [Mixed-precision training](../performance/gpu-kernels.md#mixed-precision-training) for what
+  it gains.
 
 ### Capturing the step
 

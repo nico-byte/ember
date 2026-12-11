@@ -152,6 +152,8 @@ struct Tape[dtype: DType](Sized):
     var _names: List[String]
     var _param_of: List[Int]
     var _params: List[ParamRef[Self.dtype]]
+    var _cast_of: List[Int]
+    var _cast_params: List[ParamRef[DType.float32]]
     var _is_output: List[Bool]
     var _retained: List[Bool]
     var nodes: List[Node[Self.dtype]]
@@ -173,6 +175,8 @@ struct Tape[dtype: DType](Sized):
         self._names = List[String]()
         self._param_of = List[Int]()
         self._params = List[ParamRef[Self.dtype]]()
+        self._cast_of = List[Int]()
+        self._cast_params = List[ParamRef[DType.float32]]()
         self._is_output = List[Bool]()
         self._retained = List[Bool]()
         self.nodes = List[Node[Self.dtype]]()
@@ -198,6 +202,7 @@ struct Tape[dtype: DType](Sized):
         self._needs_grad.append(needs_grad)
         self._names.append(name)
         self._param_of.append(-1)
+        self._cast_of.append(-1)
         self._is_output.append(False)
         self._retained.append(False)
         return Value(len(self._values) - 1)
@@ -287,10 +292,64 @@ struct Tape[dtype: DType](Sized):
         self._needs_grad.append(True)
         self._names.append(name)
         self._param_of.append(len(self._params))
+        self._cast_of.append(-1)
         self._is_output.append(False)
         self._retained.append(False)
         self._params.append(p.copy())
         return Value(len(self._values) - 1)
+
+    def param_cast(
+        mut self, p: ParamRef[DType.float32], *, name: String = ""
+    ) raises -> Value:
+        """Add a float32 parameter to a tape of a 16-bit type, as
+        `torch.autocast` does: the model and its optimizer stay in float32,
+        and the step computes in `dtype`.
+
+        The value is a copy of the parameter rounded to `dtype`, made now
+        (on a GPU, queued, so a captured step records it). Its gradient is
+        computed in `dtype` and, at the end of the backward pass, widened
+        and written to the parameter's gradient buffer: overwriting it if
+        the parameter holds no gradient, otherwise adding to it, as `param`
+        does. A parameter that is already on the tape gets its existing
+        value. On a float32 tape this is `param`.
+
+        Args:
+            p: The parameter, from a float32 layer's `parameters()`.
+            name: A name for summaries.
+
+        Returns:
+            The handle of the value.
+
+        Raises:
+            An error if the copy cannot be made.
+        """
+        comptime if Self.dtype == DType.float32:
+            return self.param(rebind[ParamRef[Self.dtype]](p), name=name)
+        for i in range(len(self._cast_params)):
+            if self._cast_params[i].same_as(p):
+                for v in range(len(self._cast_of)):
+                    if self._cast_of[v] == i:
+                        return Value(v)
+        var v = self._add_value(p.tensor().cast[Self.dtype](), True, name)
+        self._cast_of[v.id] = len(self._cast_params)
+        self._cast_params.append(p.copy())
+        return v
+
+    def _finish_casts(mut self) raises:
+        """Write the gradients of the `param_cast` values to their float32
+        parameters."""
+        for v in range(len(self._cast_of)):
+            var i = self._cast_of[v]
+            if i < 0 or not self._has_grad[v]:
+                continue
+            ref p = self._cast_params[i]
+            var wide = self._grads[v].cast[DType.float32]()
+            var dst = p.grad_tensor()
+            if p.has_grad():
+                dst.add_(wide)
+            else:
+                dst.copy_from(wide)
+            p.set_has_grad(True)
 
     def __getitem__(
         self, v: Value
@@ -654,6 +713,7 @@ struct Tape[dtype: DType](Sized):
             for v in keeps:
                 if last_reader[v.id] == i and self._freeable(v):
                     self._free(v)
+        self._finish_casts()
 
     def _freeable(self, v: Value) -> Bool:
         return self._is_output[v.id] and not self._retained[v.id]
@@ -670,6 +730,8 @@ struct Tape[dtype: DType](Sized):
         self._names.clear()
         self._param_of.clear()
         self._params.clear()
+        self._cast_of.clear()
+        self._cast_params.clear()
         self._is_output.clear()
         self._retained.clear()
         self.nodes.clear()
@@ -705,7 +767,7 @@ struct Tape[dtype: DType](Sized):
         return produced^
 
     def _kind(self, v: Value, produced: List[Bool]) -> String:
-        if self._param_of[v.id] >= 0:
+        if self._param_of[v.id] >= 0 or self._cast_of[v.id] >= 0:
             return "param"
         if produced[v.id]:
             return "op"
@@ -723,11 +785,12 @@ struct Tape[dtype: DType](Sized):
         """The number of elements in the parameters on the tape.
 
         Returns:
-            The sum of the sizes of the values that `param` added.
+            The sum of the sizes of the values that `param` and
+            `param_cast` added.
         """
         var count = 0
         for v in range(len(self._values)):
-            if self._param_of[v] >= 0:
+            if self._param_of[v] >= 0 or self._cast_of[v] >= 0:
                 count += self._values[v].size
         return count
 

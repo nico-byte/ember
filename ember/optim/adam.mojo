@@ -28,27 +28,40 @@ struct Adam[dtype_: DType](Optimizer):
     opt.step()
     ```
 
+    The averages and the update are computed in float32 for 16-bit
+    parameters (bfloat16), which also keep a float32 master copy here, made
+    when the optimizer is created: each step updates the copy and
+    overwrites the parameter with it rounded. In bfloat16 itself, 0.999
+    rounds to 1, so `1 - beta2` would be 0. Load saved weights before
+    creating the optimizer, or the next step overwrites them.
+
     Parameters:
         dtype_: The element type of the parameters.
     """
 
     comptime dtype = Self.dtype_
     """The element type of the parameters."""
+    comptime state_dtype = (
+        DType.float64 if Self.dtype == DType.float64 else DType.float32
+    )
+    """The element type of the settings, the averages and the master
+    copies: float64 for float64 parameters, otherwise float32."""
 
     var params: List[ParamRef[Self.dtype]]
     """The parameters to update."""
-    var lr: Scalar[Self.dtype]
+    var lr: Scalar[Self.state_dtype]
     """The learning rate. Change it between steps for a schedule."""
-    var beta1: Scalar[Self.dtype]
+    var beta1: Scalar[Self.state_dtype]
     """The decay rate of the mean of the gradient."""
-    var beta2: Scalar[Self.dtype]
+    var beta2: Scalar[Self.state_dtype]
     """The decay rate of the mean of the squared gradient."""
-    var eps: Scalar[Self.dtype]
+    var eps: Scalar[Self.state_dtype]
     """The term added to the denominator for numerical stability."""
     var steps: Int
     """The number of steps taken so far."""
-    var _m: List[Tensor[Self.dtype]]
-    var _v: List[Tensor[Self.dtype]]
+    var _m: List[Tensor[Self.state_dtype]]
+    var _v: List[Tensor[Self.state_dtype]]
+    var _master: List[Tensor[Self.state_dtype]]
     var _counts: List[Tensor[DType.float64]]
     """Per GPU used, the step count and bias corrections on that GPU: a
     captured step must not take them from the host."""
@@ -57,10 +70,10 @@ struct Adam[dtype_: DType](Optimizer):
         out self,
         var params: List[ParamRef[Self.dtype]],
         *,
-        lr: Scalar[Self.dtype] = 1e-3,
-        beta1: Scalar[Self.dtype] = 0.9,
-        beta2: Scalar[Self.dtype] = 0.999,
-        eps: Scalar[Self.dtype] = 1e-8,
+        lr: Scalar[Self.state_dtype] = 1e-3,
+        beta1: Scalar[Self.state_dtype] = 0.9,
+        beta2: Scalar[Self.state_dtype] = 0.999,
+        eps: Scalar[Self.state_dtype] = 1e-8,
     ):
         """Create the optimizer and its zeroed state.
 
@@ -73,13 +86,17 @@ struct Adam[dtype_: DType](Optimizer):
             beta2: The decay rate of the mean of the squared gradient.
             eps: The term added to the denominator.
         """
-        self._m = List[Tensor[Self.dtype]]()
-        self._v = List[Tensor[Self.dtype]]()
+        comptime S = Self.state_dtype
+        self._m = List[Tensor[S]]()
+        self._v = List[Tensor[S]]()
+        self._master = List[Tensor[S]]()
         self._counts = List[Tensor[DType.float64]]()
         try:
             for p in params:
-                self._m.append(Tensor[Self.dtype].zeros(p.shape(), p.device()))
-                self._v.append(Tensor[Self.dtype].zeros(p.shape(), p.device()))
+                self._m.append(Tensor[S].zeros(p.shape(), p.device()))
+                self._v.append(Tensor[S].zeros(p.shape(), p.device()))
+                comptime if Self.dtype != S:
+                    self._master.append(p.tensor().cast[S]())
                 if p.device().is_gpu() and len(self._counts) == 0:
                     self._counts.append(
                         Tensor[DType.float64].zeros([3], p.device())
@@ -110,15 +127,23 @@ struct Adam[dtype_: DType](Optimizer):
         var t = Float64(self.steps)
         var correction1 = 1 - Float64(self.beta1) ** t
         var correction2 = 1 - Float64(self.beta2) ** t
-        var step_size = Scalar[Self.dtype](Float64(self.lr) / correction1)
-        var correction2_sqrt = Scalar[Self.dtype](sqrt(correction2))
+        var step_size = Scalar[Self.state_dtype](Float64(self.lr) / correction1)
+        var correction2_sqrt = Scalar[Self.state_dtype](sqrt(correction2))
 
         for i in range(len(self.params)):
             ref p = self.params[i]
             if not p.has_grad() or p.device().is_gpu():
                 continue
+            var master: MutPointer[Scalar[Self.state_dtype], MutAnyOrigin]
+            comptime if Self.dtype != Self.state_dtype:
+                master = self._master[i]._gpu_ptr()
+            else:
+                master = rebind[
+                    MutPointer[Scalar[Self.state_dtype], MutAnyOrigin]
+                ](p._value._gpu_ptr())
             adam_update(
                 p.unsafe_ptr(),
+                master,
                 p.grad_ptr(),
                 self._m[i].unsafe_ptr(),
                 self._v[i].unsafe_ptr(),
@@ -150,9 +175,17 @@ struct Adam[dtype_: DType](Optimizer):
                     continue
                 if p.device() != device:
                     raise Error("Adam: parameters on two GPUs")
+                var master: MutPointer[Scalar[Self.state_dtype], MutAnyOrigin]
+                comptime if Self.dtype != Self.state_dtype:
+                    master = self._master[i]._gpu_ptr()
+                else:
+                    master = rebind[
+                        MutPointer[Scalar[Self.state_dtype], MutAnyOrigin]
+                    ](p._value._gpu_ptr())
                 gpu_train.adam_update(
                     ctx,
                     p._value._gpu_ptr(),
+                    master,
                     p._grad._gpu_ptr(),
                     self._m[i]._gpu_ptr(),
                     self._v[i]._gpu_ptr(),

@@ -1,8 +1,10 @@
 """Plain stochastic gradient descent."""
 
+from std.os import abort
 from std.sys import has_accelerator
 
 from ember.kernels.cpu.elementwise import axpy
+from ember.kernels.cpu.optim import sgd_master
 import ember.kernels.gpu.train as gpu_train
 from ember.nn.param import ParamRef
 from ember.optim.optimizer import Optimizer
@@ -21,23 +23,35 @@ struct SGD[dtype_: DType](Optimizer):
     opt.step()
     ```
 
+    Parameters of 16-bit types (bfloat16) keep a float32 master copy here,
+    made when the optimizer is created: each step updates the copy and
+    overwrites the parameter with it rounded, so updates smaller than a
+    bfloat16 step are not lost. Load saved weights before creating the
+    optimizer, or the next step overwrites them.
+
     Parameters:
         dtype_: The element type of the parameters.
     """
 
     comptime dtype = Self.dtype_
     """The element type of the parameters."""
+    comptime state_dtype = (
+        DType.float64 if Self.dtype == DType.float64 else DType.float32
+    )
+    """The element type of the learning rate and of the master copies:
+    float64 for float64 parameters, otherwise float32."""
 
     var params: List[ParamRef[Self.dtype]]
     """The parameters to update."""
-    var lr: Scalar[Self.dtype]
+    var lr: Scalar[Self.state_dtype]
     """The learning rate. Change it between steps for a schedule."""
+    var _master: List[Tensor[Self.state_dtype]]
 
     def __init__(
         out self,
         var params: List[ParamRef[Self.dtype]],
         *,
-        lr: Scalar[Self.dtype],
+        lr: Scalar[Self.state_dtype],
     ):
         """Create the optimizer.
 
@@ -45,6 +59,13 @@ struct SGD[dtype_: DType](Optimizer):
             params: The parameters to update, from the layers' `parameters()`.
             lr: The learning rate.
         """
+        self._master = List[Tensor[Self.state_dtype]]()
+        comptime if Self.dtype != Self.state_dtype:
+            try:
+                for p in params:
+                    self._master.append(p.tensor().cast[Self.state_dtype]())
+            except e:
+                abort(String("SGD: cannot copy the parameters: ", e))
         self.params = params^
         self.lr = lr
 
@@ -54,16 +75,49 @@ struct SGD[dtype_: DType](Optimizer):
         Raises:
             If a kernel cannot be launched for a parameter on the GPU.
         """
-        for ref p in self.params:
+        comptime if Self.dtype != Self.state_dtype:
+            self._step_master()
+        else:
+            for ref p in self.params:
+                if not p.has_grad():
+                    continue
+                if p.device().is_cpu():
+                    axpy(
+                        p.unsafe_ptr(),
+                        p.grad_ptr(),
+                        rebind[Scalar[Self.dtype]](-self.lr),
+                        p.size(),
+                    )
+                    continue
+                comptime if has_accelerator():
+                    gpu_train.axpy(
+                        gpu_context(p.device()),
+                        p._value._gpu_ptr(),
+                        p._grad._gpu_ptr(),
+                        rebind[Scalar[Self.dtype]](-self.lr),
+                        p.size(),
+                    )
+
+    def _step_master(mut self) raises:
+        """The update of 16-bit parameters through their master copies."""
+        for i in range(len(self.params)):
+            ref p = self.params[i]
             if not p.has_grad():
                 continue
             if p.device().is_cpu():
-                axpy(p.unsafe_ptr(), p.grad_ptr(), -self.lr, p.size())
+                sgd_master(
+                    p.unsafe_ptr(),
+                    self._master[i].unsafe_ptr(),
+                    p.grad_ptr(),
+                    -self.lr,
+                    p.size(),
+                )
                 continue
             comptime if has_accelerator():
-                gpu_train.axpy(
+                gpu_train.sgd_master(
                     gpu_context(p.device()),
                     p._value._gpu_ptr(),
+                    self._master[i]._gpu_ptr(),
                     p._grad._gpu_ptr(),
                     -self.lr,
                     p.size(),

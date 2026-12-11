@@ -33,6 +33,7 @@ from std.collections import Array
 from std.math import ceildiv
 from std.memory import stack_allocation
 from std.sys import size_of
+from std.utils.numerics import get_accum_type
 from max.gpu.primitives.warp import shuffle_xor
 
 from max.gpu.host import DeviceContext
@@ -2021,7 +2022,9 @@ def _input_grad_direct_kernel[
     var r = t - img * h * groups
     var iy = r // groups
     var ix0 = (r - iy * groups) * per
-    var acc = Array[SIMD[dtype, per], channels](fill=SIMD[dtype, per](0))
+    # 16-bit elements are summed in float32.
+    comptime AT = get_accum_type[dtype]()
+    var acc = Array[SIMD[AT, per], channels](fill=SIMD[AT, per](0))
     var out_plane = Int(oh) * Int(ow)
     var taps = kh * kw
     var o = sub if live else out_channels
@@ -2039,33 +2042,35 @@ def _input_grad_direct_kernel[
                     # positions' windows cover in this row, loaded once.
                     comptime span = per + kernel - 1
                     var x0 = Int32(ix0) + pad - Int32(kernel - 1)
-                    var win = Array[Scalar[dtype], span](fill=0)
+                    var win = Array[Scalar[AT], span](fill=0)
                     comptime for j in range(span):
                         if UInt32(x0 + Int32(j)) < UInt32(ow):
-                            win[j] = dy.unsafe_load(row + Int(x0) + j)
+                            win[j] = dy.unsafe_load(row + Int(x0) + j).cast[
+                                AT
+                            ]()
                     comptime for kx in range(kernel):
-                        var v = SIMD[dtype, per](0)
+                        var v = SIMD[AT, per](0)
                         comptime for i in range(per):
                             v[i] = win[i - kx + kernel - 1]
                         comptime for ch in range(channels):
                             acc[ch] = v.fma(
                                 weight.unsafe_load(
                                     filt + ch * taps + ky * kw + kx
-                                ),
+                                ).cast[AT](),
                                 acc[ch],
                             )
                 else:
                     for kx in range(kw):
-                        var v = SIMD[dtype, per](0)
+                        var v = SIMD[AT, per](0)
                         comptime for i in range(per):
                             var tx = Int32(ix0 + i - kx) + pad
                             if UInt32(tx) < UInt32(ow):
-                                v[i] = dy.unsafe_load(row + Int(tx))
+                                v[i] = dy.unsafe_load(row + Int(tx)).cast[AT]()
                         comptime for ch in range(channels):
                             acc[ch] = v.fma(
                                 weight.unsafe_load(
                                     filt + ch * taps + ky * kw + kx
-                                ),
+                                ).cast[AT](),
                                 acc[ch],
                             )
             else:
@@ -2073,14 +2078,18 @@ def _input_grad_direct_kernel[
                     continue
                 var row = plane + Int(ty // stride * ow)
                 for kx in range(kw):
-                    var v = SIMD[dtype, per](0)
+                    var v = SIMD[AT, per](0)
                     comptime for i in range(per):
                         var tx = Int32(ix0 + i - kx) + pad
                         if tx >= 0 and tx % stride == 0 and tx // stride < ow:
-                            v[i] = dy.unsafe_load(row + Int(tx // stride))
+                            v[i] = dy.unsafe_load(row + Int(tx // stride)).cast[
+                                AT
+                            ]()
                     comptime for ch in range(channels):
                         acc[ch] = v.fma(
-                            weight.unsafe_load(filt + ch * taps + ky * kw + kx),
+                            weight.unsafe_load(
+                                filt + ch * taps + ky * kw + kx
+                            ).cast[AT](),
                             acc[ch],
                         )
         o += split
@@ -2095,11 +2104,13 @@ def _input_grad_direct_kernel[
     comptime for ch in range(channels):
         var at = ((img * channels + ch) * h + iy) * w + ix0
         if vector != 0:
-            dx.unsafe_store[alignment=per * size_of[dtype]()](at, acc[ch])
+            dx.unsafe_store[alignment=per * size_of[dtype]()](
+                at, acc[ch].cast[dtype]()
+            )
         else:
             comptime for i in range(per):
                 if ix0 + i < w:
-                    dx.unsafe_store(at + i, acc[ch][i])
+                    dx.unsafe_store(at + i, acc[ch][i].cast[dtype]())
 
 
 def conv2d_weight_grad[
@@ -2190,8 +2201,9 @@ def _weight_grad_small[
     blocks = ceildiv(rows, per_block)
     var groups = ceildiv(s.out_channels, 32)
     var elems = s.out_channels * J
-    var parts = ctx.enqueue_create_buffer[dtype](blocks * elems)
-    var p = GpuPointer[dtype](unsafe_from_address=Int(parts.unsafe_ptr()))
+    comptime AT = get_accum_type[dtype]()
+    var parts = ctx.enqueue_create_buffer[AT](blocks * elems)
+    var p = GpuPointer[AT](unsafe_from_address=Int(parts.unsafe_ptr()))
     ctx.enqueue_function[_weight_grad_direct_kernel[dtype, channels]](
         p,
         x,
@@ -2201,7 +2213,7 @@ def _weight_grad_small[
         grid_dim=(blocks, groups),
         block_dim=256,
     )
-    ctx.enqueue_function[_sum_parts_kernel[dtype, accumulate]](
+    ctx.enqueue_function[_sum_parts_kernel[dtype, AT, accumulate]](
         dw,
         p,
         Int64(elems),
@@ -2214,7 +2226,7 @@ def _weight_grad_small[
 def _weight_grad_direct_kernel[
     dtype: DType, channels: Int
 ](
-    parts: GpuPointer[dtype],
+    parts: GpuPointer[get_accum_type[dtype]()],
     x: GpuPointer[dtype],
     dy: GpuPointer[dtype],
     g: Geometry,
@@ -2249,18 +2261,20 @@ def _weight_grad_direct_kernel[
     var rows = batch * oh
     var r0 = Int(block_idx.x) * Int(per_block)
     var r_end = min(rows, r0 + Int(per_block))
-    var acc = Array[Scalar[dtype], J](fill=0)
+    # 16-bit elements are staged and summed in float32.
+    comptime AT = get_accum_type[dtype]()
+    var acc = Array[Scalar[AT], J](fill=0)
     # Per warp, 32 positions of the output gradient for each of its 32
     # channels, loaded row by row (coalesced): lane l reads channel l's
     # from row l (bank l + position, no conflicts). And the 34 input columns
     # under them, for the 3 kernel rows of each input channel.
     comptime XS = 34
     var stage = stack_allocation[
-        WARPS * 32 * 33, Scalar[dtype], address_space=AddressSpace.SHARED
+        WARPS * 32 * 33, Scalar[AT], address_space=AddressSpace.SHARED
     ]().unsafe_offset(warp * 32 * 33)
     var xs = stack_allocation[
         WARPS * channels * 3 * XS,
-        Scalar[dtype],
+        Scalar[AT],
         address_space=AddressSpace.SHARED,
     ]().unsafe_offset(warp * channels * 3 * XS)
     var o0 = Int(block_idx.y) * 32
@@ -2274,11 +2288,11 @@ def _weight_grad_direct_kernel[
             syncwarp()
             comptime for i in range(32):
                 var oc = o0 + i
-                var v = Scalar[dtype](0)
+                var v = Scalar[AT](0)
                 if oc < out_channels and ox0 + lane < ow:
                     v = dy.unsafe_load(
                         ((img * out_channels + oc) * oh + oy) * ow + ox0 + lane
-                    )
+                    ).cast[AT]()
                 stage.unsafe_store(i * 33 + lane, v)
             comptime for c in range(channels):
                 comptime for ky in range(3):
@@ -2287,17 +2301,17 @@ def _weight_grad_direct_kernel[
                         var t = lane + half * 32
                         if t < XS:
                             var ix = ox0 - pad + t
-                            var v = Scalar[dtype](0)
+                            var v = Scalar[AT](0)
                             if UInt(iy) < UInt(h) and UInt(ix) < UInt(w):
                                 v = x.unsafe_load(
                                     x_img + c * plane + iy * w + ix
-                                )
+                                ).cast[AT]()
                             xs.unsafe_store((c * 3 + ky) * XS + t, v)
             syncwarp()
             var steps = min(32, ow - ox0)
             # win[(c * 3 + ky) * 3 + kx]: the input under kernel tap
             # (ky, kx) of position q; it moves one column per position.
-            var win = Array[Scalar[dtype], J](fill=0)
+            var win = Array[Scalar[AT], J](fill=0)
             comptime for c in range(channels):
                 comptime for ky in range(3):
                     comptime for kx in range(1, 3):
@@ -2320,7 +2334,7 @@ def _weight_grad_direct_kernel[
             ox0 += 32
         r += WARPS
     var sh = stack_allocation[
-        WARPS * J * 32, Scalar[dtype], address_space=AddressSpace.SHARED
+        WARPS * J * 32, Scalar[AT], address_space=AddressSpace.SHARED
     ]()
     comptime for j in range(J):
         sh.unsafe_store((warp * J + j) * 32 + lane, acc[j])
@@ -2329,7 +2343,7 @@ def _weight_grad_direct_kernel[
     while t < J * 32:
         var j = t // 32
         var l = t % 32
-        var s = Scalar[dtype](0)
+        var s = Scalar[AT](0)
         comptime for wp in range(WARPS):
             s += sh.unsafe_load((wp * J + j) * 32 + l)
         var oc = Int(block_idx.y) * 32 + l
@@ -2341,10 +2355,10 @@ def _weight_grad_direct_kernel[
 
 
 def _sum_parts_kernel[
-    dtype: DType, accumulate: Bool
+    dtype: DType, pdtype: DType, accumulate: Bool
 ](
     dst: GpuPointer[dtype],
-    parts: GpuPointer[dtype],
+    parts: GpuPointer[pdtype],
     elems: Int64,
     count: Int64,
 ):
@@ -2354,7 +2368,7 @@ def _sum_parts_kernel[
     var lane = Int(global_idx.x) % 32
     var n = Int(elems)
     var live = e < n
-    var s = Scalar[dtype](0)
+    var s = Scalar[pdtype](0)
     if live:
         var i = lane
         while i < Int(count):
@@ -2364,8 +2378,8 @@ def _sum_parts_kernel[
         s += shuffle_xor(s, UInt32(1 << b))
     if live and lane == 0:
         comptime if accumulate:
-            s += dst.unsafe_load(e)
-        dst.unsafe_store(e, s)
+            s += dst.unsafe_load(e).cast[pdtype]()
+        dst.unsafe_store(e, s.cast[dtype]())
 
 
 def _weight_grad[

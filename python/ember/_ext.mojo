@@ -8,7 +8,9 @@ wraps the memory of the NumPy arrays in tensors without a copy
 Training: the types `Tape`, `Parameter`, `SGD` and `Adam` hold the Mojo
 objects. The Python classes in `ember` (`Value`, the layers, the optimizers)
 call their methods. Values on a tape are passed as integer ids. Everything
-here is float32, except labels, which may be an int32 `Tensor`.
+here is float32, except labels, which may be an int32 `Tensor`, and the
+values of a `TapeBF16`, a `Tape[DType.bfloat16]`: it takes float32 data and
+parameters and casts them (`Tape.param_cast`), and returns float32 copies.
 
 Devices: `Tensor` holds a Mojo tensor on the CPU or a GPU, and devices are
 passed as strings: "cpu", "gpu" or "gpu:N". `capture` records a Python
@@ -39,6 +41,7 @@ from ember.ops import (
 from ember.optim import Adam, SGD
 
 comptime F32 = DType.float32
+comptime BF16 = DType.bfloat16
 
 
 @export
@@ -102,35 +105,8 @@ def PyInit__ext() abi("C") -> PythonObject:
             m.add_type[PyStepGraph]("StepGraph")
             .def_method[PyStepGraph.replay]("replay")
         )
-        _ = (
-            m.add_type[PyTape]("Tape")
-            .def_init_defaultable[PyTape]()
-            .def_method[PyTape.input]("input")
-            .def_method[PyTape.input_tensor]("input_tensor")
-            .def_method[PyTape.copy_value]("copy_value")
-            .def_method[PyTape.device]("device")
-            .def_method[PyTape.leaf]("leaf")
-            .def_method[PyTape.param]("param")
-            .def_method[PyTape.op1]("op1")
-            .def_method[PyTape.op2]("op2")
-            .def_method[PyTape.linear]("linear")
-            .def_method[PyTape.conv2d]("conv2d")
-            .def_method[PyTape.max_pool2d]("max_pool2d")
-            .def_method[PyTape.reshape]("reshape")
-            .def_method[PyTape.cross_entropy]("cross_entropy")
-            .def_method[PyTape.cross_entropy_tensor]("cross_entropy_tensor")
-            .def_method[PyTape.backward]("backward")
-            .def_method[PyTape.reset]("reset")
-            .def_method[PyTape.value]("value")
-            .def_method[PyTape.grad]("grad")
-            .def_method[PyTape.has_grad]("has_grad")
-            .def_method[PyTape.shape]("shape")
-            .def_method[PyTape.item]("item")
-            .def_method[PyTape.retain]("retain")
-            .def_method[PyTape.summary]("summary")
-            .def_method[PyTape.memory]("memory")
-            .def_method[PyTape.size]("size")
-        )
+        _register_tape[F32](m, "Tape")
+        _register_tape[BF16](m, "TapeBF16")
         _ = (
             m.add_type[PySGD]("SGD")
             .def_method[PySGD.step]("step")
@@ -196,6 +172,41 @@ def gemm(
     return PythonObject(None)
 
 
+def _register_tape[
+    dtype: DType
+](mut m: PythonModuleBuilder, name: StaticString) raises:
+    """Add the Python type of a `Tape[dtype]`."""
+    _ = (
+        m.add_type[PyTape[dtype]](name)
+        .def_init_defaultable[PyTape[dtype]]()
+        .def_method[PyTape[dtype].input]("input")
+        .def_method[PyTape[dtype].input_tensor]("input_tensor")
+        .def_method[PyTape[dtype].copy_value]("copy_value")
+        .def_method[PyTape[dtype].device]("device")
+        .def_method[PyTape[dtype].leaf]("leaf")
+        .def_method[PyTape[dtype].param]("param")
+        .def_method[PyTape[dtype].op1]("op1")
+        .def_method[PyTape[dtype].op2]("op2")
+        .def_method[PyTape[dtype].linear]("linear")
+        .def_method[PyTape[dtype].conv2d]("conv2d")
+        .def_method[PyTape[dtype].max_pool2d]("max_pool2d")
+        .def_method[PyTape[dtype].reshape]("reshape")
+        .def_method[PyTape[dtype].cross_entropy]("cross_entropy")
+        .def_method[PyTape[dtype].cross_entropy_tensor]("cross_entropy_tensor")
+        .def_method[PyTape[dtype].backward]("backward")
+        .def_method[PyTape[dtype].reset]("reset")
+        .def_method[PyTape[dtype].value]("value")
+        .def_method[PyTape[dtype].grad]("grad")
+        .def_method[PyTape[dtype].has_grad]("has_grad")
+        .def_method[PyTape[dtype].shape]("shape")
+        .def_method[PyTape[dtype].item]("item")
+        .def_method[PyTape[dtype].retain]("retain")
+        .def_method[PyTape[dtype].summary]("summary")
+        .def_method[PyTape[dtype].memory]("memory")
+        .def_method[PyTape[dtype].size]("size")
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
@@ -227,6 +238,26 @@ def _to_numpy[dtype: DType, //](t: Tensor[dtype]) raises -> PythonObject:
     if t.device().is_gpu():
         return _host_to_numpy(t.cpu())
     return _host_to_numpy(t)
+
+
+def _narrow[dtype: DType](var t: Tensor[F32]) raises -> Tensor[dtype]:
+    """`t` as a tensor of `dtype`: itself for float32, else a cast copy."""
+    comptime if dtype == F32:
+        return rebind[Tensor[dtype]](t).view()
+    else:
+        if not t.is_contiguous():
+            t = t.reshape(t.layout.shape.copy())
+        return t.cast[dtype]()
+
+
+def _wide[dtype: DType](t: Tensor[dtype]) raises -> Tensor[F32]:
+    """`t` as float32: a view for float32, else a cast copy."""
+    comptime if dtype == F32:
+        return rebind[Tensor[F32]](t).view()
+    else:
+        if t.is_contiguous():
+            return t.cast[F32]()
+        return t.reshape(t.layout.shape.copy()).cast[F32]()
 
 
 def _device(spec: PythonObject) raises -> Device:
@@ -644,13 +675,14 @@ def _id(v: Value) -> PythonObject:
     return PythonObject(v.id)
 
 
-struct PyTape(Defaultable, Movable, Writable):
-    """A float32 tape. Methods take and return value ids."""
+struct PyTape[dtype: DType](Defaultable, Movable, Writable):
+    """A tape of float32 or bfloat16. Methods take and return value ids, and
+    take and return float32 data."""
 
-    var tape: Tape[F32]
+    var tape: Tape[Self.dtype]
 
     def __init__(out self):
-        self.tape = Tape[F32]()
+        self.tape = Tape[Self.dtype]()
 
     def write_to(self, mut writer: Some[Writer]):
         writer.write("Tape(", len(self.tape), " nodes)")
@@ -665,7 +697,9 @@ struct PyTape(Defaultable, Movable, Writable):
         """A value without a gradient, as a view of a float32 C-contiguous
         array: the array must not change until `reset`."""
         ref t = py_self.downcast_value_ptr[Self]()[].tape
-        return _id(t.input(_array(array), name=String(name)))
+        return _id(
+            t.input(_narrow[Self.dtype](_array(array)), name=String(name))
+        )
 
     @staticmethod
     def input_tensor(
@@ -676,7 +710,9 @@ struct PyTape(Defaultable, Movable, Writable):
         ref s = x.downcast_value_ptr[PyTensor]()[]
         if s.is_int:
             raise Error("Tape.input: the tensor must be float32")
-        return _id(t.input(s.f.view(), name=String(name)))
+        return _id(
+            t.input(_narrow[Self.dtype](s.f.view()), name=String(name))
+        )
 
     @staticmethod
     def copy_value(
@@ -688,7 +724,7 @@ struct PyTape(Defaultable, Movable, Writable):
         ref s = dst.downcast_value_ptr[PyTensor]()[]
         if s.is_int:
             raise Error("Tensor.copy_from: the tensor must be float32")
-        s.f.copy_from(t[_v(v)])
+        s.f.copy_from(_wide(t[_v(v)]))
         return PythonObject(None)
 
     @staticmethod
@@ -702,7 +738,11 @@ struct PyTape(Defaultable, Movable, Writable):
     ) raises -> PythonObject:
         """A value with a gradient, as a copy of an array."""
         ref t = py_self.downcast_value_ptr[Self]()[].tape
-        return _id(t.leaf(from_numpy[F32](array), name=String(name)))
+        return _id(
+            t.leaf(
+                _narrow[Self.dtype](from_numpy[F32](array)), name=String(name)
+            )
+        )
 
     @staticmethod
     def param(
@@ -710,7 +750,7 @@ struct PyTape(Defaultable, Movable, Writable):
     ) raises -> PythonObject:
         ref t = py_self.downcast_value_ptr[Self]()[].tape
         ref r = p.downcast_value_ptr[PyParameter]()[].param
-        return _id(t.param(r, name=String(name)))
+        return _id(t.param_cast(r, name=String(name)))
 
     @staticmethod
     def op1(
@@ -855,7 +895,7 @@ struct PyTape(Defaultable, Movable, Writable):
                     t.name(id),
                     "; call retain() before backward() to keep it",
                 )
-        return _to_numpy(t[id])
+        return _to_numpy(_wide(t[id]))
 
     @staticmethod
     def grad(py_self: PythonObject, v: PythonObject) raises -> PythonObject:
@@ -864,7 +904,7 @@ struct PyTape(Defaultable, Movable, Writable):
         var id = _v(v)
         if not t.has_grad(id):
             return PythonObject(None)
-        return _to_numpy(t.grad(id))
+        return _to_numpy(_wide(t.grad(id)))
 
     @staticmethod
     def has_grad(py_self: PythonObject, v: PythonObject) raises -> PythonObject:
@@ -884,7 +924,7 @@ struct PyTape(Defaultable, Movable, Writable):
             raise Error(
                 "Value.item: ", t.name(id), " has ", t[id].size, " elements"
             )
-        return PythonObject(Float64(t[id].cpu().load(0)))
+        return PythonObject(t[id].cpu().load(0).cast[DType.float64]())
 
     @staticmethod
     def retain(py_self: PythonObject, v: PythonObject) raises -> PythonObject:

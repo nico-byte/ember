@@ -93,9 +93,9 @@ def test_tensor_is_not_an_array():
 # --------------------------------------------------------------------------- #
 
 
-def train(model, opt, x, labels, steps, device):
+def train(model, opt, x, labels, steps, device, dtype="float32"):
     losses = []
-    tape = ember.Tape()
+    tape = ember.Tape(dtype)
     for _ in range(steps):
         opt.zero_grad()
         xi = x if device == "cpu" else ember.Tensor(x, device=device)
@@ -128,6 +128,49 @@ def test_gpu_matches_cpu(make, optimizer):
         np.testing.assert_allclose(g, c, **TOL)
 
 
+@pytest.mark.parametrize("make", [mlp, cnn])
+@pytest.mark.parametrize("optimizer", ["sgd", "adam"])
+def test_bfloat16_tracks_float32(make, optimizer):
+    # A bfloat16 step rounds to 8 bits of mantissa: the losses follow the
+    # float32 ones to about 1%, and the float32 parameters stay close. Adam
+    # moves a weight by up to lr per step whatever the size of its gradient,
+    # so where the rounding flips the sign of a tiny gradient the two runs
+    # part by up to 2 lr per step.
+    x = rand(8, 20) if make is mlp else rand(8, 1, 8, 8)
+    labels = RNG.integers(0, 5, 8)
+    results = []
+    for device, dtype in (("cpu", "float32"), ("gpu", "bfloat16")):
+        model = make(device)
+        if optimizer == "sgd":
+            opt = ember.SGD(model.parameters(), lr=0.1)
+        else:
+            opt = ember.Adam(model.parameters(), lr=1e-2)
+        losses = train(model, opt, x, labels, 4, device, dtype)
+        results.append((losses, [p.numpy() for p in model.parameters()]))
+    (f32_losses, f32_params), (bf_losses, bf_params) = results
+    np.testing.assert_allclose(bf_losses, f32_losses, rtol=2e-2)
+    for b, f in zip(bf_params, f32_params):
+        assert b.dtype == np.float32
+        atol = 2e-2 if optimizer == "sgd" else 2 * 4 * 1e-2 + 1e-3
+        np.testing.assert_allclose(b, f, rtol=0, atol=atol)
+
+
+def test_bfloat16_values_are_float32_copies():
+    model = mlp("gpu")
+    tape = ember.Tape("bfloat16")
+    x = rand(4, 20)
+    h = model(tape.input(ember.Tensor(x, device="gpu"))).retain()
+    tape.backward(h.sum())
+    assert h.numpy().dtype == np.float32
+    want = np.maximum(x @ model[0].weight.numpy().T + model[0].bias.numpy(), 0)
+    want = want @ model[2].weight.numpy().T + model[2].bias.numpy()
+    np.testing.assert_allclose(h.numpy(), want, rtol=3e-2, atol=3e-2)
+    assert model[0].weight.grad.dtype == np.float32
+    assert model[0].weight.grad.shape == (32, 20)
+    with pytest.raises(ValueError):
+        ember.Tape("float16")
+
+
 def test_gradients_and_values_on_gpu():
     model = mlp("gpu")
     assert model[0].weight.device == "gpu:0"
@@ -155,8 +198,9 @@ def test_assign_and_state_dict_on_gpu():
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
 @pytest.mark.parametrize("optimizer", ["sgd", "adam"])
-def test_replay_matches_eager(optimizer):
+def test_replay_matches_eager(optimizer, dtype):
     batches = [(rand(8, 20), RNG.integers(0, 5, 8)) for _ in range(4)]
 
     def make_opt(model):
@@ -167,7 +211,7 @@ def test_replay_matches_eager(optimizer):
     # Eager steps on the GPU.
     model = mlp("gpu")
     opt = make_opt(model)
-    tape = ember.Tape()
+    tape = ember.Tape(dtype)
     eager = []
     for xb, yb in batches:
         opt.zero_grad()
@@ -182,7 +226,7 @@ def test_replay_matches_eager(optimizer):
     # The same steps, captured once and replayed.
     model = mlp("gpu")
     opt = make_opt(model)
-    tape = ember.Tape()
+    tape = ember.Tape(dtype)
     x = ember.Tensor.zeros((8, 20), device="gpu")
     y = ember.Tensor.zeros((8,), dtype="int32", device="gpu")
     out = ember.Tensor.zeros((), device="gpu")

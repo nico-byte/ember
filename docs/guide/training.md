@@ -125,6 +125,28 @@ On the MNIST MLP, a captured step takes 0.06 to 0.09 ms, against 0.17 ms eager a
 0.12 ms for PyTorch with a CUDA graph. [Step capture](../performance/gpu-kernels.md#step-capture)
 has the numbers and how it works.
 
+### In bfloat16
+
+A `Tape[DType.bfloat16]` computes the step in bfloat16 while the model and the optimizer stay
+float32, as `torch.autocast` does. Add each float32 parameter with `param_cast` instead of
+going through the layer, and cast the input; the layers' `__call__` takes a tape of their own
+type, so the network is written with the functions of `ember.autograd`:
+
+```mojo
+var tape = Tape[DType.bfloat16]()
+var x = tape.input(batch.cast[DType.bfloat16]())
+var w = tape.param_cast(ParamRef(layer.weight))
+var b = tape.param_cast(ParamRef(layer.bias))
+var logits = ag.linear(tape, x, w, b)
+var loss = ag.cross_entropy(tape, logits, labels)
+tape.backward(loss)  # writes float32 gradients into layer.weight and layer.bias
+opt.step()  # an SGD[DType.float32] or Adam[DType.float32]
+```
+
+Rounded to 8 bits of mantissa, the losses follow float32 to about 1%. Matrix products run on
+the bfloat16 tensor cores; [Mixed-precision training](../performance/gpu-kernels.md#mixed-precision-training)
+has the speed.
+
 ## The training loop
 
 The MNIST example keeps the images as bytes and calls `train_step` for each batch. For each

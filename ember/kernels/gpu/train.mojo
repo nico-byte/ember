@@ -128,7 +128,13 @@ def scale[
     if size == 0:
         return
     ctx.enqueue_function[_scale_kernel[dtype]](
-        dst, src, s, factor, Int64(size), grid_dim=_blocks(size), block_dim=_BLOCK
+        dst,
+        src,
+        s,
+        factor,
+        Int64(size),
+        grid_dim=_blocks(size),
+        block_dim=_BLOCK,
     )
 
 
@@ -174,7 +180,10 @@ def fill_scaled[
 def _axpy_kernel[
     dtype: DType
 ](
-    y: GpuPointer[dtype], x: GpuPointer[dtype], alpha: Scalar[dtype], size: Int64
+    y: GpuPointer[dtype],
+    x: GpuPointer[dtype],
+    alpha: Scalar[dtype],
+    size: Int64,
 ):
     var i = Int(global_idx.x)
     if i < Int(size):
@@ -210,6 +219,66 @@ def axpy[
         return
     ctx.enqueue_function[_axpy_kernel[dtype]](
         y, x, alpha, Int64(size), grid_dim=_blocks(size), block_dim=_BLOCK
+    )
+
+
+def _sgd_master_kernel[
+    dtype: DType, sdtype: DType
+](
+    param: GpuPointer[dtype],
+    master: GpuPointer[sdtype],
+    grad: GpuPointer[dtype],
+    alpha: Scalar[sdtype],
+    size: Int64,
+):
+    var i = Int(global_idx.x)
+    if i < Int(size):
+        var w = (
+            grad.unsafe_load(i).cast[sdtype]().fma(alpha, master.unsafe_load(i))
+        )
+        master.unsafe_store(i, w)
+        param.unsafe_store(i, w.cast[dtype]())
+
+
+def sgd_master[
+    dtype: DType, sdtype: DType, //
+](
+    ctx: DeviceContext,
+    param: GpuPointer[dtype],
+    master: GpuPointer[sdtype],
+    grad: GpuPointer[dtype],
+    alpha: Scalar[sdtype],
+    size: Int,
+) raises:
+    """Queue the SGD update of a 16-bit parameter that keeps a wider master
+    copy: master[i] += alpha * grad[i], one fused multiply-add in `sdtype`
+    as in `axpy`, then param[i] = master[i] rounded to `dtype`.
+
+    Parameters:
+        dtype: The element type of the parameter and the gradient.
+        sdtype: The element type of the master copy.
+
+    Args:
+        ctx: The context of the GPU that holds the memory.
+        param: The parameter, overwritten.
+        master: The master copy, updated in place.
+        grad: The gradient.
+        alpha: The factor of the gradient, minus the learning rate.
+        size: The number of elements.
+
+    Raises:
+        An error if the launch fails.
+    """
+    if size == 0:
+        return
+    ctx.enqueue_function[_sgd_master_kernel[dtype, sdtype]](
+        param,
+        master,
+        grad,
+        alpha,
+        Int64(size),
+        grid_dim=_blocks(size),
+        block_dim=_BLOCK,
     )
 
 
@@ -252,57 +321,70 @@ def adam_count(
 
 
 def _adam_kernel[
-    dtype: DType
+    dtype: DType, sdtype: DType
 ](
     param: GpuPointer[dtype],
+    master: GpuPointer[sdtype],
     grad: GpuPointer[dtype],
-    m: GpuPointer[dtype],
-    v: GpuPointer[dtype],
+    m: GpuPointer[sdtype],
+    v: GpuPointer[sdtype],
     size: Int64,
-    beta1: Scalar[dtype],
-    beta2: Scalar[dtype],
-    eps: Scalar[dtype],
+    beta1: Scalar[sdtype],
+    beta2: Scalar[sdtype],
+    eps: Scalar[sdtype],
     state: GpuPointer[DType.float64],
 ):
     var i = Int(global_idx.x)
     if i >= Int(size):
         return
-    var step_size = Scalar[dtype](state.unsafe_load(1))
-    var correction2_sqrt = Scalar[dtype](state.unsafe_load(2))
-    var g = grad.unsafe_load(i)
+    var step_size = Scalar[sdtype](state.unsafe_load(1))
+    var correction2_sqrt = Scalar[sdtype](state.unsafe_load(2))
+    var g = grad.unsafe_load(i).cast[sdtype]()
     var m_old = m.unsafe_load(i)
     var m_new = (g - m_old).fma(1 - beta1, m_old)
     var v_new = (g * g).fma(1 - beta2, v.unsafe_load(i) * beta2)
     var denom = sqrt(v_new) / correction2_sqrt + eps
     m.unsafe_store(i, m_new)
     v.unsafe_store(i, v_new)
-    param.unsafe_store(i, param.unsafe_load(i) - step_size * (m_new / denom))
+    var w = master.unsafe_load(i) - step_size * (m_new / denom)
+    master.unsafe_store(i, w)
+    comptime if dtype != sdtype:
+        param.unsafe_store(i, w.cast[dtype]())
 
 
 def adam_update[
-    dtype: DType, //
+    dtype: DType, sdtype: DType, //
 ](
     ctx: DeviceContext,
     param: GpuPointer[dtype],
+    master: GpuPointer[sdtype],
     grad: GpuPointer[dtype],
-    m: GpuPointer[dtype],
-    v: GpuPointer[dtype],
+    m: GpuPointer[sdtype],
+    v: GpuPointer[sdtype],
     size: Int,
-    beta1: Scalar[dtype],
-    beta2: Scalar[dtype],
-    eps: Scalar[dtype],
+    beta1: Scalar[sdtype],
+    beta2: Scalar[sdtype],
+    eps: Scalar[sdtype],
     state: GpuPointer[DType.float64],
 ) raises:
     """Queue one Adam update, with the formula of the CPU loop
     (`ember.kernels.cpu.optim.adam_update`) and the bias corrections that
     `adam_count` left in `state`.
 
+    The moments and the update are in `sdtype`. If it differs from
+    `dtype` (a 16-bit parameter), `master` is the parameter's wider copy:
+    the update goes there and the parameter becomes it rounded to `dtype`.
+    Otherwise `master` is the parameter itself.
+
     Parameters:
-        dtype: The element type.
+        dtype: The element type of the parameter and the gradient.
+        sdtype: The element type of the moments and the master copy.
 
     Args:
         ctx: The context of the GPU that holds the memory.
-        param: The parameter, updated in place.
+        param: The parameter.
+        master: The master copy, updated in place; `param` if the types
+            are the same.
         grad: The gradient.
         m: The first moment, updated in place.
         v: The second moment, updated in place.
@@ -317,8 +399,9 @@ def adam_update[
     """
     if size == 0:
         return
-    ctx.enqueue_function[_adam_kernel[dtype]](
+    ctx.enqueue_function[_adam_kernel[dtype, sdtype]](
         param,
+        master,
         grad,
         m,
         v,

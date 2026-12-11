@@ -247,10 +247,19 @@ class Tape:
     gradient as soon as nothing needs it any more, so only inputs, leaves,
     parameters, the loss and values marked with `Value.retain` can be read
     afterwards.
+
+    `dtype="bfloat16"` computes the step in bfloat16, as `torch.autocast`
+    (it wraps the Mojo `Tape[DType.bfloat16]`): data and parameters stay
+    float32 and are rounded as they enter the tape, products accumulate in
+    float32, parameter gradients are widened to float32 for the optimizer,
+    and `Value.numpy` returns float32.
     """
 
-    def __init__(self) -> None:
-        self._tape = _ext.Tape()
+    def __init__(self, dtype: str = "float32") -> None:
+        if dtype not in ("float32", "bfloat16"):
+            raise ValueError(f"dtype must be 'float32' or 'bfloat16', not {dtype!r}")
+        self.dtype = dtype
+        self._tape = _ext.Tape() if dtype == "float32" else _ext.TapeBF16()
         self._step = 0
         self._arrays: list[np.ndarray] = []
 

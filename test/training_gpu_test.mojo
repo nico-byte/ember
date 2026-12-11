@@ -9,10 +9,11 @@ import ember.autograd as ag
 from ember.autograd import Tape, Value
 from ember.nn import Conv2d, Linear, ParamRef
 from ember.optim import SGD, Adam
-from ember.tensor import capture
+from ember.tensor import StepGraph, capture
 from test.utils.test_results import TensorTestResults
 
 comptime F32 = DType.float32
+comptime BF16 = DType.bfloat16
 
 
 def _rand(shape: List[Int], seed: Int) raises -> Tensor[F32]:
@@ -46,7 +47,9 @@ def _same(
     tol: Float64 = 1e-5,
 ) raises:
     var d = _max_diff(a, b)
-    results.assert_close(Float64(Int(d <= tol)), 1, name + " (" + String(d) + ")")
+    results.assert_close(
+        Float64(Int(d <= tol)), 1, name + " (" + String(d) + ")"
+    )
 
 
 # ===----------------------------------------------------------------------=== #
@@ -87,7 +90,13 @@ def _grads(
 
 def check_tape_ops(mut results: TensorTestResults) raises:
     print("\nTest: tape operations on the GPU")
-    var names = ["add mul sum", "row add sigmoid mean", "tanh mse", "reshape relu", "linear cross_entropy"]
+    var names = [
+        "add mul sum",
+        "row add sigmoid mean",
+        "tanh mse",
+        "reshape relu",
+        "linear cross_entropy",
+    ]
     for op in range(5):
         var cpu = _grads(Device.cpu(), op)
         var gpu = _grads(Device.gpu(), op)
@@ -119,6 +128,32 @@ struct Net(Movable):
         h = ag.reshape(tape, h, [tape[h].layout.shape[0], 6 * 4 * 4])
         return self.fc2(tape, ag.relu(tape, self.fc1(tape, h)))
 
+    def autocast(self, mut tape: Tape[BF16], x: Value) raises -> Value:
+        """The same network on a bfloat16 tape, with the float32 parameters
+        cast as they enter it."""
+
+        def p(var r: ParamRef[F32]) raises {mut tape} -> Value:
+            return tape.param_cast(r)
+
+        var c = ag.conv2d(
+            tape,
+            x,
+            p(ParamRef(self.conv.weight)),
+            p(ParamRef(self.conv.bias)),
+            padding=1,
+        )
+        var h = ag.max_pool2d(tape, ag.relu_(tape, c), 2)
+        h = ag.reshape(tape, h, [tape[h].layout.shape[0], 6 * 4 * 4])
+        h = ag.linear(
+            tape, h, p(ParamRef(self.fc1.weight)), p(ParamRef(self.fc1.bias))
+        )
+        return ag.linear(
+            tape,
+            ag.relu(tape, h),
+            p(ParamRef(self.fc2.weight)),
+            p(ParamRef(self.fc2.bias)),
+        )
+
     def parameters(self) -> List[ParamRef[F32]]:
         var p = self.conv.parameters()
         p.extend(self.fc1.parameters())
@@ -138,7 +173,9 @@ def _batch(step: Int) raises -> Tuple[Tensor[F32], List[Int]]:
     return x^, labels^
 
 
-def _eager_steps(device: Device, adam: Bool) raises -> Tuple[List[Float64], Tensor[F32]]:
+def _eager_steps(
+    device: Device, adam: Bool
+) raises -> Tuple[List[Float64], Tensor[F32]]:
     """The losses of STEPS steps from the same start, and the final weight
     of the first linear layer."""
     var net = Net(device)
@@ -152,7 +189,9 @@ def _eager_steps(device: Device, adam: Bool) raises -> Tuple[List[Float64], Tens
             opt.zero_grad()
         else:
             sgd.zero_grad()
-        var loss = ag.cross_entropy(tape, net(tape, tape.input(b[0].to(device))), b[1])
+        var loss = ag.cross_entropy(
+            tape, net(tape, tape.input(b[0].to(device))), b[1]
+        )
         tape.backward(loss)
         if adam:
             opt.step()
@@ -176,7 +215,14 @@ def _captured_steps(adam: Bool) raises -> Tuple[List[Float64], Tensor[F32]]:
     var loss = Tensor[F32].zeros(List[Int](), gpu)
 
     def step() raises {
-        mut tape, mut sgd, mut opt, imm net, imm x, imm labels, imm loss, imm adam
+        mut tape,
+        mut sgd,
+        mut opt,
+        imm net,
+        imm x,
+        imm labels,
+        imm loss,
+        imm adam,
     }:
         if adam:
             opt.zero_grad()
@@ -206,6 +252,105 @@ def _captured_steps(adam: Bool) raises -> Tuple[List[Float64], Tensor[F32]]:
     return losses^, net.fc1.weight.value.cpu()
 
 
+def _bf16_steps(
+    adam: Bool, captured: Bool
+) raises -> Tuple[List[Float64], Tensor[F32]]:
+    """The steps of `_eager_steps` on the GPU on a bfloat16 tape, with
+    float32 parameters and optimizers: run one by one, or recorded once and
+    replayed."""
+    var gpu = Device.gpu()
+    var net = Net(gpu)
+    var sgd = SGD[F32](net.parameters(), lr=0.1)
+    var opt = Adam[F32](net.parameters(), lr=0.01)
+    var tape = Tape[BF16]()
+    var x = Tensor[F32].zeros([BATCH, 2, 8, 8], gpu)
+    var labels = Tensor[DType.int32].zeros([BATCH], gpu)
+    var loss = Tensor[F32].zeros(List[Int](), gpu)
+
+    def step() raises {
+        mut tape,
+        mut sgd,
+        mut opt,
+        imm net,
+        imm x,
+        imm labels,
+        imm loss,
+        imm adam,
+    }:
+        if adam:
+            opt.zero_grad()
+        else:
+            sgd.zero_grad()
+        var input = tape.input(x.cast[BF16]())
+        var l = ag.cross_entropy(tape, net.autocast(tape, input), labels)
+        tape.backward(l)
+        if adam:
+            opt.step()
+        else:
+            sgd.step()
+        var out = loss.view()
+        out.copy_from(tape[l].cast[F32]())
+        tape.reset()
+
+    var graph = Optional[StepGraph]()
+    if captured:
+        graph = capture(gpu, step)
+    var losses = List[Float64]()
+    for s in range(STEPS):
+        var b = _batch(s)
+        x.copy_from(b[0])
+        var host = Tensor[DType.int32]([BATCH])
+        for i in range(BATCH):
+            host.store(i, Int32(b[1][i]))
+        labels.copy_from(host)
+        if captured:
+            graph.value().replay()
+        else:
+            step()
+        losses.append(Float64(loss.cpu().item()))
+    return losses^, net.fc1.weight.value.cpu()
+
+
+def check_bf16_steps(mut results: TensorTestResults) raises:
+    print("\nTest: bfloat16 training steps on the GPU, eager and captured")
+    for adam in [False, True]:
+        var name = String("Adam") if adam else String("SGD")
+        var f32 = _eager_steps(Device.gpu(), adam)
+        var eager = _bf16_steps(adam, False)
+        var captured = _bf16_steps(adam, True)
+        for s in range(STEPS):
+            # 8 bits of mantissa: the losses follow float32 to about 1%.
+            results.assert_close(
+                eager[0][s],
+                f32[0][s],
+                name + " step " + String(s) + ": bfloat16 loss",
+                2e-2,
+            )
+            results.assert_close(
+                captured[0][s],
+                eager[0][s],
+                name + " step " + String(s) + ": replayed bfloat16 loss",
+                1e-6,
+            )
+        # Adam moves a weight up to lr per step whatever its gradient, so
+        # where the rounding flips the sign of a tiny gradient the two runs
+        # part by up to 2 lr per step.
+        _same(
+            results,
+            f32[1],
+            eager[1],
+            name + ": bfloat16 weights after the steps",
+            0.02 if not adam else 2 * STEPS * 0.01 + 1e-3,
+        )
+        _same(
+            results,
+            eager[1],
+            captured[1],
+            name + ": bfloat16 weights after replays",
+            1e-7,
+        )
+
+
 def check_training_steps(mut results: TensorTestResults) raises:
     print("\nTest: training steps on the GPU, eager and captured")
     for adam in [False, True]:
@@ -215,7 +360,10 @@ def check_training_steps(mut results: TensorTestResults) raises:
         var captured = _captured_steps(adam)
         for s in range(STEPS):
             results.assert_close(
-                gpu[0][s], cpu[0][s], name + " step " + String(s) + ": GPU loss", 1e-5
+                gpu[0][s],
+                cpu[0][s],
+                name + " step " + String(s) + ": GPU loss",
+                1e-5,
             )
             results.assert_close(
                 captured[0][s],
@@ -224,7 +372,9 @@ def check_training_steps(mut results: TensorTestResults) raises:
                 1e-6,
             )
         _same(results, cpu[1], gpu[1], name + ": weights after the steps")
-        _same(results, gpu[1], captured[1], name + ": weights after replays", 1e-7)
+        _same(
+            results, gpu[1], captured[1], name + ": weights after replays", 1e-7
+        )
 
 
 def check_capture_errors(mut results: TensorTestResults) raises:
@@ -249,7 +399,9 @@ def check_capture_errors(mut results: TensorTestResults) raises:
         _ = capture(Device.cpu(), reads_host)
     except:
         cpu_raised = True
-    results.assert_close(Float64(Int(cpu_raised)), 1, "capture on the CPU raises")
+    results.assert_close(
+        Float64(Int(cpu_raised)), 1, "capture on the CPU raises"
+    )
 
 
 def training_gpu_test() raises:
@@ -260,6 +412,7 @@ def training_gpu_test() raises:
         return
     check_tape_ops(results)
     check_training_steps(results)
+    check_bf16_steps(results)
     check_capture_errors(results)
     results.print_summary()
     if results.failed > 0:
