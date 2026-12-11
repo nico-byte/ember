@@ -67,6 +67,55 @@ is the weight gradient of a linear layer, dW = dyᵀ x.
 The `_into` forms take `accumulate=True`. Then the first K block also adds to C, so the call
 calculates C += A B. Without it, the first K block overwrites C, and C is never read.
 
+## Long sums
+
+A float32 sum loses a little at every add, and one sum over a long K loses the most when the
+terms are alike: each add then rounds the same way. The micro kernel used to continue from
+the values in C, so the K blocks made one sum over all of K. It now sums each block of `kc`
+from zero and adds the block sum to C, as BLIS and OpenBLAS do. The largest error of a
+product, relative to its largest element:
+
+| Product (float32) | One sum | Block sums | NumPy (OpenBLAS) |
+| ----------------- | ------: | ---------: | ---------------: |
+| 64 x 64 x 65536, equal elements | 1.1e-4 | 0 | 0 |
+| 64 x 64 x 65536, random in [0, 1) | 1.7e-5 | 1.1e-6 | 4.7e-7 |
+| `matmul_tn` 128 x 784 x 4096, equal elements | 5.2e-5 | 0 | 0 |
+| `matmul_tn` 128 x 784 x 4096, random in [0, 1) | 3.5e-6 | 3.3e-7 | 3.7e-7 |
+
+The time is the same: the add to C moved from the start of a tile to its end.
+
+A dot product and a matrix-vector product were one scalar sum in the element type. They are
+now four vectors of partial sums, with 16-bit elements multiplied and added in float32:
+
+| | Before | After |
+| - | -----: | ----: |
+| Dot product of 100,000 equal float32 elements, error | 9.0e-5 | 1.2e-6 |
+| The same of random elements, error | 5.5e-6 | 3e-8 |
+| The same in bfloat16, of halves (25,000) | 64 | 24,960, the nearest bfloat16 |
+| Dot product of 100,000, time | 75 us | 3 us |
+| 512 x 1000 times a vector, time | 670 us | 15 us |
+| 3000 x 3000 times a vector, time | 12.1 ms | 1.3 ms |
+
+A matrix of up to 4 million elements is multiplied row by row on the calling thread; a
+larger one goes to the blocked product as a k x 1 matrix, on all cores. Passing a dot
+product through the blocked product was tried first and took 625 us for 100,000 elements:
+packing and waking the workers cost more than the sum.
+
+`sum_rows` adds 256 rows at a time and then adds that sum to the result. One sum over
+100,000 random rows was off by 4.8e-6; in blocks it is off by 9e-7. The time is the same.
+
+Convolutions of 16-bit elements on the CPU, forward and backward, are computed in float32
+and rounded once. In bfloat16 the gradients were sums of rounded sums (one per task and
+step), and the bias gradient was a sum in bfloat16, which stops growing at 256 times the
+size of its terms: for 256 images of 28 x 28 it came out 10% short. The float32 pass is also
+faster, 1.7 ms against 8.8 ms for a forward and backward pass of 64 x 8 x 28 x 28 to 16
+channels, since the blocked product widens 16-bit operands anyway.
+
+Not changed: on the GPU, a float32 product whose K is not split is one sum per thread.
+`matmul_tn` 128 x 784 x 4096 of random elements is off by 3.5e-6 there, against 3.7e-7 for
+cuBLAS. Block sums in that kernel need a second set of accumulators in registers, and their
+cost has not been measured.
+
 ## Block sizes from the cache
 
 The block depth `kc` and the row block `mc` come from the analytical model of Low et al.

@@ -617,14 +617,17 @@ adds that at the end: the result is the Float64 sum rounded once. Without it the
 1024 x 256 x 28 x 28 equal elements were off by 3e-5, 530 units in the last place, and with
 it the kernel takes 0.2 to 2.6% more cycles. On the CPU the same sums of 16-bit elements were
 added in bfloat16, which stops growing at 256 times the size of its elements: 200,704 halves
-came to 4,224 instead of 100,352. They are added in float32 now, as on the GPU.
+came to 4,224 instead of 100,352. They are added in float32 now, as on the GPU, and so is
+the rest of a 16-bit convolution on the CPU
+([Long sums](matmul-design.md#long-sums)).
 
 With the same start, 3 steps of the test network in bfloat16 give losses within 2% of float32,
 and SGD weights within 0.02; captured and eager bfloat16 steps agree to 1e-6
 (`test/training_gpu_test.mojo`). Adam moves a weight by up to the learning rate per step
 whatever the size of its gradient, so its weights are compared by their mean difference: 0.0009
 after the 3 steps, 6% of how far they moved, against 0.012 with the gradients of wrong labels.
-`test/bfloat16_test.mojo` checks the products and channel sums on the CPU, every tape operation
+`test/bfloat16_test.mojo` checks the products, vector products, channel sums and convolution
+gradients of a batch on the CPU, every tape operation
 in bfloat16 on both devices against float32 (within 2.5% of a tensor's largest element; 0.9% at
 worst), and `SGD` and `Adam` on bfloat16 parameters, whose weights after 50 steps are those of
 the float32 run, rounded.

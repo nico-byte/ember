@@ -143,6 +143,83 @@ def check_cpu_products(mut results: TensorTestResults) raises:
         )
 
 
+def check_cpu_vectors(mut results: TensorTestResults) raises:
+    print("\nTest: bfloat16 vector products on the CPU")
+    # Same-sign elements: summed in bfloat16, a dot product stops growing
+    # at 256 times its terms, and 100,000 quarters came to 64.
+    var half = Tensor[F32]([100000])
+    for i in range(half.size):
+        half.store(i, 0.5)
+    var dot = matmul(half.cast[BF16](), half.cast[BF16]()).cast[F32]()
+    results.assert_close(
+        Float64(_beyond_ulps(dot, matmul(half, half), 0.525, 0)),
+        0,
+        String("dot product of 100000 halves (", dot.load(0), ")"),
+    )
+    # Row by row, and above 4M elements through the blocked product.
+    var shapes: List[List[Int]] = [[8, 50000], [50, 100000]]
+    for s in shapes:
+        var a = _values([s[0], s[1]], 6)
+        for i in range(a.size):
+            a.store(i, abs(a.load(i)))
+        var x = Tensor[F32]([s[1]])
+        for i in range(x.size):
+            x.store(i, 0.5)
+        results.assert_close(
+            Float64(
+                _beyond_ulps(
+                    matmul(a.cast[BF16](), x.cast[BF16]()).cast[F32](),
+                    matmul(a, x),
+                    0.525,
+                    1e-2,
+                )
+            ),
+            0,
+            String("matrix-vector product, ", s[0], " x ", s[1]),
+        )
+
+
+def _conv_grads[dtype: DType](device: Device) raises -> List[Tensor[F32]]:
+    """The gradients of the mean of a convolution of 256 images of halves:
+    weight, bias and input."""
+    var tape = Tape[dtype]()
+    var halves = Tensor[F32]([256, 1, 28, 28])
+    for i in range(halves.size):
+        halves.store(i, 0.5)
+    var x = tape.leaf(halves.cast[dtype]().to(device))
+    var w = tape.leaf(_values([32, 1, 3, 3], 7).cast[dtype]().to(device))
+    var b = tape.leaf(_values([32], 8).cast[dtype]().to(device))
+    tape.backward(ag.mean(tape, ag.conv2d(tape, x, w, b, padding=1)))
+    var out = List[Tensor[F32]]()
+    out.append(tape.grad(w).cpu().cast[F32]())
+    out.append(tape.grad(b).cpu().cast[F32]())
+    out.append(tape.grad(x).cpu().cast[F32]())
+    return out^
+
+
+def check_conv_sums(mut results: TensorTestResults) raises:
+    print("\nTest: bfloat16 convolution gradients of a batch")
+    # The gradients of a batch are sums of 200,704 equal terms here. On the
+    # CPU they were added in bfloat16, rounded at every add, and the bias
+    # gradient came out 10% short; in float32 they are rounded once.
+    var f32 = _conv_grads[F32](Device.cpu())
+    var parts = ["weight", "bias", "input"]
+    var devices: List[Device] = [Device.cpu()]
+    if gpu_count() > 0:
+        devices.append(Device.gpu())
+    for device in devices:
+        var place = String("CPU") if device == Device.cpu() else String("GPU")
+        var got = _conv_grads[BF16](device)
+        for i in range(3):
+            _within(
+                results,
+                f32[i],
+                got[i],
+                0.006,
+                parts[i] + " gradient on the " + place,
+            )
+
+
 def check_channel_sums(mut results: TensorTestResults) raises:
     print("\nTest: bfloat16 channel sums")
     # A bfloat16 sum stops growing at 256 times its elements: 200,704
@@ -351,7 +428,9 @@ def check_optimizers(mut results: TensorTestResults) raises:
 def bfloat16_test() raises:
     var results = TensorTestResults()
     check_cpu_products(results)
+    check_cpu_vectors(results)
     check_channel_sums(results)
+    check_conv_sums(results)
     check_tape_ops(results)
     check_optimizers(results)
     results.print_summary()

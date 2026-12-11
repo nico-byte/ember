@@ -6,6 +6,10 @@ from std.sys import simd_width_of
 from ember.tensor._pointer import DataPointer
 
 
+comptime _ROW_BLOCK = 256
+"""Rows that `sum_rows` adds before it adds their sum to the result."""
+
+
 def sum_rows[
     dtype: DType, //
 ](
@@ -38,15 +42,29 @@ def sum_rows[
         return
     for j in range(cols):
         dst.unsafe_store(j, 0)
-    for i in range(rows):
-        var row = src.unsafe_offset(i * cols)
+    # Blocks of rows are summed apart and their sums added: one sum over
+    # all the rows was off by 5e-6 in float32 for 100,000 rows.
+    var part = List[Scalar[dtype]](length=cols, fill=0)
+    var pp = part.unsafe_ptr()
+    for first in range(0, rows, _ROW_BLOCK):
+        for j in range(cols):
+            pp.unsafe_store(j, 0)
+        for i in range(first, min(rows, first + _ROW_BLOCK)):
+            var row = src.unsafe_offset(i * cols)
 
-        def body[w: Int](j: Int) {imm dst, imm row}:
+            def body[w: Int](j: Int) {imm pp, imm row}:
+                pp.unsafe_store(
+                    j, pp.unsafe_load[width=w](j) + row.unsafe_load[width=w](j)
+                )
+
+            vectorize[simd_width_of[dtype]()](cols, body)
+
+        def fold[w: Int](j: Int) {imm dst, imm pp}:
             dst.unsafe_store(
-                j, dst.unsafe_load[width=w](j) + row.unsafe_load[width=w](j)
+                j, dst.unsafe_load[width=w](j) + pp.unsafe_load[width=w](j)
             )
 
-        vectorize[simd_width_of[dtype]()](cols, body)
+        vectorize[simd_width_of[dtype]()](cols, fold)
 
 
 def sum_all[

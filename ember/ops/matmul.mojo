@@ -7,7 +7,8 @@ CPU is in `ember.kernels.cpu`; on the GPU, the tiled kernel of
 `ember.kernels.gpu.gemm`.
 """
 
-from std.sys import has_accelerator, size_of
+from std.sys import has_accelerator, simd_width_of, size_of
+from std.utils.numerics import get_accum_type
 
 from ember.tensor import Tensor
 from ember.tensor._gpu import gpu_context
@@ -16,6 +17,10 @@ import ember.kernels.gpu.elementwise as gpu_elementwise
 from ember.ops.precision import allow_tf32
 from ember.kernels.cpu.gemm import gemm
 from ember.kernels.cpu.skinny import SKINNY_ROWS, skinny_nt
+
+comptime _MATVEC_SERIAL = 1 << 22
+"""The most elements of a matrix that a matrix-vector product reads on one
+core."""
 
 comptime _SIZE_HINT = 4096
 """Problem-size hint for runtime-shaped matmuls; it only caps the `mc` block,
@@ -361,10 +366,52 @@ def _dot[
             b.size,
             " elements",
         )
-    var acc = Scalar[dtype](0)
-    for i in range(a.size):
-        acc += a.unsafe_ptr().unsafe_load(i) * b.unsafe_ptr().unsafe_load(i)
-    return Tensor[dtype].scalar(acc)
+    var k = a.size
+    if not (a.is_contiguous() and b.is_contiguous()):
+        return _matmul_2d(a.reshape([1, k]), b.reshape([k, 1])).reshape(
+            List[Int]()
+        )
+    return Tensor[dtype].scalar(_dot_sum(a.unsafe_ptr(), b.unsafe_ptr(), k))
+
+
+@always_inline
+def _dot_sum[
+    dtype: DType
+](
+    ap: Pointer[Scalar[dtype], _], bp: Pointer[Scalar[dtype], _], k: Int
+) -> Scalar[dtype]:
+    """The sum of ap[i] * bp[i] over k contiguous elements, as four vectors
+    of partial sums, in float32 for 16-bit elements. One sum in `dtype` was
+    off by 9e-5 in float32 for 100,000 equal elements, and stopped growing
+    in bfloat16."""
+    comptime AT = get_accum_type[dtype]()
+    comptime w = simd_width_of[dtype]()
+    var acc0 = SIMD[AT, w](0)
+    var acc1 = SIMD[AT, w](0)
+    var acc2 = SIMD[AT, w](0)
+    var acc3 = SIMD[AT, w](0)
+    var main = k // (4 * w) * (4 * w)
+    for i in range(0, main, 4 * w):
+        acc0 += (
+            ap.unsafe_load[width=w](i).cast[AT]()
+            * bp.unsafe_load[width=w](i).cast[AT]()
+        )
+        acc1 += (
+            ap.unsafe_load[width=w](i + w).cast[AT]()
+            * bp.unsafe_load[width=w](i + w).cast[AT]()
+        )
+        acc2 += (
+            ap.unsafe_load[width=w](i + 2 * w).cast[AT]()
+            * bp.unsafe_load[width=w](i + 2 * w).cast[AT]()
+        )
+        acc3 += (
+            ap.unsafe_load[width=w](i + 3 * w).cast[AT]()
+            * bp.unsafe_load[width=w](i + 3 * w).cast[AT]()
+        )
+    var total = ((acc0 + acc1) + (acc2 + acc3)).reduce_add()
+    for i in range(main, k):
+        total += ap.unsafe_load(i).cast[AT]() * bp.unsafe_load(i).cast[AT]()
+    return total.cast[dtype]()
 
 
 def _matvec[
@@ -382,12 +429,16 @@ def _matvec[
             x.layout.shape[0],
             "] are not aligned",
         )
-    var result = Tensor[dtype]([m])
+    # Row by row up to `_MATVEC_SERIAL` elements; more go to the blocked
+    # product, which runs on all cores.
+    if m * k > _MATVEC_SERIAL or not (a.is_contiguous() and x.is_contiguous()):
+        return _matmul_2d(a, x.reshape([k, 1])).reshape([m])
+    var result = Tensor[dtype].uninitialized([m])
+    var ap = a.unsafe_ptr()
+    var xp = x.unsafe_ptr()
+    var rp = result.unsafe_ptr()
     for i in range(m):
-        var acc = Scalar[dtype](0)
-        for j in range(k):
-            acc += a[i, j] * x.unsafe_ptr().unsafe_load(j)
-        result.unsafe_ptr().unsafe_store(i, acc)
+        rp.unsafe_store(i, _dot_sum(ap.unsafe_offset(i * k), xp, k))
     return result^
 
 

@@ -207,6 +207,12 @@ def _micro_kernel[
     With `accumulate` the product is added to C, otherwise it overwrites C
     (which is then never read, so it may be uninitialized). With `padding`,
     only the valid `c_rows x c_cols` part of the tile is read and written.
+
+    The product is summed from zero and C added at the end, so a long K,
+    which comes in blocks of `kc`, is a sum of block sums. Continuing from
+    C, one sum over all of K, a float32 product of 65536 equal terms was
+    off by 1.1e-4, and one of random terms by 36 times what a blocked sum
+    loses.
     """
     comptime simd_width = simd_width_of[dtype]()
     comptime alignment = size_of[dtype]() * simd_width
@@ -220,29 +226,9 @@ def _micro_kernel[
     )
     var cr_ptr = unsafe_stack_allocation[mr * nr, dtype, alignment=64]()
 
-    # Load the C tile into the local accumulator, or start from zero.
-    comptime if not accumulate:
-        comptime for i in range(mr):
-            comptime for j in range(0, nr, simd_width):
-                cr_ptr.unsafe_store(i * nr + j, SIMD[dtype, simd_width](0))
-    elif padding:
-        comptime for i in range(mr):
-            if i < c_rows:
-
-                def load_col[width: Int](j: Int) {imm}:
-                    cr_ptr.unsafe_store(
-                        i * nr + j,
-                        Cr_ptr.unsafe_load[width=width](i * c_stride + j),
-                    )
-
-                vectorize[simd_width](c_cols, load_col)
-    else:
-        comptime for i in range(mr):
-            comptime for j in range(0, nr, simd_width):
-                cr_ptr.unsafe_store(
-                    i * nr + j,
-                    Cr_ptr.unsafe_load[width=simd_width](i * c_stride + j),
-                )
+    comptime for i in range(mr):
+        comptime for j in range(0, nr, simd_width):
+            cr_ptr.unsafe_store(i * nr + j, SIMD[dtype, simd_width](0))
 
     # Rank-1 updates over the K dimension.
     for _ in range(k):
@@ -265,25 +251,29 @@ def _micro_kernel[
         Ar_ptr = Ar_ptr.unsafe_offset(1)
         Br_ptr = Br_ptr.unsafe_offset(nr)
 
-    # Write the accumulator back to C.
+    # Write the sums to C, or add them to it.
     comptime if padding:
         comptime for i in range(mr):
             if i < c_rows:
 
                 def store_row[width: Int](j: Int) {imm}:
-                    Cr_ptr.unsafe_store(
-                        i * c_stride + j,
-                        cr_ptr.unsafe_load[width=width](i * nr + j),
-                    )
+                    var sums = cr_ptr.unsafe_load[width=width](i * nr + j)
+                    comptime if accumulate:
+                        sums += Cr_ptr.unsafe_load[width=width](
+                            i * c_stride + j
+                        )
+                    Cr_ptr.unsafe_store(i * c_stride + j, sums)
 
                 vectorize[simd_width](c_cols, store_row)
     else:
         comptime for i in range(mr):
             comptime for j in range(0, nr, simd_width):
-                Cr_ptr.unsafe_store(
-                    i * c_stride + j,
-                    cr_ptr.unsafe_load[width=simd_width](i * nr + j),
-                )
+                var sums = cr_ptr.unsafe_load[width=simd_width](i * nr + j)
+                comptime if accumulate:
+                    sums += Cr_ptr.unsafe_load[width=simd_width](
+                        i * c_stride + j
+                    )
+                Cr_ptr.unsafe_store(i * c_stride + j, sums)
 
 
 def _widen[dtype: DType](x: Tensor[dtype]) -> Tensor[DType.float32]:

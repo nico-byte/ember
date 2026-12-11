@@ -2,7 +2,7 @@ from std.python import Python, PythonObject
 from std.utils.numerics import nan
 
 from ember import Tensor, matmul, matmul_nt, matmul_into, matmul_nt_into
-from ember.ops import matmul_tn, matmul_tn_into
+from ember.ops import matmul_tn, matmul_tn_into, sum_rows
 from ember.kernels.cpu import gemm
 from ember.interop import from_numpy
 from test.utils.test_results import TensorTestResults
@@ -284,6 +284,107 @@ def check_skinny_nt(
     )
 
 
+def _filled(shape: List[Int], value: Float32) -> Tensor[F32]:
+    var t = Tensor[F32](shape)
+    for i in range(t.size):
+        t.store(i, value)
+    return t^
+
+
+def _worst_error(got: Tensor[F32], want: Float64) -> Float64:
+    """The largest |got - want| / want over the elements; 1 for a NaN."""
+    var worst = 0.0
+    for i in range(got.size):
+        var d = abs(Float64(got.load(i)) - want) / want
+        if not (d <= 1):
+            return 1
+        worst = max(worst, d)
+    return worst
+
+
+def check_long_sums(mut results: TensorTestResults) raises:
+    print("\nTest: long sums in float32")
+    # Equal elements round the same way at every add, so one sum over a
+    # long K drifts: these products were off by 1.1e-4 and 5e-5, the dot
+    # product by 9e-5. As sums of block sums the products are exact here.
+    var e = Float32(77) / 256
+    var square = Float64(e) * Float64(e)
+
+    def close(
+        mut results: TensorTestResults, d: Float64, tol: Float64, name: String
+    ):
+        results.assert_close(
+            Float64(Int(d <= tol)), 1, name + " (" + String(d) + ")"
+        )
+
+    close(
+        results,
+        _worst_error(
+            matmul(_filled([64, 65536], e), _filled([65536, 64], e)),
+            65536 * square,
+        ),
+        1e-6,
+        "matmul with K = 65536",
+    )
+    close(
+        results,
+        _worst_error(
+            matmul_tn(_filled([4096, 128], e), _filled([4096, 784], e)),
+            4096 * square,
+        ),
+        1e-6,
+        "matmul_tn with K = 4096",
+    )
+    var c = _filled([64, 64], 1)
+    matmul_into(
+        c, _filled([64, 20000], e), _filled([20000, 64], e), accumulate=True
+    )
+    close(
+        results,
+        _worst_error(c, 20000 * square + 1),
+        1e-6,
+        "matmul_into, added, with K = 20000",
+    )
+    close(
+        results,
+        _worst_error(
+            matmul(_filled([100000], e), _filled([100000], e)), 100000 * square
+        ),
+        5e-6,
+        "dot product of 100000",
+    )
+    # Row by row, and above 4M elements through the blocked product.
+    close(
+        results,
+        _worst_error(
+            matmul(_filled([512, 1000], e), _filled([1000], e)), 1000 * square
+        ),
+        1e-6,
+        "matrix-vector product, 512 x 1000",
+    )
+    close(
+        results,
+        _worst_error(
+            matmul(_filled([64, 100000], e), _filled([100000], e)),
+            100000 * square,
+        ),
+        1e-6,
+        "matrix-vector product, 64 x 100000",
+    )
+    # Random rows against sums in Float64: one sum over 100,000 rows was
+    # off by 5e-6.
+    var rows = Tensor[F32]([100000, 10])
+    rows.rand()
+    var sums = sum_rows(rows)
+    var worst = 0.0
+    for j in range(10):
+        var exact = 0.0
+        for i in range(100000):
+            exact += Float64(rows.load(i * 10 + j))
+        worst = max(worst, abs(Float64(sums.load(j)) - exact) / exact)
+    close(results, worst, 2e-6, "sum_rows of 100000 rows")
+
+
 def matmul_test() raises:
     var results = TensorTestResults()
 
@@ -302,6 +403,10 @@ def matmul_test() raises:
     # Skinny shapes exercise the per-worker grid split.
     check_matmul(results, "2D x 2D tall-skinny", [1000, 64], [64, 7])
     check_matmul(results, "2D x 2D short-wide", [3, 500], [500, 900])
+    # Vectors with whole SIMD blocks and a tail.
+    check_matmul(results, "1D x 1D long", [1037], [1037])
+    check_matmul(results, "2D x 1D long", [37, 259], [259])
+    check_long_sums(results)
     check_mismatch_raises(results)
     check_overwrites_output(results)
     # Partial tiles, several K-blocks, and a size that runs in parallel.

@@ -217,6 +217,14 @@ def _conv2d[
     var g = conv_geometry(x, weight, stride, padding)
     if x._on_gpu() or weight._on_gpu() or (has_bias and bias._on_gpu()):
         return _conv2d_gpu(x, weight, bias, has_bias, g)
+    comptime if dtype.is_half_float():
+        # In float32, rounded once: in bfloat16 the bias would be added to
+        # a rounded product, and the gradients add many rounded parts.
+        comptime F32 = DType.float32
+        var b32 = bias.cast[F32]() if has_bias else Tensor[F32]([0])
+        return _conv2d(
+            x.cast[F32](), weight.cast[F32](), b32, has_bias, stride, padding
+        ).cast[dtype]()
     var oc = weight.layout.shape[0]
     var p = g.positions()
     var k = g.patch()
@@ -607,6 +615,39 @@ def _conv2d_grads[
             db=db,
             accumulate=accumulate,
         )
+    comptime if dtype.is_half_float():
+        # In float32, rounded once. In bfloat16 the sums of the tasks and
+        # of their steps were rounded at every add, and a bias gradient of
+        # 200,704 equal elements came out 10% short.
+        comptime F32 = DType.float32
+        var x32 = Tensor[F32]([0])
+        var dw32 = Tensor[F32]([0])
+        if weight_grad:
+            x32 = x.cast[F32]()
+            dw32 = dw.cast[F32]()
+        var db32 = Tensor[F32]([0])
+        if bias_grad:
+            db32 = db.cast[F32]()
+        var w32 = Tensor[F32]([0])
+        if input_grad:
+            w32 = weight.cast[F32]()
+        var dx32 = _conv2d_grads(
+            dy.cast[F32](),
+            x32,
+            w32,
+            g,
+            input_grad=input_grad,
+            dw=dw32,
+            db=db32,
+            accumulate=accumulate,
+        )
+        if weight_grad:
+            dw.copy_from(dw32.cast[dtype]())
+        if bias_grad:
+            db.copy_from(db32.cast[dtype]())
+        if input_grad:
+            return dx32.cast[dtype]()
+        return Tensor[dtype].uninitialized([0])
     var p = g.positions()
     var ow = g.out_w()
     var plane = g.channels * g.height * g.width
