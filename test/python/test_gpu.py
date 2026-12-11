@@ -135,7 +135,10 @@ def test_bfloat16_tracks_float32(make, optimizer):
     # float32 ones to about 1%, and the float32 parameters stay close. Adam
     # moves a weight by up to lr per step whatever the size of its gradient,
     # so where the rounding flips the sign of a tiny gradient the two runs
-    # part by up to 2 lr per step.
+    # part by up to 2 lr per step: a bound on the largest difference holds
+    # for any gradient, and did for the gradients of wrong labels. The mean
+    # difference of a parameter is at most 0.0004 here, about 1% of how far
+    # the weights move, and 0.014 or more with the gradients of wrong labels.
     x = rand(8, 20) if make is mlp else rand(8, 1, 8, 8)
     labels = RNG.integers(0, 5, 8)
     results = []
@@ -151,8 +154,11 @@ def test_bfloat16_tracks_float32(make, optimizer):
     np.testing.assert_allclose(bf_losses, f32_losses, rtol=2e-2)
     for b, f in zip(bf_params, f32_params):
         assert b.dtype == np.float32
-        atol = 2e-2 if optimizer == "sgd" else 2 * 4 * 1e-2 + 1e-3
-        np.testing.assert_allclose(b, f, rtol=0, atol=atol)
+        assert np.isfinite(b).all()
+        if optimizer == "sgd":
+            np.testing.assert_allclose(b, f, rtol=0, atol=2e-2)
+        else:
+            assert np.abs(b - f).mean() <= 3e-3
 
 
 def test_bfloat16_values_are_float32_copies():

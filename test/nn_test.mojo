@@ -1,3 +1,4 @@
+from std.math import isnan
 from std.memory import unsafe_memcpy
 from std.python import Python, PythonObject
 
@@ -431,7 +432,11 @@ def _max_diff(a: Tensor[F32], b: Tensor[F32]) raises -> Float64:
     var bc = b.reshape(b.layout.shape.copy())
     var worst = 0.0
     for i in range(ac.size):
-        worst = max(worst, abs(Float64(ac.load(i)) - Float64(bc.load(i))))
+        var d = abs(Float64(ac.load(i)) - Float64(bc.load(i)))
+        # `max` drops a NaN.
+        if isnan(d):
+            return 1e9
+        worst = max(worst, d)
     return worst
 
 

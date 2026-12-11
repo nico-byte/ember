@@ -1,0 +1,359 @@
+"""bfloat16 on both devices against the same work in float32: products and
+channel sums on the CPU, every tape operation, and optimizers that step
+bfloat16 parameters."""
+
+from std.math import isnan
+import std.random as random
+
+from ember import Device, Tensor, gpu_count, matmul
+import ember.autograd as ag
+from ember.autograd import Tape, Value
+from ember.nn import Linear, ParamRef
+from ember.ops import matmul_nt, matmul_tn
+from ember.ops.conv import channel_sums
+from ember.optim import SGD, Adam
+from test.utils.test_results import TensorTestResults
+
+comptime F32 = DType.float32
+comptime BF16 = DType.bfloat16
+
+
+def _values(
+    shape: List[Int], seed: Int, scale: Float32 = 1
+) raises -> Tensor[F32]:
+    """Random values in [-scale, scale) that bfloat16 holds exactly."""
+    random.seed(seed)
+    var t = Tensor[F32](shape)
+    t.rand()
+    for i in range(t.size):
+        t.store(i, (t.load(i) * 2 - 1) * scale)
+    return t.cast[BF16]().cast[F32]()
+
+
+def _max_diff(a: Tensor[F32], b: Tensor[F32]) raises -> Float64:
+    """The largest |a - b| over the largest |a|: the gradients of a mean
+    are small, and a difference measured against 1 would hide a wrong one.
+    1e300 if the shapes differ or an element is not a number (`max` drops
+    a NaN)."""
+    if a.layout.shape != b.layout.shape:
+        return 1e300
+    var worst = 0.0
+    var largest = 1e-30
+    for i in range(a.size):
+        var x = Float64(a.load(i))
+        var d = abs(x - Float64(b.load(i)))
+        if isnan(d):
+            return 1e300
+        worst = max(worst, d)
+        largest = max(largest, abs(x))
+    return worst / largest
+
+
+def _within(
+    mut results: TensorTestResults,
+    a: Tensor[F32],
+    b: Tensor[F32],
+    tol: Float64,
+    name: String,
+) raises:
+    var d = _max_diff(a, b)
+    results.assert_close(
+        Float64(Int(d <= tol)), 1, name + " (" + String(d) + ")"
+    )
+
+
+def _beyond_ulps(
+    got: Tensor[F32], want: Tensor[F32], ulps: Float64, slack: Float64
+) raises -> Int:
+    """How many elements of `got` are further from `want` than `ulps` units
+    in the last place of bfloat16, 2^-7 of the value at most, plus `slack`."""
+    if got.layout.shape != want.layout.shape:
+        return want.size + 1
+    var bad = 0
+    for i in range(want.size):
+        var w = Float64(want.load(i))
+        if not (abs(Float64(got.load(i)) - w) <= ulps * abs(w) / 128 + slack):
+            bad += 1
+    return bad
+
+
+# ===----------------------------------------------------------------------=== #
+# Products and channel sums on the CPU
+# ===----------------------------------------------------------------------=== #
+
+
+def check_cpu_products(mut results: TensorTestResults) raises:
+    print("\nTest: bfloat16 matmul on the CPU")
+    # [m, n, k]: few rows (summed row by row), the blocked product, sizes
+    # off the vectors, and a long K. The products are summed in float32 and
+    # rounded once: half a unit in the last place from the float32 product.
+    var shapes: List[List[Int]] = [
+        [1, 1, 1],
+        [3, 40, 300],
+        [5, 7, 3],
+        [33, 65, 129],
+        [96, 80, 200],
+        [8, 8, 30000],
+    ]
+    for s in shapes:
+        var m = s[0]
+        var n = s[1]
+        var k = s[2]
+        var a = _values([m, k], 1)
+        var b = _values([k, n], 2)
+        var bt = _values([n, k], 3)
+        var at = _values([k, m], 4)
+        var tag = String(m, " x ", n, " x ", k)
+        var slack = 1e-7 * Float64(k) + 1e-6
+        results.assert_close(
+            Float64(
+                _beyond_ulps(
+                    matmul(a.cast[BF16](), b.cast[BF16]()).cast[F32](),
+                    matmul(a, b),
+                    0.525,
+                    slack,
+                )
+            ),
+            0,
+            "bfloat16 matmul " + tag,
+        )
+        results.assert_close(
+            Float64(
+                _beyond_ulps(
+                    matmul_nt(a.cast[BF16](), bt.cast[BF16]()).cast[F32](),
+                    matmul_nt(a, bt),
+                    0.525,
+                    slack,
+                )
+            ),
+            0,
+            "bfloat16 matmul_nt " + tag,
+        )
+        results.assert_close(
+            Float64(
+                _beyond_ulps(
+                    matmul_tn(at.cast[BF16](), b.cast[BF16]()).cast[F32](),
+                    matmul_tn(at, b),
+                    0.525,
+                    slack,
+                )
+            ),
+            0,
+            "bfloat16 matmul_tn " + tag,
+        )
+
+
+def check_channel_sums(mut results: TensorTestResults) raises:
+    print("\nTest: bfloat16 channel sums")
+    # A bfloat16 sum stops growing at 256 times its elements: 200,704
+    # halves came to 4,224 on the CPU. Summed in float32, they are exact.
+    var halves = Tensor[F32]([256, 3, 28, 28])
+    for i in range(halves.size):
+        halves.store(i, 0.5)
+    var mixed = _values([9, 5, 13, 13], 5)
+    var devices: List[Device] = [Device.cpu()]
+    if gpu_count() > 0:
+        devices.append(Device.gpu())
+    for device in devices:
+        var place = String("CPU") if device == Device.cpu() else String("GPU")
+        var sums = channel_sums(halves.cast[BF16]().to(device)).cpu()
+        var wrong = 0
+        for c in range(3):
+            if Float64(sums.load(c)) != 100352:
+                wrong += 1
+        results.assert_close(
+            Float64(wrong), 0, "sums of 200,704 halves on the " + place
+        )
+        # Mixed signs: half a unit in the last place from the float32 sums.
+        results.assert_close(
+            Float64(
+                _beyond_ulps(
+                    channel_sums(mixed.cast[BF16]().to(device))
+                    .cpu()
+                    .cast[F32](),
+                    channel_sums(mixed),
+                    0.525,
+                    1e-4,
+                )
+            ),
+            0,
+            "sums of mixed signs on the " + place,
+        )
+
+
+# ===----------------------------------------------------------------------=== #
+# Tape operations
+# ===----------------------------------------------------------------------=== #
+
+comptime OPS = 7
+# Every result is rounded to 8 bits, 0.002 of its size, and a gradient is
+# several results deep: the largest difference here is 0.0086 of the
+# largest element.
+comptime TOL = 0.025
+
+
+def _grads[dtype: DType](device: Device, op: Int) raises -> List[Tensor[F32]]:
+    """The loss of operation `op` on fixed inputs and two of its gradients,
+    computed in `dtype` on `device`."""
+
+    def leaf(
+        mut tape: Tape[dtype],
+        shape: List[Int],
+        seed: Int,
+        scale: Float32 = 1,
+    ) raises {imm device} -> Value:
+        return tape.leaf(_values(shape, seed, scale).cast[dtype]().to(device))
+
+    var tape = Tape[dtype]()
+    var a = leaf(tape, [6, 5], 1)
+    var b = leaf(tape, [6, 5], 2)
+    var loss: Value
+    var g1 = a
+    var g2 = b
+    if op == 0:
+        loss = ag.sum(tape, ag.mul(tape, ag.add(tape, a, b), b))
+    elif op == 1:
+        g2 = leaf(tape, [5], 3)
+        loss = ag.mean(tape, ag.sigmoid(tape, ag.add(tape, a, g2)))
+    elif op == 2:
+        loss = ag.mse(tape, ag.tanh(tape, a), b)
+    elif op == 3:
+        var h = ag.relu(tape, ag.reshape(tape, a, [3, 10]))
+        loss = ag.sum(tape, ag.mul(tape, h, ag.reshape(tape, b, [3, 10])))
+    elif op == 4:
+        g2 = leaf(tape, [4, 5], 4)
+        var bias = leaf(tape, [4], 5)
+        var logits = ag.linear(tape, a, g2, bias)
+        loss = ag.cross_entropy(tape, logits, [0, 3, 1, 2, 3, 0])
+    else:
+        var x = leaf(tape, [3, 2, 8, 8], 6)
+        var w = leaf(tape, [4, 2, 3, 3], 7, 0.3)
+        var bias = leaf(tape, [4], 8)
+        var c = ag.conv2d(tape, x, w, bias, padding=1)
+        loss = ag.mean(tape, ag.tanh(tape, ag.max_pool2d(tape, c, 2)))
+        g1 = x if op == 5 else bias
+        g2 = w
+    tape.backward(loss)
+    var out = List[Tensor[F32]]()
+    out.append(tape[loss].cpu().cast[F32]())
+    out.append(tape.grad(g1).cpu().cast[F32]())
+    out.append(tape.grad(g2).cpu().cast[F32]())
+    return out^
+
+
+def check_tape_ops(mut results: TensorTestResults) raises:
+    print("\nTest: tape operations in bfloat16")
+    var names = [
+        "add mul sum",
+        "row add sigmoid mean",
+        "tanh mse",
+        "reshape relu",
+        "linear cross_entropy",
+        "conv pool tanh mean, input and weight",
+        "conv pool tanh mean, bias and weight",
+    ]
+    var parts = ["loss", "first gradient", "second gradient"]
+    for op in range(OPS):
+        var f32 = _grads[F32](Device.cpu(), op)
+        var cpu = _grads[BF16](Device.cpu(), op)
+        for i in range(3):
+            _within(
+                results,
+                f32[i],
+                cpu[i],
+                TOL,
+                names[op] + ": " + parts[i] + " on the CPU",
+            )
+        if gpu_count() == 0:
+            continue
+        var gpu = _grads[BF16](Device.gpu(), op)
+        for i in range(3):
+            _within(
+                results,
+                f32[i],
+                gpu[i],
+                TOL,
+                names[op] + ": " + parts[i] + " on the GPU",
+            )
+            _within(
+                results,
+                cpu[i],
+                gpu[i],
+                TOL,
+                names[op] + ": " + parts[i] + ", GPU against CPU",
+            )
+
+
+# ===----------------------------------------------------------------------=== #
+# Optimizers on bfloat16 parameters
+# ===----------------------------------------------------------------------=== #
+
+comptime OPT_STEPS = 50
+
+
+def _stepped[dtype: DType](device: Device, adam: Bool) raises -> Tensor[F32]:
+    """A weight after OPT_STEPS steps on a constant gradient."""
+    random.seed(3)
+    var layer = Linear[dtype](96, 20, device=device)
+    layer.weight.value.copy_from(_values([20, 96], 21).cast[dtype]().to(device))
+    var g = _values([20, 96], 22).cast[dtype]().to(device)
+    var sgd = SGD[dtype](layer.parameters(), lr=1e-3)
+    var opt = Adam[dtype](layer.parameters(), lr=1e-3)
+    for _ in range(OPT_STEPS):
+        layer.weight.grad.copy_from(g)
+        ParamRef(layer.weight).set_has_grad(True)
+        if adam:
+            opt.step()
+        else:
+            sgd.step()
+    return layer.weight.value.cpu().cast[F32]()
+
+
+def check_optimizers(mut results: TensorTestResults) raises:
+    print("\nTest: optimizers on bfloat16 parameters")
+    var start = _values([20, 96], 21)
+    var devices: List[Device] = [Device.cpu()]
+    if gpu_count() > 0:
+        devices.append(Device.gpu())
+    for adam in [False, True]:
+        var name = String("Adam") if adam else String("SGD")
+        # A step of 0.001 is under half a unit in the last place of most of
+        # these weights: stepped in bfloat16 itself they would stay where
+        # they are. The optimizer steps a float32 copy and rounds it, so the
+        # weights are the float32 run, rounded.
+        var want = _stepped[F32](Device.cpu(), adam).cast[BF16]().cast[F32]()
+        for device in devices:
+            var place = String("CPU") if device == Device.cpu() else String(
+                "GPU"
+            )
+            var got = _stepped[BF16](device, adam)
+            results.assert_close(
+                Float64(_beyond_ulps(got, want, 1.01, 0)),
+                0,
+                name + " on the " + place + ": within a unit of float32's",
+            )
+            var differ = _beyond_ulps(got, want, 0, 0)
+            results.assert_close(
+                Float64(Int(differ * 100 <= want.size)),
+                1,
+                String(
+                    name, " on the ", place, ": ", differ, " weights differ"
+                ),
+            )
+            var still = _beyond_ulps(got, start, 0, 0)
+            results.assert_close(
+                Float64(Int(still * 2 >= want.size)),
+                1,
+                String(name, " on the ", place, ": ", still, " weights moved"),
+            )
+
+
+def bfloat16_test() raises:
+    var results = TensorTestResults()
+    check_cpu_products(results)
+    check_channel_sums(results)
+    check_tape_ops(results)
+    check_optimizers(results)
+    results.print_summary()
+    if results.failed > 0:
+        raise Error(String(results.failed) + " bfloat16 checks failed")

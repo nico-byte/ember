@@ -23,6 +23,8 @@ from std.sys import (
     num_physical_cores,
     simd_width_of,
 )
+from std.utils.numerics import get_accum_type
+
 from max.algorithm import parallelize
 
 from ember.kernels.cpu.conv import (
@@ -435,16 +437,19 @@ def channel_sums[dtype: DType](dy: Tensor[dtype]) -> Tensor[dtype]:
 
     def sum_channel(c: Int) {imm dst, imm src, imm n, imm oc, imm p}:
         comptime w = simd_width_of[dtype]()
-        var acc = SIMD[dtype, w](0)
-        var tail = Scalar[dtype](0)
+        # 16-bit elements are summed in float32: a bfloat16 sum stops
+        # growing at 256 times the size of its elements.
+        comptime AT = get_accum_type[dtype]()
+        var acc = SIMD[AT, w](0)
+        var tail = Scalar[AT](0)
         var main = p // w * w
         for img in range(n):
             var s = src.unsafe_offset((img * oc + c) * p)
             for i in range(0, main, w):
-                acc += s.unsafe_load[width=w](i)
+                acc += s.unsafe_load[width=w](i).cast[AT]()
             for i in range(main, p):
-                tail += s.unsafe_load(i)
-        dst.unsafe_store(c, acc.reduce_add() + tail)
+                tail += s.unsafe_load(i).cast[AT]()
+        dst.unsafe_store(c, (acc.reduce_add() + tail).cast[dtype]())
 
     parallel_for(oc, n * p, sum_channel)
     return db^

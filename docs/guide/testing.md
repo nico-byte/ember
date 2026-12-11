@@ -7,6 +7,7 @@ area:
 | ------------------------ | ----------------------------------------------------------------------- |
 | `test/matmul_test.mojo`  | `matmul` for all shape rules, `matmul_nt`, errors for bad shapes.       |
 | `test/nn_test.mojo`      | `Linear`, `relu`, `cross_entropy` and an MLP against `torch.autograd`.  |
+| `test/bfloat16_test.mojo` | bfloat16 products, tape operations and optimizers against float32.     |
 
 Run all tests:
 

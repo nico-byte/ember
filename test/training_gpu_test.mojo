@@ -2,6 +2,7 @@
 steps against the CPU, and captured steps against the same steps run
 eagerly on the GPU."""
 
+from std.math import isnan
 import std.random as random
 
 from ember import Device, Tensor, gpu_count
@@ -26,6 +27,8 @@ def _rand(shape: List[Int], seed: Int) raises -> Tensor[F32]:
 
 
 def _max_diff(a: Tensor[F32], b: Tensor[F32]) raises -> Float64:
+    """The largest |a - b| / max(1, |a|) over the elements; 1e300 if the
+    shapes differ or an element is not a number (`max` drops a NaN)."""
     var ac = a.cpu()
     var bc = b.cpu()
     if ac.layout.shape != bc.layout.shape:
@@ -33,10 +36,24 @@ def _max_diff(a: Tensor[F32], b: Tensor[F32]) raises -> Float64:
     var worst = 0.0
     for i in range(ac.size):
         var scale = max(1.0, abs(Float64(ac.load(i))))
-        worst = max(
-            worst, abs(Float64(ac.load(i)) - Float64(bc.load(i))) / scale
-        )
+        var d = abs(Float64(ac.load(i)) - Float64(bc.load(i))) / scale
+        if isnan(d):
+            return 1e300
+        worst = max(worst, d)
     return worst
+
+
+def _mean_diff(a: Tensor[F32], b: Tensor[F32]) raises -> Float64:
+    """The mean |a - b| over the elements; a NaN makes it NaN, which is
+    within no tolerance."""
+    var ac = a.cpu()
+    var bc = b.cpu()
+    if ac.layout.shape != bc.layout.shape:
+        return 1e300
+    var total = 0.0
+    for i in range(ac.size):
+        total += abs(Float64(ac.load(i)) - Float64(bc.load(i)))
+    return total / Float64(ac.size)
 
 
 def _same(
@@ -332,16 +349,27 @@ def check_bf16_steps(mut results: TensorTestResults) raises:
                 name + " step " + String(s) + ": replayed bfloat16 loss",
                 1e-6,
             )
-        # Adam moves a weight up to lr per step whatever its gradient, so
-        # where the rounding flips the sign of a tiny gradient the two runs
-        # part by up to 2 lr per step.
-        _same(
-            results,
-            f32[1],
-            eager[1],
-            name + ": bfloat16 weights after the steps",
-            0.02 if not adam else 2 * STEPS * 0.01 + 1e-3,
-        )
+        if adam:
+            # Adam moves a weight up to lr per step whatever its gradient,
+            # so where the rounding flips the sign of a tiny gradient the
+            # two runs part by up to 2 lr per step: a bound on the largest
+            # difference holds for any gradient, and did for the gradients
+            # of wrong labels. The mean difference is 0.0009 here, 6% of
+            # how far the weights move, and 0.012 with those gradients.
+            var d = _mean_diff(f32[1], eager[1])
+            results.assert_close(
+                Float64(Int(d <= 0.003)),
+                1,
+                name + ": bfloat16 weights after the steps (" + String(d) + ")",
+            )
+        else:
+            _same(
+                results,
+                f32[1],
+                eager[1],
+                name + ": bfloat16 weights after the steps",
+                0.02,
+            )
         _same(
             results,
             eager[1],
@@ -377,6 +405,26 @@ def check_training_steps(mut results: TensorTestResults) raises:
         )
 
 
+def check_helpers(mut results: TensorTestResults) raises:
+    print("\nTest: a NaN counts as a difference")
+    var zero = Tensor[F32].zeros([4], Device.cpu())
+    var bad = Tensor[F32].zeros([4], Device.cpu())
+    bad.store(2, Float32(0) / Float32(0))
+    results.assert_close(
+        Float64(Int(_max_diff(zero, bad) > 1)),
+        1,
+        "a NaN in a largest difference",
+    )
+    results.assert_close(
+        Float64(Int(_max_diff(bad, bad) > 1)), 1, "a NaN on both sides"
+    )
+    results.assert_close(
+        Float64(Int(_mean_diff(zero, bad) <= 1e300)),
+        0,
+        "a NaN in a mean difference",
+    )
+
+
 def check_capture_errors(mut results: TensorTestResults) raises:
     print("\nTest: what a captured step may not do")
     var gpu = Device.gpu()
@@ -410,6 +458,7 @@ def training_gpu_test() raises:
         print("No GPU: skipping the GPU training tests")
         results.print_summary()
         return
+    check_helpers(results)
     check_tape_ops(results)
     check_training_steps(results)
     check_bf16_steps(results)

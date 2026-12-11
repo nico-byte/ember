@@ -122,12 +122,16 @@ def check_gpu_tensors(mut results: TensorTestResults) raises:
 
 
 def _max_relative(cpu: Tensor[F32], gpu: Tensor[F32]) raises -> Float64:
-    """The largest |cpu - gpu| / max(1, |cpu|) over the elements."""
+    """The largest |cpu - gpu| / max(1, |cpu|) over the elements; 1e300 if
+    one is not a number (`max` drops a NaN)."""
     var back = gpu.cpu()
     var worst = 0.0
     for i in range(cpu.size):
         var x = Float64(cpu.load(i))
-        worst = max(worst, abs(x - Float64(back.load(i))) / max(1.0, abs(x)))
+        var d = abs(x - Float64(back.load(i))) / max(1.0, abs(x))
+        if isnan(d):
+            return 1e300
+        worst = max(worst, d)
     return worst
 
 
@@ -245,7 +249,10 @@ def _channel_sums_error(t: Tensor[F32]) raises -> Float64:
         for b in range(batch):
             for q in range(plane):
                 exact += Float64(t.load((b * channels + c) * plane + q))
-        worst = max(worst, abs(Float64(sums.load(c)) - exact) / abs(exact))
+        var d = abs(Float64(sums.load(c)) - exact) / abs(exact)
+        if isnan(d):
+            return 1e300
+        worst = max(worst, d)
     return worst
 
 
