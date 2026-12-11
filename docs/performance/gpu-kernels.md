@@ -357,7 +357,10 @@ boundaries (lengths a multiple of 8), with no setting: `_gemm_mma16_kernel` in
 (`HMMA.16816.F32.BF16`). A lane holds 8 elements of A, 4 of B and 4 of C per instruction, and
 every fragment, of either operand in either layout, comes from one `ldmatrix`: a k-major tile
 is read with `ldmatrix.trans`, which hands each lane the same registers a k-contiguous tile
-would. Rows of C stay in order.
+would. Rows of C stay in order. The float32 sums are rounded to bfloat16 once, also when the
+product is added to C: `Output.store` takes the sums in float32, adds C to them, and rounds
+the result. Rounding the product first and adding in bfloat16 changed 10% of the elements of
+a 64 x 64 x 64 product added to a C of 10 times its size.
 
 **Shared memory.** The tiles are stored without padding and swizzled: the 16-byte chunks of
 a row are permuted by XOR with the low bits of the row (`_swz`), so the 8 rows one `ldmatrix`
@@ -368,10 +371,35 @@ x 1024 with the tensor pipe busy 85% of the time; this one takes 146,600 at 92.5
 144,000 at 94.9%.
 
 **Tiles.** The tiles are those of the TF32 kernel, but the depth of a stage is 32 instead of
-16: a stage holds the same bytes. `choose_mma` applies the TF32 rules, set again from a sweep
-of 7 tiles and 1 to 32 splits over the 20 shapes whose sizes are multiples of 8: 128 x 128 tiles
-were never the fastest, and splits pay later (0.9 blocks per multiprocessor instead of 1.8),
-since a chunk takes half the time and the partial sums weigh more.
+16: a stage holds the same bytes. In a sweep of 7 tiles and 1 to 32 splits over the 20 shapes
+whose sizes are multiples of 8, 128 x 128 tiles were never the fastest, so `choose_mma` skips
+them, and keeps the TF32 rule for tiles that fill the GPU without a split.
+
+The products that no tile fills have their own rules. A bfloat16 product takes half the time
+of the TF32 one, so the kernel that adds the partial sums of a split, 5,000 cycles and more,
+weighs twice as much. The first rules were the TF32 ones with half the blocks per
+multiprocessor; a sweep of 4 tiles and 1 to 32 splits over 49 such shapes (K from 320 to
+65536, 1 to 91 blocks of 32 x 32), cold and warm, showed their picks 13% (cold) and 19%
+(warm) slower than the best on average. They split too early (128 x 128 x 512 in two: 16,300
+cycles against 11,600 unsplit), and one of them, 64 x 64 tiles with a split, could never
+apply: it asked for at least 1 block per multiprocessor after capping the split at 0.9. The
+rules from that sweep:
+
+- 32 x 32 tiles without a split while K is below 768 plus 48 per block of 32 x 32 (at most 64
+  blocks count). A split pays by using idle multiprocessors, so the fewer a product leaves
+  idle, the longer K must be: 32 x 512 x 1280 (16 blocks) is 6% faster unsplit, 128 x 64 x 1280
+  (8 blocks) 11% faster in 4 chunks.
+- Above that, from 16 blocks of 32 x 32 on, 64 x 32 tiles if they cover at most 4/3 of the
+  rows, split for about 2.2 blocks per multiprocessor (80 on this card): 192 x 192 x 4096 takes
+  38,200 cycles in 4 chunks, 48,700 on 32 x 32 tiles unsplit.
+- Otherwise 32 x 32 tiles, split for about 1.8 blocks per multiprocessor (64).
+
+The number of chunks is the power of 2 nearest to the target, at most 32, with chunks of at
+least 256. The picks are 1.1% (cold) and 1.6% (warm) slower than the best of the sweep on
+average, and 10% and 11% faster than the first rules'. That leaves out 64 x 64 x 65536 warm,
+where 16 chunks took twice as long as 32 on the three smaller tiles (119,200 cycles against
+60,000 on 32 x 32). 64 x 64 tiles with 4 chunks were
+the fastest for two of the 49 shapes (160 x 160 x 5000 by 9%), which no rule covers.
 
 **Other shapes.** A product whose operand rows do not start on 16-byte boundaries is widened:
 both operands are cast to float32 and the float32 product runs in TF32, which holds every
@@ -392,39 +420,42 @@ brackets; negative is faster.
 
 | Product | Cold | Warm |
 | ------- | ---: | ---: |
-| 1024 x 1024 x 1024 | 146.9 (143.2), +2.6% | 147.6 (144.4), +2.2% |
-| 4096 x 4096 x 4096 | 7721 (7625), +1.3% | 7722 (7628), +1.2% |
-| 4096 x 4096 x 4096, A transposed | 7745 (7617), +1.7% | 7739 (7619), +1.6% |
-| 4096 x 4096 x 4096, B transposed | 7633 (7588), +0.6% | 7634 (7591), +0.6% |
-| `Linear` forward, 64 x 784 to 128 | 13.9 (15.9), -13% | 17.2 (16.9), +1.8% |
-| its weight gradient | 9.1 (9.7), -6.2% | 9.4 (10.2), -7.8% |
-| its input gradient | 8.8 (9.3), -5.4% | 9.5 (10.1), -5.9% |
-| `Linear` forward, 256 x 784 to 128 | 14.7 (21.1), -30% | 17.3 (20.3), -15% |
-| its weight gradient | 12.5 (20.7), -40% | 12.9 (21.5), -40% |
-| its input gradient | 12.0 (16.9), -29% | 13.1 (17.4), -25% |
-| `Linear` forward, 256 x 128 to 10 | 8.4 (15.9), -47% | 8.5 (16.1), -47% |
-| its weight gradient (widened) | 30.8 (14.9), +107% | 31.8 (14.3), +122% |
-| its input gradient (widened) | 24.5 (17.0), +44% | 24.8 (17.1), +45% |
-| `Linear` forward, 64 x 128 to 10 | 8.1 (16.0), -49% | 8.3 (16.2), -49% |
-| its weight gradient (widened) | 23.7 (8.7), +172% | 25.9 (8.7), +198% |
-| its input gradient (widened) | 22.4 (18.6), +20% | 24.4 (18.4), +33% |
-| `Linear` forward, 64 x 3136 to 128 | 18.4 (23.8), -23% | 24.6 (26.0), -5.4% |
-| its weight gradient | 12.3 (16.6), -26% | 14.0 (17.4), -20% |
-| its input gradient | 11.6 (14.7), -21% | 13.7 (15.9), -14% |
-| `Linear` forward, 256 x 3136 to 128 | 32.6 (28.0), +16% | 39.5 (34.1), +16% |
-| its weight gradient | 22.8 (38.2), -40% | 23.9 (39.4), -39% |
-| its input gradient | 24.6 (37.4), -34% | 26.2 (38.3), -32% |
-| `Linear` forward, 256 x 4096 to 4096 | 550 (508), +8.3% | 551 (507), +8.7% |
-| its weight gradient | 519 (519), +0.0% | 526 (519), +1.3% |
-| 16 x 144 times 144 x 50176 | 60.3 (79.9), -25% | 98.8 (105.3), -6.2% |
-| 64 x 65536 times 65536 x 64 | 103.6 (100.6), +3.0% | 122.4 (122.1), +0.2% |
+| 1024 x 1024 x 1024 | 147.6 (144.4), +2.2% | 146.9 (143.2), +2.6% |
+| 4096 x 4096 x 4096 | 7722 (7628), +1.2% | 7721 (7625), +1.3% |
+| 4096 x 4096 x 4096, A transposed | 7739 (7619), +1.6% | 7745 (7617), +1.7% |
+| 4096 x 4096 x 4096, B transposed | 7634 (7591), +0.6% | 7633 (7588), +0.6% |
+| `Linear` forward, 64 x 784 to 128 | 16.3 (16.6), -1.8% | 12.2 (15.4), -21% |
+| its weight gradient | 9.4 (10.2), -7.8% | 9.1 (9.7), -6.2% |
+| its input gradient | 9.5 (10.1), -5.9% | 8.8 (9.3), -5.4% |
+| `Linear` forward, 256 x 784 to 128 | 17.3 (20.3), -15% | 14.7 (21.1), -30% |
+| its weight gradient | 12.9 (21.5), -40% | 12.5 (20.7), -40% |
+| its input gradient | 13.1 (17.4), -25% | 12.0 (16.9), -29% |
+| `Linear` forward, 256 x 128 to 10 | 8.5 (16.1), -47% | 8.4 (15.9), -47% |
+| its weight gradient (widened) | 31.8 (14.3), +122% | 30.8 (14.9), +107% |
+| its input gradient (widened) | 24.8 (17.1), +45% | 24.5 (17.0), +44% |
+| `Linear` forward, 64 x 128 to 10 | 8.3 (16.2), -49% | 8.1 (16.0), -49% |
+| its weight gradient (widened) | 25.9 (8.7), +198% | 23.7 (8.7), +172% |
+| its input gradient (widened) | 24.4 (18.4), +33% | 22.4 (18.6), +20% |
+| `Linear` forward, 64 x 3136 to 128 | 23.6 (25.4), -7.1% | 18.1 (21.8), -17% |
+| its weight gradient | 14.0 (17.4), -20% | 12.3 (16.6), -26% |
+| its input gradient | 13.7 (15.9), -14% | 11.6 (14.7), -21% |
+| `Linear` forward, 256 x 3136 to 128 | 33.9 (32.9), +3.0% | 30.4 (28.3), +7.4% |
+| its weight gradient | 23.9 (39.4), -39% | 22.8 (38.2), -40% |
+| its input gradient | 26.2 (38.3), -32% | 24.6 (37.4), -34% |
+| `Linear` forward, 256 x 4096 to 4096 | 551 (507), +8.7% | 550 (508), +8.3% |
+| its weight gradient | 526 (519), +1.3% | 519 (519), +0.0% |
+| 16 x 144 times 144 x 50176 | 98.8 (105.3), -6.2% | 60.3 (79.9), -25% |
+| 64 x 65536 times 65536 x 64 | 120.6 (122.9), -1.9% | 65.1 (97.7), -33% |
 
-Seven take more than 5% longer than cuBLAS. Four are the widened gradients of the 10-output
+Six take more than 5% longer than cuBLAS. Four are the widened gradients of the 10-output
 layers, whose three casts alone take about 15,000 cycles; a kernel that copies unaligned 16-bit
 tiles through registers into the tensor cores would remove them, and is not written. The others
-are the forward passes of 256 x 3136 to 128 (as in TF32, cuBLAS splits K with 6 stages) and
-256 x 4096 to 4096, where the best tile of the sweep, 32 x 64, was 1.5% faster than the 64 x 64
-one chosen. On 1024 x 1024 x 1024 Ember issues 3.6 million instructions against cuBLAS's 3.2
+are the forward passes of 256 x 3136 to 128, warm only, and of 256 x 4096 to 4096, where the
+best tile of the sweep, 32 x 64, was 1.5% faster than the 64 x 64 one chosen. The first was 16%
+slower cold and warm on 32 x 64 tiles with K in 2 chunks; it now runs on 64 x 32 tiles with 4,
+the fastest of the sweep cold and within 2% of it warm. The warm times of 64 x 65536 times
+65536 x 64 varied from 65,000 to 105,000 cycles between runs, and cuBLAS's from 98,000 to
+128,000. On 1024 x 1024 x 1024 Ember issues 3.6 million instructions against cuBLAS's 3.2
 million, with the same number of `ldmatrix` and `mma`.
 
 ## Convolution
@@ -578,8 +609,13 @@ some. The CNN at batch 256 gains 7%, and takes 7% longer than PyTorch's bfloat16
 runs its convolutions in bfloat16, while Ember widens them and spends about 700,000 cycles a
 step (16%) in about 40 casts. A profile of that step also showed the bias gradient of the
 convolutions, `channel_sums`, at 475,000 cycles: it added in Float64, which a consumer GPU runs
-at 1/64 of the float32 rate. Each thread now adds in float32 and the block in Float64: 316,000
-cycles in float32 steps, and about half in bfloat16 ones, which read 2 bytes per element.
+at 1/64 of the float32 rate. Each thread now adds in float32 and the block in Float64: 315,000
+cycles in float32 steps, and 260,000 in bfloat16 ones, which read 2 bytes per element. A thread
+adds a chunk's images times a 256th of the plane, thousands of elements when there are many
+channels, so it keeps the rounding error of every add in a second float32 sum (TwoSum) and
+adds that at the end: the result is the Float64 sum rounded once. Without it the sums of
+1024 x 256 x 28 x 28 equal elements were off by 3e-5, 530 units in the last place, and with
+it the kernel takes 0.2 to 2.6% more cycles.
 
 With the same start, 3 steps of the test network in bfloat16 give losses within 2% of float32,
 and SGD weights within 0.02; captured and eager bfloat16 steps agree to 1e-6

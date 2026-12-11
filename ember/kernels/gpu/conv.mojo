@@ -1564,21 +1564,22 @@ struct Planes[vector: Bool, has_bias: Bool](Output):
     @staticmethod
     @always_inline
     def store[
-        dtype: DType, width: Int, accumulate: Bool
+        dtype: DType, vdtype: DType, width: Int, accumulate: Bool
     ](
         c: GpuPointer[dtype],
         g: Geometry,
         batch: Int,
         m: Int,
         n: Int,
-        v: SIMD[dtype, width],
+        v: SIMD[vdtype, width],
         rows: Int,
         cols: Int,
     ):
         """See `Output.store`.
 
         Parameters:
-            dtype: The element type.
+            dtype: The element type of C and of the bias.
+            vdtype: The element type of the values.
             width: How many consecutive elements.
             accumulate: Whether to add to C instead of overwriting it.
 
@@ -1596,9 +1597,11 @@ struct Planes[vector: Bool, has_bias: Bool](Output):
         var channels = Int(g[1])
         var value = v
         comptime if Self.has_bias:
-            value += GpuPointer[dtype](
-                unsafe_from_address=Int(g[2])
-            ).unsafe_load(m)
+            value += (
+                GpuPointer[dtype](unsafe_from_address=Int(g[2]))
+                .unsafe_load(m)
+                .cast[vdtype]()
+            )
         var img = n // plane
         var q = n - img * plane
         comptime if Self.vector:
@@ -1606,16 +1609,23 @@ struct Planes[vector: Bool, has_bias: Bool](Output):
                 var at = (img * channels + m) * plane + q
                 comptime align = width * size_of[dtype]()
                 comptime if accumulate:
-                    value += c.unsafe_load[width=width, alignment=align](at)
-                c.unsafe_store[alignment=align](at, value)
+                    value += c.unsafe_load[width=width, alignment=align](
+                        at
+                    ).cast[vdtype]()
+                c.unsafe_store[alignment=align](at, value.cast[dtype]())
                 return
         comptime for i in range(width):
             if n + i < cols:
                 var at = (img * channels + m) * plane + q
                 comptime if accumulate:
-                    c.unsafe_store(at, c.unsafe_load(at) + value[i])
+                    c.unsafe_store(
+                        at,
+                        (c.unsafe_load(at).cast[vdtype]() + value[i]).cast[
+                            dtype
+                        ](),
+                    )
                 else:
-                    c.unsafe_store(at, value[i])
+                    c.unsafe_store(at, value[i].cast[dtype]())
             q += 1
             if q == plane:
                 q = 0

@@ -724,7 +724,7 @@ def _gemm_mma_kernel[
             if r < M:
                 comptime for ni in range(NI):
                     ref v = acc[mi * NI + ni]
-                    C.store[dtype, 2, accumulate](
+                    C.store[dtype, dtype, 2, accumulate](
                         c,
                         gc,
                         z,
@@ -1129,15 +1129,13 @@ def _gemm_mma16_kernel[
             if r < M:
                 comptime for ni in range(NI):
                     ref v = acc[mi * NI + ni]
-                    C.store[cdtype, 2, accumulate](
+                    C.store[cdtype, DType.float32, 2, accumulate](
                         c,
                         gc,
                         z,
                         r,
                         col0 + wn0 + 8 * ni + 2 * q,
-                        SIMD[DType.float32, 2](v[2 * h], v[2 * h + 1]).cast[
-                            cdtype
-                        ](),
+                        SIMD[DType.float32, 2](v[2 * h], v[2 * h + 1]),
                         M,
                         N,
                     )
@@ -1355,6 +1353,14 @@ def _pow2_floor(x: Int) -> Int:
     return p
 
 
+def _pow2_nearest(num: Int, den: Int) -> Int:
+    """The power of 2 nearest to num / den in ratio, at least 1."""
+    var p = _pow2_floor(max(1, num // den))
+    if num * num >= 2 * p * p * den * den:
+        p *= 2
+    return p
+
+
 def choose_mma[
     dtype: DType,
     //,
@@ -1382,9 +1388,9 @@ def choose_mma[
     shapes (the 24 of `_choose_async` and the 4096 squares with A or B
     transposed), measured in cycles with the kernel that adds the partial
     products; the picks are 0.4% slower than the best of the sweep on
-    average. A second sweep, in bfloat16 (7 tiles, 1 to 32 splits, the 20
-    shapes whose sizes are multiples of 8), set the rules for 16-bit types.
-    In order:
+    average. 16-bit types skip rule 1 and follow rule 2 (a second sweep,
+    of 7 tiles and 1 to 32 splits over the 20 of those shapes whose sizes
+    are multiples of 8), then their own rules, below. In order:
 
     Tiles taller than the product are skipped: 128 x 128 needs more than 64
     rows, 64-row tiles more than 32.
@@ -1399,11 +1405,32 @@ def choose_mma[
        product (the partial sums take a second kernel).
     4. 64 x 64 tiles with K split in powers of 2 (at most 32), if chunks of
        at least 192 make the blocks fill the GPU: about 1.8 blocks per
-       multiprocessor in all, 0.9 for 16-bit types, whose chunks take half
-       the time, so the partial sums weigh more.
+       multiprocessor in all.
     5. Otherwise 32 x 32 tiles, K split for about 0.9 blocks per
        multiprocessor with chunks of at least 64; 32 x 64 tiles if the
        chunks would be longer than 1024 (long K, few rows).
+
+    16-bit types replace rules 3 to 5: a tile of the same bytes is twice
+    as deep, so a product takes half as long and the kernel that adds the
+    partial sums weighs twice as much. From a sweep of the four tiles
+    above and 1 to 32 splits over 49 shapes that no tile fills (K from 320
+    to 65536, 1 to 91 blocks of 32 x 32), cold and warm; the picks are
+    1.1% (cold) and 1.6% (warm) slower than the best of the sweep on
+    average, leaving out 64 x 64 x 65536 warm, where 16 splits took twice
+    as long as 32:
+
+    3. 32 x 32 tiles without a split, if K is below 768 plus 48 per block
+       of 32 x 32 (on 36 multiprocessors; at most 64 blocks count): the
+       fewer multiprocessors a product leaves idle, the longer K must be
+       for a split to pay.
+    4. Else, from 16 blocks of 32 x 32 on (0.44 per multiprocessor),
+       64 x 32 tiles if they cover at most 4/3 of the rows: K split for
+       about 2.2 blocks per multiprocessor.
+    5. Else 32 x 32 tiles, K split for about 1.8 blocks per
+       multiprocessor.
+
+    The splits of rules 4 and 5 are the power of 2 nearest to that
+    target, at most 32, with chunks of at least 256.
 
     Parameters:
         dtype: The element type: float32 (in TF32) or a 16-bit type.
@@ -1437,8 +1464,6 @@ def choose_mma[
             ctx, c, a, b, ga, gb, gc, m, n, k, batches, splits
         )
 
-    # 16-bit tiles go twice as deep per stage: 128 x 128 never won, and
-    # split chunks finish sooner, so fewer splits pay for their sums.
     comptime half = size_of[dtype]() == 2
     comptime if not half:
         if m > 64 and _mma_blocks(MMA_LARGE, m, n, batches) >= sms and k >= 512:
@@ -1454,12 +1479,29 @@ def choose_mma[
     if m > 32 and _mma_blocks(MMA_64x32, m, n, batches) >= fill:
         run[MMA_64x32](1)
         return
+    comptime if half:
+        var b32 = _mma_blocks(MMA_32, m, n, batches)
+        if k * sms < 768 * sms + 1728 * min(b32, 16 * sms // 9):
+            run[MMA_32](1)
+            return
+        var most = min(_pow2_floor(k // 256), 32)
+        if 9 * b32 >= 4 * sms and m > 32 and 192 * ceildiv(m, 64) <= 4 * m:
+            run[MMA_64x32](
+                min(
+                    most,
+                    _pow2_nearest(
+                        20 * sms, 9 * _mma_blocks(MMA_64x32, m, n, batches)
+                    ),
+                )
+            )
+        else:
+            run[MMA_32](min(most, _pow2_nearest(16 * sms, 9 * b32)))
+        return
     if k < 256:
         run[MMA_32](1)
         return
     var b64 = _mma_blocks(MMA_64, m, n, batches)
-    comptime per_sm = 8 if half else 16
-    var s64 = _pow2_floor(max(1, min(per_sm * sms // 9 // b64, k // 192, 32)))
+    var s64 = _pow2_floor(max(1, min(16 * sms // 9 // b64, k // 192, 32)))
     if m > 32 and s64 >= 2 and b64 * s64 >= sms:
         run[MMA_64](s64)
         return

@@ -319,25 +319,39 @@ def _channel_partials_kernel[
     per_chunk: Int64,
 ):
     """Block (channel, chunk): the sum of the channel over the images of
-    the chunk. Each thread adds its elements in float32 (Float64 for
-    Float64 data), a few hundred at most; the block adds the threads in
-    Float64. Float64 throughout ran at the Float64 rate of a consumer GPU,
-    1/64 of float32: 237k cycles for 256 x 32 x 28 x 28, 3x the time to
-    read it."""
+    the chunk. The block adds its threads' sums in Float64.
+
+    A thread adds its elements in float32 (Float64 for Float64 data), and
+    keeps the rounding error of every add in a second float32 sum
+    (Knuth's TwoSum), which it adds at the end: a thread adds a chunk's
+    images times plane / 256 elements, thousands with many channels, and
+    a plain float32 sum of 4,096 equal elements was off by 3e-5. Float64
+    throughout ran at the Float64 rate of a consumer GPU, 1/64 of
+    float32: 237k cycles for 256 x 32 x 28 x 28, 3x the time to read
+    it."""
     comptime AT = DType.float64 if dtype == DType.float64 else DType.float32
     var c = Int(block_idx.x)
     var chunk = Int(block_idx.y)
     var first = chunk * Int(per_chunk)
     var last = min(Int(batch), first + Int(per_chunk))
     var acc = Scalar[AT](0)
+    var lost = Scalar[AT](0)
     for img in range(first, last):
         var base = (img * Int(channels) + c) * Int(plane)
         var q = Int(thread_idx.x)
         while q < Int(plane):
-            acc += src.unsafe_load(base + q).cast[AT]()
+            var x = src.unsafe_load(base + q).cast[AT]()
+            comptime if AT == DType.float64:
+                acc += x
+            else:
+                # acc + x = t + e exactly, for any sizes of acc and x.
+                var t = acc + x
+                var part = t - acc
+                lost += (acc - (t - part)) + (x - part)
+                acc = t
             q += _BLOCK
     var total = block.sum[block_size=_BLOCK, broadcast=False](
-        acc.cast[DType.float64]()
+        acc.cast[DType.float64]() + lost.cast[DType.float64]()
     )
     if thread_idx.x == 0:
         partials.unsafe_store(chunk * Int(channels) + c, total)
@@ -376,8 +390,9 @@ def channel_sums[
     bias gradient of a convolution.
 
     Blocks add a channel over a chunk of images, each thread in float32
-    and the threads in Float64, and one thread per channel adds the chunks
-    in order: no atomics.
+    with the rounding errors of its adds kept, and the threads in Float64;
+    one thread per channel adds the chunks in order: no atomics. The sum
+    is the Float64 sum rounded to `dtype`.
 
     Parameters:
         dtype: The element type.

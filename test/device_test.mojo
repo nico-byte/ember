@@ -4,6 +4,7 @@ from ember import Device, Tensor, gpu_count, matmul, relu, relu_
 from ember.ops import (
     conv2d,
     get_float32_matmul_precision,
+    matmul_into,
     matmul_nt,
     matmul_tn,
     matmul_tn_into,
@@ -25,6 +26,7 @@ from ember.ops.conv import (
 from test.utils.test_results import TensorTestResults
 
 comptime F32 = DType.float32
+comptime BF16 = DType.bfloat16
 
 
 def _counting(shape: List[Int]) -> Tensor[F32]:
@@ -227,6 +229,166 @@ def check_gpu_reductions(mut results: TensorTestResults) raises:
             0,
             String("sum_rows ", s[0], "x", s[1]),
             atol=1e-5,
+        )
+
+
+def _channel_sums_error(t: Tensor[F32]) raises -> Float64:
+    """The largest relative error of the GPU's channel sums of `t` against
+    sums in Float64."""
+    var batch = t.layout.shape[0]
+    var channels = t.layout.shape[1]
+    var plane = t.layout.shape[2] * t.layout.shape[3]
+    var sums = channel_sums(t.gpu()).cpu()
+    var worst = 0.0
+    for c in range(channels):
+        var exact = 0.0
+        for b in range(batch):
+            for q in range(plane):
+                exact += Float64(t.load((b * channels + c) * plane + q))
+        worst = max(worst, abs(Float64(sums.load(c)) - exact) / abs(exact))
+    return worst
+
+
+def check_gpu_channel_sums(mut results: TensorTestResults) raises:
+    if gpu_count() == 0:
+        print("\nSkipped: channel sums (no GPU)")
+        return
+    print("\nTest: channel sums on the GPU")
+    # The result is the Float64 sum rounded once: within half a unit in the
+    # last place, 6e-8 of the value. Equal elements round the same way at
+    # every add: a thread adds about 200 of them here, and a plain float32
+    # sum per thread was off by 1.5e-6.
+    var equal = Tensor[F32]([256, 32, 28, 28])
+    for i in range(equal.size):
+        equal.store(i, 0.1)
+    var worst = _channel_sums_error(equal)
+    results.assert_close(
+        Float64(Int(worst <= 6e-8)),
+        1,
+        String("channel_sums of equal elements (", worst, ")"),
+    )
+    # Several chunks of images per channel, and a plane that is no multiple
+    # of the block.
+    var r = Tensor[F32]([9, 50, 13, 13])
+    r.rand()
+    worst = _channel_sums_error(r)
+    results.assert_close(
+        Float64(Int(worst <= 6e-8)),
+        1,
+        String("channel_sums of random elements (", worst, ")"),
+    )
+
+
+def _signed(shape: List[Int], scale: Float32 = 1) raises -> Tensor[F32]:
+    """Random values in [-scale, scale) that bfloat16 holds exactly."""
+    var t = Tensor[F32](shape)
+    t.rand()
+    for i in range(t.size):
+        t.store(i, (t.load(i) * 2 - 1) * scale)
+    return t.cast[BF16]().cast[F32]()
+
+
+def _beyond_half_ulp(
+    got: Tensor[BF16], want: Tensor[F32], k: Int
+) raises -> Int:
+    """How many elements of `got` are further from `want` than rounding
+    it to bfloat16 once allows: half a unit in the last place, 2^-8 of the
+    value at most, plus the error of a float32 sum of k products."""
+    var g = got.cpu().cast[F32]()
+    if g.layout.shape != want.layout.shape:
+        return want.size + 1
+    var bad = 0
+    for i in range(want.size):
+        var w = Float64(want.load(i))
+        var bound = abs(w) / 256 * 1.05 + 1e-7 * Float64(k) + 1e-6
+        if not (abs(Float64(g.load(i)) - w) <= bound):
+            bad += 1
+    return bad
+
+
+def check_gpu_bfloat16(mut results: TensorTestResults) raises:
+    if gpu_count() == 0:
+        print("\nSkipped: bfloat16 matmul (no GPU)")
+        return
+    print("\nTest: bfloat16 matmul on the GPU")
+    # [m, n, k], one per branch of the tile choice for 16-bit types: 64 x 64
+    # and 32 x 64 tiles that fill the GPU, 32 x 32 tiles without a split
+    # and with 8 and 32 splits, 64 x 32 tiles with 4 splits; then sizes off
+    # the tiles, a K that ends in half a tile, rows of C that are not
+    # 16-byte aligned (element stores), and operand rows that are not
+    # (widened to float32).
+    var shapes: List[List[Int]] = [
+        [512, 512, 64],
+        [16, 4000, 8],
+        [64, 64, 64],
+        [64, 128, 3136],
+        [8, 8, 30000],
+        [256, 128, 3136],
+        [33, 72, 136],
+        [40, 48, 264],
+        [64, 10, 784],
+        [5, 7, 3],
+    ]
+    for s in shapes:
+        var m = s[0]
+        var n = s[1]
+        var k = s[2]
+        var a = _signed([m, k])
+        var b = _signed([k, n])
+        var bt = _signed([n, k])
+        var at = _signed([k, m])
+        var tag = String(m, " x ", n, " x ", k)
+        results.assert_close(
+            Float64(
+                _beyond_half_ulp(
+                    matmul(a.cast[BF16]().gpu(), b.cast[BF16]().gpu()),
+                    matmul(a, b),
+                    k,
+                )
+            ),
+            0,
+            "bfloat16 matmul " + tag,
+        )
+        results.assert_close(
+            Float64(
+                _beyond_half_ulp(
+                    matmul_nt(a.cast[BF16]().gpu(), bt.cast[BF16]().gpu()),
+                    matmul_nt(a, bt),
+                    k,
+                )
+            ),
+            0,
+            "bfloat16 matmul_nt " + tag,
+        )
+        results.assert_close(
+            Float64(
+                _beyond_half_ulp(
+                    matmul_tn(at.cast[BF16]().gpu(), b.cast[BF16]().gpu()),
+                    matmul_tn(at, b),
+                    k,
+                )
+            ),
+            0,
+            "bfloat16 matmul_tn " + tag,
+        )
+    # c += a @ b rounds once, C + the float32 sum: on the tensor cores
+    # without and with a split, and widened.
+    var added: List[List[Int]] = [[64, 64, 64], [64, 128, 3136], [64, 64, 68]]
+    for s in added:
+        var m = s[0]
+        var n = s[1]
+        var k = s[2]
+        var a = _signed([m, k])
+        var b = _signed([k, n])
+        var c0 = _signed([m, n], 30)
+        var c = c0.cast[BF16]().gpu()
+        matmul_into(
+            c, a.cast[BF16]().gpu(), b.cast[BF16]().gpu(), accumulate=True
+        )
+        results.assert_close(
+            Float64(_beyond_half_ulp(c, c0 + matmul(a, b), k)),
+            0,
+            String("bfloat16 matmul_into, added, ", m, " x ", n, " x ", k),
         )
 
 
@@ -593,7 +755,9 @@ def device_test() raises:
     check_gpu_matmul(results)
     check_precision_setting(results)
     check_gpu_tf32(results)
+    check_gpu_bfloat16(results)
     check_gpu_conv(results)
+    check_gpu_channel_sums(results)
     results.print_summary()
     if results.failed > 0:
         raise Error(String(results.failed) + " device checks failed")

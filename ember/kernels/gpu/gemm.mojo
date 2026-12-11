@@ -324,22 +324,27 @@ trait Output:
 
     @staticmethod
     def store[
-        dtype: DType, width: Int, accumulate: Bool
+        dtype: DType, vdtype: DType, width: Int, accumulate: Bool
     ](
         c: GpuPointer[dtype],
         g: Geometry,
         batch: Int,
         m: Int,
         n: Int,
-        v: SIMD[dtype, width],
+        v: SIMD[vdtype, width],
         rows: Int,
         cols: Int,
     ):
         """Write (or add) C[m, n .. n + width]; columns from `cols` on are
         skipped. `m` is below `rows`.
 
+        The values may be wider than C (float32 sums of a 16-bit product).
+        They are rounded to `dtype` once: an add is done in `vdtype`, C + v,
+        and its result rounded.
+
         Parameters:
-            dtype: The element type.
+            dtype: The element type of C.
+            vdtype: The element type of the values.
             width: How many consecutive elements.
             accumulate: Whether to add to C instead of overwriting it.
 
@@ -592,21 +597,22 @@ struct StridedOutput[vector: Bool](Output):
     @staticmethod
     @always_inline
     def store[
-        dtype: DType, width: Int, accumulate: Bool
+        dtype: DType, vdtype: DType, width: Int, accumulate: Bool
     ](
         c: GpuPointer[dtype],
         g: Geometry,
         batch: Int,
         m: Int,
         n: Int,
-        v: SIMD[dtype, width],
+        v: SIMD[vdtype, width],
         rows: Int,
         cols: Int,
     ):
         """See `Output.store`.
 
         Parameters:
-            dtype: The element type.
+            dtype: The element type of C.
+            vdtype: The element type of the values.
             width: How many consecutive elements.
             accumulate: Whether to add to C instead of overwriting it.
 
@@ -626,17 +632,28 @@ struct StridedOutput[vector: Bool](Output):
             if n + width <= cols:
                 comptime if accumulate:
                     c.unsafe_store[alignment=align](
-                        at, c.unsafe_load[width=width, alignment=align](at) + v
+                        at,
+                        (
+                            c.unsafe_load[width=width, alignment=align](
+                                at
+                            ).cast[vdtype]()
+                            + v
+                        ).cast[dtype](),
                     )
                 else:
-                    c.unsafe_store[alignment=align](at, v)
+                    c.unsafe_store[alignment=align](at, v.cast[dtype]())
                 return
         comptime for i in range(width):
             if n + i < cols:
                 comptime if accumulate:
-                    c.unsafe_store(at + i, c.unsafe_load(at + i) + v[i])
+                    c.unsafe_store(
+                        at + i,
+                        (c.unsafe_load(at + i).cast[vdtype]() + v[i]).cast[
+                            dtype
+                        ](),
+                    )
                 else:
-                    c.unsafe_store(at + i, v[i])
+                    c.unsafe_store(at + i, v[i].cast[dtype]())
 
 
 @fieldwise_init
@@ -1075,13 +1092,13 @@ def _gemm_kernel[
         if r < M:
             comptime for h in range(TN // 4):
                 var col = col0 + h * 4 * TX + tx * 4
-                C.store[cdtype, 4, accumulate](
+                C.store[cdtype, AT, 4, accumulate](
                     c,
                     gc,
                     z,
                     r,
                     col,
-                    acc.slice[4, offset=i * TN + h * 4]().cast[cdtype](),
+                    acc.slice[4, offset=i * TN + h * 4](),
                     M,
                     N,
                 )
@@ -1598,7 +1615,7 @@ def _gemm_async_kernel[
         if r < M:
             comptime for h in range(TN // 4):
                 var col = col0 + h * 4 * TX + tx * 4
-                C.store[dtype, 4, accumulate](
+                C.store[dtype, dtype, 4, accumulate](
                     c,
                     gc,
                     z,
@@ -1651,8 +1668,8 @@ def _add_partials_kernel[
         s[0] += p.unsafe_load(j * size)
         j += 1
     var total = (s[0] + s[1]) + (s[2] + s[3])
-    C.store[dtype, 1, accumulate](
-        c, gc, batch, at // N, at % N, SIMD[dtype, 1](total.cast[dtype]()), M, N
+    C.store[dtype, pdtype, 1, accumulate](
+        c, gc, batch, at // N, at % N, SIMD[pdtype, 1](total), M, N
     )
 
 
