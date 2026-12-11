@@ -85,8 +85,10 @@ of the roadmap) removes the cost of every launch, the lookup included.
 
 The elementwise kernels apply the same SIMD formulas as the CPU loops (`add`, `relu`,
 `sigmoid`, ...), so both devices compute each element the same way. The GPU results differ from
-the CPU only where the GPU's math functions round differently: at most 2.4e-6 relative, for
-`tanh`.
+the CPU only where the GPU's math functions round differently: at most 12 ulp (8.4e-7
+relative), for `sigmoid` in float32, whose `exp` is 12 ulp from the exact value on the GPU and
+1 on the CPU. `tanh` is Ember's own formula ([below](#tanh)) and returns the same bits on both
+devices in float32 and float64.
 
 Each thread handles 4 consecutive elements, 16 bytes of float32, in blocks of 256 threads; the
 last thread of an odd-sized tensor handles the rest one by one.
@@ -96,6 +98,59 @@ new GPU buffers are, it launches the kernel version compiled with that alignment
 thread reads each input with one 16-byte load (`ld.global.v2.b64` in the PTX). Without that
 guarantee the compiler must assume 4-byte alignment and splits each vector into four 4-byte
 loads. Views that start elsewhere, such as a slice from the second element, use that version.
+
+### tanh
+
+`tanh` does not call the standard library's. Against a 120-bit reference (200,000 values from
+-9.5 to 9.5 and magnitudes down to 1e-6, and every float32 from 7.5 to 9.5), the library's
+was:
+
+| Library `tanh` | Largest error | Also |
+| -------------- | ------------: | ---- |
+| CPU, float32 | 5.5 ulp | Results up to 1.0000002 between 8 and 9; a NaN returns 1. |
+| CPU, bfloat16 | 4 ulp | Results beyond 1; a NaN and 20 return 0.996; 3 ns per element. |
+| CPU, float64 | 2.5 ulp | A NaN returns 1. |
+| GPU, float32 | 128 ulp | 1.1e-5 relative. |
+| GPU, bfloat16 | 1 ulp | |
+| GPU, float64 | 1.2e9 ulp | Float32 accuracy: 1e-7 relative, and 0.99999998 at 20. |
+
+A NaN that returns 1 hides a diverged step: the activations after it look saturated.
+
+The formulas in `ember/kernels/cpu/activation.mojo`, on both devices:
+
+- **float32:** the quotient of two polynomials in x² that Eigen uses (degree 13 over degree 6),
+  with the same leading coefficient above and below, so that a tiny x returns itself. The
+  quotient first rounds to 1 at 7.932197 and exceeds 1 further out, so x is held at that value
+  with two selects (a minimum would replace a NaN): larger inputs return exactly 1 or -1.
+  4.8 ulp at most.
+- **bfloat16 and float16:** in float32, 0.5 ulp. On the CPU with the formula above; on the GPU
+  with the library's float32 `tanh`, whose 128 ulp are 0.002 ulp of bfloat16.
+- **float64:** -m / (m + 2) with m = expm1(-2 |x|), which loses nothing near 0. With
+  -2 |x| = k ln 2 + r, m = 2^k (exp(r) - 1) + (2^k - 1), and exp(r) - 1 is r times a polynomial
+  of degree 12. 2.6 ulp at most.
+
+PyTorch's is closer in float32: 0.5 ulp on the CPU and 1.8 on the GPU (1.4 in float64).
+
+The time of one call in µs (best of 300 rounds of 10), before and after:
+
+| | Elements | Before | After | PyTorch |
+| --- | ---: | ---: | ---: | ---: |
+| CPU, float32 | 65,536 | 5.3 | 5.3 | |
+| CPU, float32 | 1,000,000 | 24.5 | 24.6 | 236 |
+| CPU, bfloat16 | 65,536 | 195 | 6.2 | |
+| CPU, bfloat16 | 1,000,000 | 777 | 27 | 165 |
+| CPU, float64 | 65,536 | 79 | 29 | |
+| CPU, float64 | 1,000,000 | 313 | 119 | |
+| GPU, float32 | 4,000,000 | 19.5 | 19.1 | 84 |
+| GPU, float32 | 16,000,000 | 350 | 350 | 350 |
+| GPU, bfloat16 | 4,000,000 | 12.5 | 12.1 | 11.7 |
+| GPU, float64 | 65,536 | 14.6 | 19.0 | 14.0 |
+| GPU, float64 | 4,000,000 | 480 | 758 | 452 |
+| GPU, float64 | 16,000,000 | 1,886 | 2,995 | 1,991 |
+
+Float64 on the GPU takes 1.5 times PyTorch's time; before, it was as fast and wrong from the
+8th digit on. `sigmoid` still calls the library's `exp`, which in float64 is up to 43,000 ulp
+(4.8e-12 relative) from the exact value on both devices.
 
 ## Sum
 
@@ -763,3 +818,7 @@ to move the 4096 product by up to 7%.
 | bfloat16 tiles with 6 stages, swizzled to fit two blocks per multiprocessor as cuBLAS's | 154,800 cycles on 1024 x 1024 x 1024 against 147,100 with 4 stages, and slower on the other shapes of the sweep. |
 | Separate copy code for whole bfloat16 tiles (no bounds checks) and the last partial tile | 0.8 million fewer instructions on 1024 x 1024 x 1024, but 115 registers instead of 96 and 1% more cycles. |
 | bfloat16 products on unaligned rows in the register-staged SIMT kernel, with K split as for float32 | One or two blocks for the 10-output layers of the MNIST models: 2 to 7 times cuBLAS's time. Widening to float32 TF32 brings the forward passes to half of cuBLAS's time. |
+| `tanh` as -m / (m + 2) with the library's `expm1` | 2.5 ulp in both types, but 5 times slower in float32 on the CPU (2.2 against 0.40 µs for 4,096 elements) and 1,549 µs for 4 million float64 on the GPU, where the library's `expm1` alone takes 1,436. Ember's own `expm1` takes 758. |
+| Float64 `tanh` from `exp(-2 \|x\|)`, with a quotient of polynomials below 0.5 | The library's float64 `exp` is up to 43,000 ulp off, the result 3,900. With an exact `exp` of Ember's own it was 2.7 ulp but slower than the `expm1` form (970 against 762 µs for 4 million on the GPU). |
+| Float32 `tanh` returning 1 through a select on \|x\| ≥ 7.905, or x held at 9 and the result at 1 | 5% and 11% slower on the CPU for 65,536 elements. Holding x where the quotient first rounds to 1 costs nothing. A separate branch for tiny x cost 5%; one shared leading coefficient gives the same result. |
+| bfloat16 `tanh` on the GPU with the float32 formula | 14.4 µs for 4 million elements against 12.0 with the library's float32 `tanh`, with the same 0.5 ulp. |

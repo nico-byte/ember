@@ -1,3 +1,4 @@
+import std.math as math
 from std.math import isinf, isnan
 
 from ember import Device, Tensor, gpu_count, matmul, relu, relu_
@@ -26,6 +27,7 @@ from ember.ops.conv import (
 from test.utils.test_results import TensorTestResults
 
 comptime F32 = DType.float32
+comptime F64 = DType.float64
 comptime BF16 = DType.bfloat16
 
 
@@ -170,9 +172,7 @@ def check_gpu_elementwise(mut results: TensorTestResults) raises:
             "sigmoid" + tag,
             atol=1e-5,
         )
-        results.assert_close(
-            _max_relative(tanh(a), tanh(ga)), 0, "tanh" + tag, atol=1e-5
-        )
+        results.assert_close(_max_relative(tanh(a), tanh(ga)), 0, "tanh" + tag)
         results.assert_close(
             _max_relative(
                 relu_backward(relu(a), b), relu_backward(relu(ga), gb)
@@ -203,6 +203,121 @@ def check_gpu_elementwise(mut results: TensorTestResults) raises:
         0,
         "misaligned view",
     )
+
+
+def _tanh_inputs[dtype: DType]() -> Tensor[dtype]:
+    """-10 to 10 in steps of 0.0005, 7.9 to 9.1 in steps of 0.0003 (where
+    the float32 formula reaches 1) and magnitudes from 1e-6 to 12 with both
+    signs."""
+    var x = Tensor[dtype]([40001 + 4001 + 2000])
+    for i in range(40001):
+        x.store(i, Scalar[dtype](-10.0 + 0.0005 * Float64(i)))
+    for i in range(4001):
+        x.store(40001 + i, Scalar[dtype](7.9 + 0.0003 * Float64(i)))
+    for i in range(2000):
+        var m = math.exp(math.log(1e-6) + math.log(12e6) * Float64(i) / 1999.0)
+        x.store(44002 + i, Scalar[dtype](m if i % 2 == 0 else -m))
+    return x^
+
+
+def _ulps[dtype: DType](got: Float64, want: Float64) -> Float64:
+    """|got - want| in units in the last place of `dtype` at `want`."""
+    comptime bits = 8 if dtype == BF16 else (24 if dtype == F32 else 53)
+    if want == 0:
+        return 0.0 if got == 0 else 1e300
+    var exponent = math.floor(math.log2(abs(want)))
+    return abs(got - want) / math.exp2(exponent - Float64(bits - 1))
+
+
+def _tanh_error[dtype: DType](x: Tensor[dtype], y: Tensor[dtype]) -> Float64:
+    """The largest distance of y from tanh(x) in units in the last place,
+    against the standard library's float64 tanh on the CPU (2.5 ulp of
+    float64 from the exact value); 1e300 if an element is not a number or
+    beyond 1."""
+    var worst = 0.0
+    for i in range(x.size):
+        var got = Float64(y.load(i))
+        if isnan(got) or abs(got) > 1:
+            return 1e300
+        worst = max(worst, _ulps[dtype](got, math.tanh(Float64(x.load(i)))))
+    return worst
+
+
+def _check_tanh[
+    dtype: DType
+](mut results: TensorTestResults, name: String, bound: Float64) raises:
+    var x = _tanh_inputs[dtype]()
+    var values: List[Float64] = [
+        math.nan[F64](),
+        100.0,
+        -100.0,
+        math.inf[F64](),
+        -math.inf[F64](),
+        1e-30,
+        -1e-30,
+    ]
+    var special = Tensor[dtype]([7])
+    for i in range(7):
+        special.store(i, Scalar[dtype](values[i]))
+    var devices: List[Device] = [Device.cpu()]
+    if gpu_count() > 0:
+        devices.append(Device.gpu())
+    for device in devices:
+        var tag = String(
+            name, " tanh on the ", "CPU" if device.is_cpu() else "GPU"
+        )
+        var worst = _tanh_error(x, tanh(x.to(device)).cpu())
+        results.assert_close(
+            Float64(Int(worst <= bound)),
+            1,
+            String(tag, ": ", worst, " ulp, at most ", bound),
+        )
+        var s = tanh(special.to(device)).cpu()
+        results.assert_close(
+            Float64(Int(isnan(s.load(0)))), 1, tag + ": a NaN stays one"
+        )
+        var ones = True
+        for i in range(1, 5):
+            ones = ones and Float64(s.load(i)) == (1.0 if i % 2 == 1 else -1.0)
+        results.assert_close(
+            Float64(Int(ones)), 1, tag + ": 1 and -1 at 100 and infinity"
+        )
+        results.assert_close(
+            Float64(
+                Int(
+                    s.load(5) == special.load(5)
+                    and s.load(6) == special.load(6)
+                )
+            ),
+            1,
+            tag + ": x itself near 0",
+        )
+    if gpu_count() > 0:
+        # Both devices run the same formula (not for 16 bits, see
+        # `activation.tanh`).
+        var cpu = tanh(x)
+        var gpu = tanh(x.to(Device.gpu())).cpu()
+        var apart = 0.0
+        for i in range(x.size):
+            apart = max(
+                apart,
+                _ulps[dtype](Float64(gpu.load(i)), Float64(cpu.load(i))),
+            )
+        results.assert_close(
+            Float64(Int(apart <= 1)),
+            1,
+            String(name, " tanh: the devices are ", apart, " ulp apart"),
+        )
+
+
+def check_tanh(mut results: TensorTestResults) raises:
+    print("\nTest: tanh accuracy")
+    # The standard library's tanh: 128 ulp in float32 and 1.2e9 in float64
+    # on the GPU; on the CPU a NaN returned 1 and results reached 1.0000002.
+    _check_tanh[F32](results, "float32", 5)
+    _check_tanh[BF16](results, "bfloat16", 0.52)
+    # Against a reference that is itself 2.5 ulp off.
+    _check_tanh[F64](results, "float64", 8)
 
 
 def check_gpu_reductions(mut results: TensorTestResults) raises:
@@ -757,6 +872,7 @@ def device_test() raises:
     check_cpu_tensors(results)
     check_gpu_tensors(results)
     check_gpu_elementwise(results)
+    check_tanh(results)
     check_gpu_reductions(results)
     check_gpu_pooling(results)
     check_gpu_matmul(results)
