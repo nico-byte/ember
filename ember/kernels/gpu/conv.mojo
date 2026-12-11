@@ -2189,6 +2189,14 @@ def conv2d_weight_grad[
         )
 
 
+def _direct_warps[dtype: DType]() -> Int:
+    """Warps per block of `_weight_grad_direct_kernel`. A warp stages
+    32 * 33 + 102 channels + 288 channels elements in shared memory: with
+    8 warps and 3 channels that is 71 KB of 4-byte elements, but 142 KB of
+    8-byte ones, and a block has 99 KB. 8-byte elements get 4 warps."""
+    return 8 if size_of[get_accum_type[dtype]()]() <= 4 else 4
+
+
 def _weight_grad_small[
     dtype: DType, //, channels: Int, accumulate: Bool
 ](
@@ -2221,7 +2229,7 @@ def _weight_grad_small[
         g,
         Int64(per_block),
         grid_dim=(blocks, groups),
-        block_dim=256,
+        block_dim=_direct_warps[dtype]() * 32,
     )
     ctx.enqueue_function[_sum_parts_kernel[dtype, AT, accumulate]](
         dw,
@@ -2252,10 +2260,10 @@ def _weight_grad_direct_kernel[
     then each lane slides its window along the positions in registers, one
     new column per position. Read directly, each lane from its own
     channel's plane, the output gradient missed L1 and the kernel took 25
-    to 35% longer than the GEMM. The 8 warps' sums are added in shared
+    to 35% longer than the GEMM. The warps' sums are added in shared
     memory in a fixed order, so the result is the same at every run."""
     comptime J = channels * 9
-    comptime WARPS = 8
+    comptime WARPS = _direct_warps[dtype]()
     var warp = Int(thread_idx.x) // 32
     var lane = Int(thread_idx.x) % 32
     var o = Int(block_idx.y) * 32 + lane

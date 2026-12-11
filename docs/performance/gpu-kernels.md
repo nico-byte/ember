@@ -508,6 +508,15 @@ input values under them; each lane then slides its 3 x 3 window along the 32 pos
 block (one per multiprocessor) writes its sums, and a second kernel adds the blocks' sums, one
 warp per weight, in a fixed order.
 
+A warp's staging area is 1,056 elements of output gradient, 102 of input per channel and 288 of
+sums per channel, and a block has 8 warps: 11,568 elements with 1 channel, 17,808 with 3. In
+4-byte elements that is 46 to 71 KB of the 99 KB of shared memory a block may use. In float64
+it is 93, 118 and 142 KB for 1, 2 and 3 channels, and the assembler refuses a kernel that
+declares more than the limit. The channel count is known only when a program runs, so every
+program with a float64 convolution contained the three kernels and none compiled, even one
+that only ran on the CPU. Blocks of 8-byte elements have 4 warps (46 to 71 KB again), and
+`test/training_gpu_test.mojo` runs float64 convolutions on both devices: they agree to 1e-15.
+
 ## Training on the GPU
 
 A training step runs on the GPU when its layers are created there, e.g.

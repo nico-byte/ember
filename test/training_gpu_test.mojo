@@ -14,6 +14,7 @@ from ember.tensor import StepGraph, capture
 from test.utils.test_results import TensorTestResults
 
 comptime F32 = DType.float32
+comptime F64 = DType.float64
 comptime BF16 = DType.bfloat16
 
 
@@ -405,6 +406,74 @@ def check_training_steps(mut results: TensorTestResults) raises:
         )
 
 
+def _conv_grads64(device: Device, shape: List[Int]) raises -> List[Tensor[F64]]:
+    """The output and the gradients of a float64 convolution with a bias:
+    `shape` is [batch, channels, out channels, size, kernel, stride,
+    padding]."""
+
+    def values(shape: List[Int], seed: Int) raises -> Tensor[F64]:
+        return _rand(shape, seed).cast[F64]()
+
+    var tape = Tape[F64]()
+    var k = shape[4]
+    var x = tape.leaf(
+        values([shape[0], shape[1], shape[3], shape[3]], 31).to(device)
+    )
+    var w = tape.leaf(values([shape[2], shape[1], k, k], 32).to(device))
+    var b = tape.leaf(values([shape[2]], 33).to(device))
+    var y = ag.conv2d(tape, x, w, b, stride=shape[5], padding=shape[6])
+    var out = List[Tensor[F64]]()
+    out.append(tape[y].cpu())
+    tape.backward(ag.mean(tape, ag.mul(tape, y, y)))
+    out.append(tape.grad(w).cpu())
+    out.append(tape.grad(b).cpu())
+    out.append(tape.grad(x).cpu())
+    return out^
+
+
+def check_float64_conv(mut results: TensorTestResults) raises:
+    print("\nTest: float64 convolutions on the GPU")
+    # 1 to 3 channels with a 3 x 3 kernel run the direct weight-gradient
+    # kernel, which stages its rows in shared memory: with the 8 warps of
+    # the 4-byte types its 8-byte form needed 117 and 142 KB of a block's
+    # 99, and no program with a float64 convolution compiled.
+    var shapes: List[List[Int]] = [
+        [16, 1, 32, 28, 3, 1, 1],
+        [16, 2, 8, 12, 3, 1, 1],
+        [9, 3, 40, 17, 3, 1, 0],
+        [4, 8, 16, 14, 3, 1, 1],
+        [4, 16, 8, 9, 5, 2, 2],
+    ]
+    var parts = ["output", "weight gradient", "bias gradient", "input gradient"]
+    for s in shapes:
+        var cpu = _conv_grads64(Device.cpu(), s)
+        var gpu = _conv_grads64(Device.gpu(), s)
+        for i in range(4):
+            var worst = 0.0
+            var largest = 1e-300
+            for e in range(cpu[i].size):
+                var d = abs(cpu[i].load(e) - gpu[i].load(e))
+                if isnan(d) or gpu[i].size != cpu[i].size:
+                    worst = 1e300
+                    break
+                worst = max(worst, d)
+                largest = max(largest, abs(cpu[i].load(e)))
+            results.assert_close(
+                Float64(Int(worst <= 1e-12 * largest)),
+                1,
+                String(
+                    s[1],
+                    " channels, kernel ",
+                    s[4],
+                    ": ",
+                    parts[i],
+                    " (",
+                    worst / largest,
+                    ")",
+                ),
+            )
+
+
 def check_helpers(mut results: TensorTestResults) raises:
     print("\nTest: a NaN counts as a difference")
     var zero = Tensor[F32].zeros([4], Device.cpu())
@@ -462,6 +531,7 @@ def training_gpu_test() raises:
     check_tape_ops(results)
     check_training_steps(results)
     check_bf16_steps(results)
+    check_float64_conv(results)
     check_capture_errors(results)
     results.print_summary()
     if results.failed > 0:
