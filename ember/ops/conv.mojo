@@ -33,6 +33,7 @@ from ember.kernels.cpu.conv import (
     max_pool_backward,
 )
 from ember.kernels.cpu.gemm import gemm
+from ember.ops.precision import allow_tf32
 from ember.tensor._gpu import gpu_context
 import ember.kernels.gpu.conv as gpu_conv
 import ember.kernels.gpu.pool as gpu_pool
@@ -1043,6 +1044,7 @@ def _conv2d_gpu[
             weight._gpu_ptr(),
             b,
             _conv_shape(g, oc),
+            allow_tf32(),
         )
         return y^
 

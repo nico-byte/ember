@@ -231,8 +231,9 @@ kernel, `_gemm_kernel`, which stages the next tile in registers (the `STAGED_*` 
 
 ### Tensor cores (TF32)
 
-After `set_float32_matmul_precision("high")`, float32 products of `Strided` operands run on
-the tensor cores instead (`tensor_core.mojo`), as PyTorch's do with the same setting. The
+After `set_float32_matmul_precision("high")`, float32 products of `Strided` operands, and
+the forward pass of convolutions with at least 256 inputs per output, run on the tensor cores
+instead (`tensor_core.mojo`), as PyTorch's do with the same setting. The
 kernel keeps the pipeline above and replaces the inner product: each warp multiplies a part
 of the block's tile with `mma.sync.m16n8k8` instructions in TF32 (`mma` from
 `max.gpu.compute.mma`, compiled to `HMMA.1688.F32.TF32`). A lane holds 4 elements of A, 2 of
@@ -240,14 +241,16 @@ B and 4 of C per instruction, at positions the instruction fixes; the products a
 float32.
 
 **Rounding.** The instruction reads only the top 19 bits of each input, so it truncates. Like
-cuBLAS, Ember first rounds every fragment element to nearest, ties away from zero
-(`cvt.rna.tf32.f32`, one instruction per element): truncating makes every product a little
-smaller in magnitude, and sums of thousands of them drift. On 300 x 200 x 1000 the largest
-relative error fell from 7e-4 to 5e-5. Adding half a TF32 place to the bits and letting the
-instruction truncate rounds the same way with an integer add, and was free; but the GPU's own
-NaN (all mantissa bits set) then carries into the sign bit and reads as 0, so a NaN would
-vanish from the result. Guarding it took three integer instructions per element, 3 to 8%
-slower than the conversion.
+cuBLAS, Ember first rounds every fragment element to nearest: truncating makes every product a
+little smaller in magnitude, and sums of thousands of them drift. On 300 x 200 x 1000 the
+largest relative error fell from 7e-4 to 5e-5. From sm_90 on, `cvt.rn.tf32.f32` (ties to even)
+is one instruction, `F2FP.TF32`, the one cuBLAS's kernels use; before sm_90 PTX has only
+`cvt.rna` (ties away from zero). The first version used `cvt.rna` everywhere, and on sm_120
+`ptxas` expands it to a compare, an add, a mask and a select of the infinities: a 64 x 64 tile
+then issued 14.0 million instructions on 1024 x 1024 x 1024 against cuBLAS's 8.1 million, and
+took 348,000 cycles instead of 293,000. Adding half a TF32 place to the bits and letting the
+instruction truncate also rounds with one integer add, but the GPU's own NaN (all mantissa bits
+set) then carries into the sign bit and reads as 0, so a NaN would vanish from the result.
 
 **Shared memory.** A K-contiguous operand (A of `x @ W`, both operands of `x @ W.T`) is
 stored row-major in shared memory, rows `bk + 4` long, copied 16 bytes (4 k) at a time, and
@@ -282,38 +285,69 @@ include the kernel that adds the partials.
 
 | Product | Cold | Warm |
 | ------- | ---: | ---: |
-| 1024 x 1024 x 1024 | 298 (279), +6.7% | 297 (279), +6.5% |
-| 4096 x 4096 x 4096 | 16082 (15626), +2.9% | 16087 (15684), +2.6% |
-| 4096 x 4096 x 4096, A transposed | 16168 (15571), +3.8% | 16442 (15896), +3.4% |
-| 4096 x 4096 x 4096, B transposed | 15947 (15555), +2.5% | 16046 (15832), +1.3% |
-| `Linear` forward, 64 x 784 to 128 | 20.5 (22.5), -8.9% | 18.6 (20.9), -11% |
-| its weight gradient | 11.0 (10.9), +0.9% | 10.8 (11.1), -2.7% |
-| its input gradient | 12.0 (12.2), -1.6% | 11.8 (12.9), -8.5% |
-| `Linear` forward, 256 x 784 to 128 | 28.3 (27.4), +3.3% | 28.2 (28.4), -0.7% |
-| its weight gradient | 18.4 (17.6), +4.5% | 18.5 (18.2), +1.6% |
-| its input gradient | 17.4 (18.8), -7.4% | 17.4 (18.8), -7.4% |
-| `Linear` forward, 256 x 128 to 10 | 11.6 (16.2), -28% | 11.6 (16.2), -28% |
-| its weight gradient | 15.9 (15.7), +1.3% | 16.3 (15.7), +3.8% |
-| its input gradient | 8.3 (17.0), -51% | 8.6 (17.4), -51% |
-| `Linear` forward, 64 x 128 to 10 | 11.7 (15.7), -26% | 11.3 (15.9), -29% |
-| its weight gradient | 10.0 (15.3), -35% | 9.8 (15.2), -36% |
-| its input gradient | 8.5 (16.4), -48% | 8.3 (16.6), -50% |
-| `Linear` forward, 64 x 3136 to 128 | 36.1 (33.4), +8.1% | 35.0 (34.2), +2.3% |
-| its weight gradient | 20.7 (22.1), -6.3% | 22.0 (21.8), +0.9% |
-| its input gradient | 19.3 (21.4), -9.8% | 18.9 (21.7), -13% |
-| `Linear` forward, 256 x 3136 to 128 | 57.1 (50.6), +13% | 57.4 (51.5), +12% |
-| its weight gradient | 40.4 (47.0), -14% | 43.5 (47.3), -8.0% |
-| its input gradient | 49.4 (50.9), -2.9% | 50.8 (51.0), -0.4% |
-| `Linear` forward, 256 x 4096 to 4096 | 1111 (1064), +4.4% | 1112 (1059), +5.0% |
-| its weight gradient | 1153 (1152), +0.1% | 1151 (1150), +0.1% |
-| 16 x 144 times 144 x 50176 | 203 (206), -1.3% | 162 (214), -24% |
-| 64 x 65536 times 65536 x 64 | 237 (228), +4.2% | 240 (233), +3.2% |
+| 1024 x 1024 x 1024 | 292 (279), +4.8% | 291 (278), +4.6% |
+| 4096 x 4096 x 4096 | 15864 (15624), +1.5% | 15866 (15622), +1.6% |
+| 4096 x 4096 x 4096, A transposed | 15842 (15572), +1.7% | 15843 (15570), +1.8% |
+| 4096 x 4096 x 4096, B transposed | 15653 (15557), +0.6% | 15650 (15557), +0.6% |
+| `Linear` forward, 64 x 784 to 128 | 20.3 (21.6), -6.0% | 16.7 (22.2), -25% |
+| its weight gradient | 10.7 (10.9), -1.8% | 9.8 (9.9), -1.0% |
+| its input gradient | 11.9 (12.1), -1.7% | 10.3 (11.2), -8.0% |
+| `Linear` forward, 256 x 784 to 128 | 28.4 (27.6), +2.9% | 24.6 (23.2), +6.0% |
+| its weight gradient | 17.7 (18.1), -2.2% | 16.5 (17.0), -2.9% |
+| its input gradient | 16.9 (18.7), -9.6% | 15.8 (17.5), -9.7% |
+| `Linear` forward, 256 x 128 to 10 | 10.6 (16.5), -36% | 9.0 (15.5), -42% |
+| its weight gradient | 15.7 (15.4), +1.9% | 13.7 (14.6), -6.2% |
+| its input gradient | 8.2 (16.9), -52% | 7.0 (14.3), -51% |
+| `Linear` forward, 64 x 128 to 10 | 10.5 (15.7), -33% | 9.1 (14.9), -39% |
+| its weight gradient | 9.5 (15.1), -37% | 7.9 (13.8), -43% |
+| its input gradient | 8.3 (15.9), -48% | 7.0 (13.9), -50% |
+| `Linear` forward, 64 x 3136 to 128 | 35.3 (32.5), +8.6% | 29.5 (27.8), +6.1% |
+| its weight gradient | 20.2 (21.7), -6.9% | 18.1 (19.9), -9.0% |
+| its input gradient | 19.0 (21.3), -11% | 16.0 (18.2), -12% |
+| `Linear` forward, 256 x 3136 to 128 | 56.4 (49.2), +15% | 48.3 (42.7), +13% |
+| its weight gradient | 39.4 (47.0), -16% | 36.6 (45.1), -19% |
+| its input gradient | 42.7 (50.6), -16% | 41.7 (49.5), -16% |
+| `Linear` forward, 256 x 4096 to 4096 | 1090 (1057), +3.2% | 1090 (1056), +3.2% |
+| its weight gradient | 1116 (1153), -3.2% | 1117 (1151), -2.9% |
+| 16 x 144 times 144 x 50176 | 185 (209), -12% | 102 (178), -43% |
+| 64 x 65536 times 65536 x 64 | 229 (229), +0.0% | 158 (165), -3.8% |
 
-Three shapes take more than 5% longer than cuBLAS. The 1024 product: cuBLAS runs 6 stages of
-64 x 64 tiles swizzled instead of padded, and with padded rows Ember fits 4. The forward passes
-of 256 and 64 x 3136 to 128 split K into 8 or 4 chunks, and adding the partials takes a second
-kernel of about 8,000 cycles (adding them in the same kernel was slower, see below); no tile
-and split of the sweep reached cuBLAS on the 256-row one.
+Two shapes take more than 5% longer than cuBLAS, cold and warm: the forward passes of 256 and
+64 x 3136 to 128 (256 x 784 to 128 does too, warm only, by 6%). cuBLAS runs the same algorithm there (64 x 64 tiles, K split in 4, a
+separate kernel for the partials), but with 6 stages instead of 4: its main kernel takes
+41,000 cycles on the 256-row one against Ember's 46,000. Ember's 64 x 64 tile with 6 stages
+fits once per multiprocessor and was 4% faster on that shape, within the noise of the others;
+it is not used. On 1024 x 1024 x 1024, 64 blocks of 128 x 128 on 36 multiprocessors leave the
+tensor pipe busy 81% of the time against cuBLAS's 85%.
+
+**Convolutions.** With TF32 on, the forward pass of a convolution with at least 256 inputs per
+output (channels x kernel) runs on the tensor-core kernel: `Im2col`, which copies its own
+tiles, takes the padding of the k-major layout as a parameter. The other passes stay on the
+float32 kernels, which are faster for them: in the input and weight gradients both operands
+are gathered, and the copies bound the time; the tensor-core kernel took 1.2 to 2 times as
+long. With few channels, K is too short for the 16-deep tiles. Thousands of cycles, PyTorch
+(cuDNN with `torch.backends.cudnn.allow_tf32`) in brackets:
+
+| Convolution (3 x 3, padding 1) | Pass | Cold | Warm |
+| ------------------------------ | ---- | ---: | ---: |
+| MNIST 1: 64 x 1 x 28 x 28 to 32 channels | forward | 49.5 (196.0), -75% | 48.8 (101.2), -52% |
+|  | input gradient | 64.3 (128.4), -50% | 56.8 (119.6), -52% |
+|  | weight gradient | 80.1 (133.9), -40% | 60.3 (64.3), -6.2% |
+| MNIST 2: 64 x 32 x 14 x 14 to 64 | forward (TF32) | 124 (164), -24% | 118 (142), -17% |
+|  | input gradient | 203 (279), -27% | 199 (166), +19% |
+|  | weight gradient | 188 (177), +6.7% | 171 (174), -2.1% |
+| SD19 1: 128 x 1 x 128 x 128 to 16 | forward | 1352 (3100), -56% | 1352 (3164), -57% |
+|  | input gradient | 924 (1640), -44% | 891 (1652), -46% |
+|  | weight gradient | 1478 (2760), -46% | 1470 (2836), -48% |
+| SD19 2: 128 x 16 x 64 x 64 to 32 | forward | 1584 (2385), -34% | 1588 (2626), -40% |
+|  | input gradient | 2723 (3278), -17% | 2718 (3289), -17% |
+|  | weight gradient | 2194 (2226), -1.4% | 2201 (2313), -4.8% |
+| SD19 3: 128 x 32 x 32 x 32 to 64 | forward (TF32) | 1084 (1478), -27% | 1082 (1694), -36% |
+|  | input gradient | 1661 (1706), -2.6% | 1662 (1628), +2.1% |
+|  | weight gradient | 1517 (1389), +9.2% | 1496 (1487), +0.6% |
+
+The two TF32 forward passes take 13 to 14% less time than in float32. cuDNN's times include
+its layout conversions and, in the forward pass, its separate bias kernel.
 
 ## Convolution
 
@@ -545,7 +579,8 @@ to move the 4096 product by up to 7%.
 | Accumulators of the tensor-core kernel as `SIMD` vectors | 3.5 times the register moves and 50 more registers than scalars copied around each `mma`. |
 | 16-byte loads of k-major A fragments | More register moves than two 8-byte loads. |
 | Depth 32 with 64 x 64 warp tiles | Spilled registers. |
-| Tensor-core tiles for 2 blocks per multiprocessor, or 6 stages | With padded rows, 6 stages of 64 x 64 do not fit twice in shared memory; the 2-block tiles were not faster. cuBLAS's 1024 x 1024 kernel uses 6 stages of unpadded (swizzled) tiles, which is where Ember's 1024 product loses its 6%. |
+| Tensor-core tiles for 2 blocks per multiprocessor, or 6 stages | With padded rows, 6 stages of 64 x 64 do not fit twice in shared memory. On 1024 x 1024 x 1024 the 2-block tiles with 5 stages took 302,000 cycles and 6 stages at one block 374,000, against 293,000 for 128 x 128. A swizzled layout would fit 6 stages twice; it was not tried, as cuBLAS's 6-stage kernel keeps the tensor pipe only 4 points busier. |
+| TF32 for the input and weight gradients of convolutions | 1.2 to 2 times the float32 kernels' time: both operands are gathered, element by element, and the copies bound the time. The forward pass with fewer than 256 inputs per output took up to 3.3 times as long. |
 | Adding the split-K partials in the same kernel: the last block of a tile (counted with an atomic) sums them in split order | Deterministic and one launch less, but one block per tile does the whole sum while the others have finished: 33,000 cycles for the sum of 8 splits of a 256 x 128 tile against 8,000 for the separate kernel. |
 | The direct weight-gradient kernel reading the output gradient straight from global memory | Each lane read its own channel's plane: 29% hits in L1, 25 to 35% slower than the GEMM. Staging the rows in shared memory made it 20 to 32% faster than the GEMM. |
 | A cost model for the tile and split, fitted to the sweep (block waves, occupancy, chunk length, partial sums) | Its best fit still picked tiles up to 3.4 times slower than the best on some shapes. Rules by tile count and chunk length came within 6%. |

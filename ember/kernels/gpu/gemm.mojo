@@ -201,7 +201,7 @@ trait Operand:
 
     @staticmethod
     def copy[
-        dtype: DType, outer_tile: Int, bk: Int, threads: Int
+        dtype: DType, outer_tile: Int, bk: Int, threads: Int, pad: Int
     ](
         p: _Global[dtype],
         g: Geometry,
@@ -211,13 +211,15 @@ trait Operand:
     ):
         """For a PIPELINED operand: start copying this thread's part of
         the whole tile at `k0` (a multiple of `bk`) into the k-major shared
-        tile `s`, in `_issue_tile`'s layout, with `cp.async`.
+        tile `s`, rows `outer_tile + pad` long, in `_issue_tile`'s layout,
+        with `cp.async`.
 
         Parameters:
             dtype: The element type.
             outer_tile: The rows (or columns) of a tile along `outer`.
             bk: The depth of a tile.
             threads: The threads of a block.
+            pad: How much longer than `outer_tile` a row of `s` is.
 
         Args:
             p: The operand.
@@ -400,7 +402,7 @@ struct Strided[k_contiguous: Bool, vector: Bool](Operand):
 
     @staticmethod
     def copy[
-        dtype: DType, outer_tile: Int, bk: Int, threads: Int
+        dtype: DType, outer_tile: Int, bk: Int, threads: Int, pad: Int
     ](
         p: _Global[dtype],
         g: Geometry,
@@ -415,6 +417,7 @@ struct Strided[k_contiguous: Bool, vector: Bool](Operand):
             outer_tile: The rows (or columns) of a tile along `outer`.
             bk: The depth of a tile.
             threads: The threads of a block.
+            pad: How much longer than `outer_tile` a row of `s` is.
 
         Args:
             p: The operand.
@@ -1333,8 +1336,7 @@ def _issue_whole[
         )
         offs += step
     else:
-        comptime assert pad == _PAD, "PIPELINED operands copy with _PAD"
-        X.copy[dtype, outer_tile, bk, threads](p, g, state, k0, s)
+        X.copy[dtype, outer_tile, bk, threads, pad](p, g, state, k0, s)
 
 
 @__llvm_metadata(
@@ -2211,6 +2213,22 @@ def gemm[
         and (B.AFFINE or B.PIPELINED)
         and (A.PIPELINED or B.PIPELINED)
     ):
+        comptime if dtype == DType.float32:
+            if tf32:
+                choose_mma[A, B, C, accumulate](
+                    ctx,
+                    rebind[GpuPointer[DType.float32]](c),
+                    rebind[GpuPointer[DType.float32]](a),
+                    rebind[GpuPointer[DType.float32]](b),
+                    ga,
+                    gb,
+                    gc,
+                    m,
+                    n,
+                    k,
+                    batches,
+                )
+                return
         _gather[A, B, C, accumulate](ctx, c, a, b, ga, gb, gc, m, n, k, batches)
     elif size_of[dtype]() == 4 and A.AFFINE and B.AFFINE:
         comptime if dtype == DType.float32:

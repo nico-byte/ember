@@ -6,8 +6,8 @@ The kernel has the shape of `gemm.mojo`'s `cp.async` kernel: the same
 added by `_add_partials` in a fixed order. Instead of each thread
 multiplying a block of results with FMAs, each warp multiplies a
 `wm` x `wn` part of the tile with `mma.sync.m16n8k8` instructions in TF32:
-each input is rounded to nearest (`cvt.rna.tf32.f32`, which keeps NaN and
-infinity) as its fragment is loaded, and the products are summed in
+each input is rounded to nearest (`_tf32x`, which keeps NaN and infinity)
+as its fragment is loaded, and the products are summed in
 float32.
 
 Fragments. One m16n8k8 instruction takes, per lane (`g = lane / 4`,
@@ -37,6 +37,7 @@ from std.collections import Array
 from std.math import ceildiv
 from std.memory import bitcast
 from std.sys import inlined_assembly, size_of
+from std.sys.info import _is_sm_9x_or_newer
 from std.utils.static_tuple import StaticTuple
 
 from max.gpu import (
@@ -165,9 +166,10 @@ apart, so its 8 x 16 bytes fall in all 32 banks."""
 @always_inline
 def _stage[X: Operand, outer: Int, bk: Int]() -> Int:
     """The floats of one stage of X's tiles: row-major (`outer` rows of
-    `bk + _RPAD`) for a K_CONTIGUOUS operand, k-major (`bk` rows of
-    `outer + _KPAD`) for the others."""
-    comptime if X.K_CONTIGUOUS:
+    `bk + _RPAD`) for a K_CONTIGUOUS, AFFINE operand, k-major (`bk` rows
+    of `outer + _KPAD`) for the others: PIPELINED operands (convolutions'
+    gathers) copy k-major tiles."""
+    comptime if X.K_CONTIGUOUS and X.AFFINE:
         return outer * (bk + _RPAD)
     else:
         return bk * (outer + _KPAD)
@@ -320,17 +322,26 @@ def _row_issue_tile[
 
 @always_inline
 def _tf32x[w: Int](v: SIMD[DType.float32, w]) -> SIMD[DType.float32, w]:
-    """`v` rounded to TF32, to nearest with ties away from zero, as cuBLAS
-    rounds; the instruction itself would drop the low 13 bits, which makes
-    every product a little smaller in magnitude. Adding half of the last
-    TF32 place to the bits and letting the instruction truncate rounds the
-    same way with an integer add, but turns the GPU's NaNs (full mantissa)
-    into 0, and guarding them took 3 instructions per element: 3-8% slower
-    than this conversion, which keeps infinities and NaNs."""
+    """`v` rounded to TF32, to nearest; the instruction itself would drop
+    the low 13 bits, which makes every product a little smaller in
+    magnitude. Both conversions keep infinities and NaNs.
+
+    From sm_90 on, `cvt.rn` (ties to even) is one instruction (`F2FP`), as
+    in cuBLAS's kernels; `cvt.rna` (ties away from zero), the only rounding
+    before sm_90, takes 4 there (a compare, an add, a mask, and a select of
+    the infinities), which made a 64 x 64 tile issue 1.75 times cuBLAS's
+    instructions. Adding half of the last TF32 place to the bits and letting
+    the instruction truncate turns the GPU's NaNs (full mantissa) into 0.
+    """
+    comptime cvt = (
+        "cvt.rn.tf32.f32 $0, $1;" if _is_sm_9x_or_newer() else (
+            "cvt.rna.tf32.f32 $0, $1;"
+        )
+    )
     var r = SIMD[DType.uint32, w](0)
     comptime for i in range(w):
         r[i] = inlined_assembly[
-            "cvt.rna.tf32.f32 $0, $1;",
+            cvt,
             UInt32,
             constraints="=r,f",
             has_side_effect=False,
@@ -345,7 +356,7 @@ def _lane_a[A: Operand, BM: Int, BK: Int](lane: Int, wm0: Int) -> Int:
     give the rows of matrix j: rows 0-7 and 8-15 at k 0-3, then at k 4-7).
     K-major: k row t, rows 2g and 2g + 1, which hold the fragment's rows g
     and g + 8 (see `_gemm_mma_kernel`)."""
-    comptime if A.K_CONTIGUOUS:
+    comptime if A.K_CONTIGUOUS and A.AFFINE:
         var j = lane // 8
         return (wm0 + lane % 8 + 8 * (j % 2)) * (BK + _RPAD) + 4 * (j // 2)
     else:
@@ -357,7 +368,7 @@ def _lane_b[B: Operand, BN: Int, BK: Int](lane: Int, wn0: Int) -> Int:
     """This lane's first element of B in a stage. Row-major: as `_lane_a`,
     for 2 n8 tiles at once (matrices: columns 0-7 at k 0-3 and 4-7, then
     columns 8-15). K-major: k row t, column g."""
-    comptime if B.K_CONTIGUOUS:
+    comptime if B.K_CONTIGUOUS and B.AFFINE:
         var j = lane // 8
         return (wn0 + lane % 8 + 8 * (j // 2)) * (BK + _RPAD) + 4 * (j % 2)
     else:
@@ -371,7 +382,7 @@ def _load_a[
     """This lane's A fragments of k step `kb`, rounded to TF32."""
     var fa = Array[SIMD[DType.float32, 4], MI](fill=0)
     comptime for mi in range(MI):
-        comptime if A.K_CONTIGUOUS:
+        comptime if A.K_CONTIGUOUS and A.AFFINE:
             comptime R = BK + _RPAD
             fa[mi] = _tf32x[4](
                 ld_matrix[4](pa.unsafe_offset(16 * mi * R + kb))
@@ -394,7 +405,7 @@ def _load_b[
 ](pb: _SharedF32) -> Array[SIMD[DType.float32, 2], NI]:
     """This lane's B fragments of k step `kb`, rounded to TF32."""
     var fb = Array[SIMD[DType.float32, 2], NI](fill=0)
-    comptime if B.K_CONTIGUOUS:
+    comptime if B.K_CONTIGUOUS and B.AFFINE:
         comptime R = BK + _RPAD
         comptime assert NI % 2 == 0, "pairs of n8 tiles"
         comptime for p in range(NI // 2):
@@ -476,7 +487,9 @@ def _gemm_mma_kernel[
     comptime S = tiles.stages
     comptime SA = _stage[A, BM, BK]()
     comptime SB = _stage[B, BN, BK]()
-    comptime assert A.AFFINE and B.AFFINE, "operands that move by a step"
+    comptime assert (A.AFFINE or A.PIPELINED) and (
+        B.AFFINE or B.PIPELINED
+    ), "operands that move by a step or copy whole tiles themselves"
     comptime assert S >= 2, "at least two stages"
     comptime assert BK % 8 == 0, "bk: a multiple of 8"
     comptime assert WM % 16 == 0 and WN % 16 == 0, "whole m16 and n16 tiles"
@@ -530,40 +543,54 @@ def _gemm_mma_kernel[
         # distance between copies for a k-major one.
         comptime LA = BM * BK // THREADS
         comptime LB = BN * BK // THREADS
-        comptime GA = _row_groups[BM, BK, THREADS]() if A.K_CONTIGUOUS else 1
-        comptime GB = _row_groups[BN, BK, THREADS]() if B.K_CONTIGUOUS else 1
+        comptime GA = (
+            _row_groups[BM, BK, THREADS]()
+            if A.K_CONTIGUOUS and A.AFFINE
+            else 1
+        )
+        comptime GB = (
+            _row_groups[BN, BK, THREADS]()
+            if B.K_CONTIGUOUS and B.AFFINE
+            else 1
+        )
         var oa = SIMD[DType.int64, LA](0)
         var apart_a = 0
         var size_a = SIMD[DType.int32, LA](0)
         var ra = SIMD[DType.int64, GA](0)
         var rsa = SIMD[DType.int32, GA](0)
-        comptime if A.K_CONTIGUOUS:
+        comptime if A.K_CONTIGUOUS and A.AFFINE:
             var r = _row_start[A, BM, BK, THREADS](ga, batch, row0, k_begin, M)
             ra = rebind[SIMD[DType.int64, GA]](r[0])
             rsa = rebind[SIMD[DType.int32, GA]](r[1])
-        else:
+        elif A.AFFINE:
             var r = _affine_start[A, BM, BK, THREADS, size_of[dtype]()](
                 ga, batch, row0, k_begin, M
             )
             oa = r[0]
             apart_a = r[1]
             size_a = r[2]
+        var sta = PipeState(0)
+        comptime if A.PIPELINED:
+            sta = A.start[BM, BK, THREADS](ga, batch, row0, M)
         var ob = SIMD[DType.int64, LB](0)
         var apart_b = 0
         var size_b = SIMD[DType.int32, LB](0)
         var rb = SIMD[DType.int64, GB](0)
         var rsb = SIMD[DType.int32, GB](0)
-        comptime if B.K_CONTIGUOUS:
+        comptime if B.K_CONTIGUOUS and B.AFFINE:
             var r = _row_start[B, BN, BK, THREADS](gb, batch, col0, k_begin, N)
             rb = rebind[SIMD[DType.int64, GB]](r[0])
             rsb = rebind[SIMD[DType.int32, GB]](r[1])
-        else:
+        elif B.AFFINE:
             var r = _affine_start[B, BN, BK, THREADS, size_of[dtype]()](
                 gb, batch, col0, k_begin, N
             )
             ob = r[0]
             apart_b = r[1]
             size_b = r[2]
+        var stb = PipeState(0)
+        comptime if B.PIPELINED:
+            stb = B.start[BN, BK, THREADS](gb, batch, col0, N)
         var step_a = Int64(BK * A.k_step(ga))
         var step_b = Int64(BK * B.k_step(gb))
 
@@ -576,7 +603,7 @@ def _gemm_mma_kernel[
             var sa = As.unsafe_offset(st * SA)
             var sb = Bs.unsafe_offset(st * SB)
             if i < n_full:
-                comptime if A.K_CONTIGUOUS:
+                comptime if A.K_CONTIGUOUS and A.AFFINE:
                     _row_issue[A, BM, BK, THREADS](
                         ag,
                         rebind[SIMD[DType.int64, _row_groups[BM, BK, THREADS]()]](ra),
@@ -592,11 +619,11 @@ def _gemm_mma_kernel[
                         apart_a,
                         size_a,
                         step_a,
-                        PipeState(0),
+                        sta,
                         k_begin + i * BK,
                         sa,
                     )
-                comptime if B.K_CONTIGUOUS:
+                comptime if B.K_CONTIGUOUS and B.AFFINE:
                     _row_issue[B, BN, BK, THREADS](
                         bg,
                         rebind[SIMD[DType.int64, _row_groups[BN, BK, THREADS]()]](rb),
@@ -612,12 +639,12 @@ def _gemm_mma_kernel[
                         apart_b,
                         size_b,
                         step_b,
-                        PipeState(0),
+                        stb,
                         k_begin + i * BK,
                         sb,
                     )
             elif i < n_tiles:
-                comptime if A.K_CONTIGUOUS:
+                comptime if A.K_CONTIGUOUS and A.AFFINE:
                     _row_issue_tile[A, BM, BK, THREADS](
                         ag, ga, batch, row0, k_tail, M, k_end, sa
                     )
@@ -625,7 +652,7 @@ def _gemm_mma_kernel[
                     _issue_tile[dtype, A, BM, BK, THREADS, _KPAD](
                         ag, ga, batch, row0, k_tail, M, k_end, sa
                     )
-                comptime if B.K_CONTIGUOUS:
+                comptime if B.K_CONTIGUOUS and B.AFFINE:
                     _row_issue_tile[B, BN, BK, THREADS](
                         bg, gb, batch, col0, k_tail, N, k_end, sb
                     )
@@ -682,7 +709,7 @@ def _gemm_mma_kernel[
     comptime for mi in range(MI):
         comptime for h in range(2):
             var r: Int
-            comptime if A.K_CONTIGUOUS:
+            comptime if A.K_CONTIGUOUS and A.AFFINE:
                 r = row0 + wm0 + 16 * mi + g + 8 * h
             else:
                 r = row0 + wm0 + 16 * mi + 2 * g + h
@@ -841,6 +868,9 @@ def choose_mma[
     products; the picks are 0.4% slower than the best of the sweep on
     average. In order:
 
+    Tiles taller than the product are skipped: 128 x 128 needs more than 64
+    rows, 64-row tiles more than 32.
+
     1. 128 x 128 tiles, if every multiprocessor gets a block and K is at
        least 512.
     2. 64 x 64, 32 x 64 or 64 x 32 tiles, the first that gives every
@@ -848,8 +878,8 @@ def choose_mma[
        latency of the few tiles each one copies.
     3. 32 x 32 tiles, if K is below 256: a split would cost more than the
        product (the partial sums take a second kernel).
-    4. 64 x 64 tiles with K split in powers of 2, if chunks of at least
-       192 make the blocks fill the GPU: about 1.8 blocks per
+    4. 64 x 64 tiles with K split in powers of 2 (at most 32), if chunks of
+       at least 192 make the blocks fill the GPU: about 1.8 blocks per
        multiprocessor in all.
     5. Otherwise 32 x 32 tiles, K split for about 0.9 blocks per
        multiprocessor with chunks of at least 64; 32 x 64 tiles if the
@@ -886,25 +916,25 @@ def choose_mma[
             ctx, c, a, b, ga, gb, gc, m, n, k, batches, splits
         )
 
-    if _mma_blocks(MMA_LARGE, m, n, batches) >= sms and k >= 512:
+    if m > 64 and _mma_blocks(MMA_LARGE, m, n, batches) >= sms and k >= 512:
         run[MMA_LARGE](1)
         return
     var fill = 3 * sms // 2
-    if _mma_blocks(MMA_64, m, n, batches) >= fill:
+    if m > 32 and _mma_blocks(MMA_64, m, n, batches) >= fill:
         run[MMA_64](1)
         return
     if _mma_blocks(MMA_32x64, m, n, batches) >= fill:
         run[MMA_32x64](1)
         return
-    if _mma_blocks(MMA_64x32, m, n, batches) >= fill:
+    if m > 32 and _mma_blocks(MMA_64x32, m, n, batches) >= fill:
         run[MMA_64x32](1)
         return
     if k < 256:
         run[MMA_32](1)
         return
     var b64 = _mma_blocks(MMA_64, m, n, batches)
-    var s64 = _pow2_floor(max(1, min(16 * sms // 9 // b64, k // 192)))
-    if s64 >= 2 and b64 * s64 >= sms:
+    var s64 = _pow2_floor(max(1, min(16 * sms // 9 // b64, k // 192, 32)))
+    if m > 32 and s64 >= 2 and b64 * s64 >= sms:
         run[MMA_64](s64)
         return
     var small = 8 * sms // 9

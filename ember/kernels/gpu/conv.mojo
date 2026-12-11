@@ -44,7 +44,6 @@ from max.gpu.memory import AddressSpace, async_copy
 from ember.kernels.gpu.gemm import (
     _async_position,
     _Global,
-    _PAD,
     _Shared,
     Cursor,
     PipeState,
@@ -132,7 +131,7 @@ struct Im2col(Operand):
     @staticmethod
     @always_inline
     def copy[
-        dtype: DType, outer_tile: Int, bk: Int, threads: Int
+        dtype: DType, outer_tile: Int, bk: Int, threads: Int, pad: Int
     ](
         p: _Global[dtype],
         g: Geometry,
@@ -147,6 +146,7 @@ struct Im2col(Operand):
             outer_tile: The rows (or columns) of a tile along `outer`.
             bk: The depth of a tile.
             threads: The threads of a block.
+            pad: How much longer than `outer_tile` a row of `s` is.
 
         Args:
             p: The operand.
@@ -157,7 +157,7 @@ struct Im2col(Operand):
         """
         comptime groups = outer_tile // 4
         comptime per = outer_tile * bk // 4 // threads
-        comptime row = outer_tile + _PAD
+        comptime row = outer_tile + pad
         comptime size = size_of[dtype]()
         var t = Int(thread_idx.x)
         var o = t % groups * 4
@@ -464,7 +464,7 @@ struct Im2colT[pipe: Bool](Operand):
     @staticmethod
     @always_inline
     def copy[
-        dtype: DType, outer_tile: Int, bk: Int, threads: Int
+        dtype: DType, outer_tile: Int, bk: Int, threads: Int, pad: Int
     ](
         p: _Global[dtype],
         g: Geometry,
@@ -479,6 +479,7 @@ struct Im2colT[pipe: Bool](Operand):
             outer_tile: The rows (or columns) of a tile along `outer`.
             bk: The depth of a tile.
             threads: The threads of a block.
+            pad: How much longer than `outer_tile` a row of `s` is.
 
         Args:
             p: The operand.
@@ -488,7 +489,7 @@ struct Im2colT[pipe: Bool](Operand):
             s: The shared tile.
         """
         comptime per = outer_tile * bk // threads
-        comptime row = outer_tile + _PAD
+        comptime row = outer_tile + pad
         comptime size = size_of[dtype]()
         # A thread's copies share one k (`_async_position`).
         var kk = _async_position[outer_tile, bk, threads](Int(thread_idx.x), 0)[
@@ -777,7 +778,7 @@ struct OutputPlanes[vector: Bool](Operand):
     @staticmethod
     @always_inline
     def copy[
-        dtype: DType, outer_tile: Int, bk: Int, threads: Int
+        dtype: DType, outer_tile: Int, bk: Int, threads: Int, pad: Int
     ](
         p: _Global[dtype],
         g: Geometry,
@@ -792,6 +793,7 @@ struct OutputPlanes[vector: Bool](Operand):
             outer_tile: The rows (or columns) of a tile along `outer`.
             bk: The depth of a tile.
             threads: The threads of a block.
+            pad: How much longer than `outer_tile` a row of `s` is.
 
         Args:
             p: The operand.
@@ -801,7 +803,7 @@ struct OutputPlanes[vector: Bool](Operand):
             s: The shared tile.
         """
         comptime per = outer_tile * bk // threads
-        comptime row = outer_tile + _PAD
+        comptime row = outer_tile + pad
         comptime size = size_of[dtype]()
         # A thread's copies share one k (`_async_position`).
         var kk = _async_position[outer_tile, bk, threads](Int(thread_idx.x), 0)[
@@ -1017,7 +1019,7 @@ struct WeightT(Operand):
     @staticmethod
     @always_inline
     def copy[
-        dtype: DType, outer_tile: Int, bk: Int, threads: Int
+        dtype: DType, outer_tile: Int, bk: Int, threads: Int, pad: Int
     ](
         p: _Global[dtype],
         g: Geometry,
@@ -1032,6 +1034,7 @@ struct WeightT(Operand):
             outer_tile: The rows (or columns) of a tile along `outer`.
             bk: The depth of a tile.
             threads: The threads of a block.
+            pad: How much longer than `outer_tile` a row of `s` is.
 
         Args:
             p: The operand.
@@ -1041,7 +1044,7 @@ struct WeightT(Operand):
             s: The shared tile.
         """
         comptime per = outer_tile * bk // threads
-        comptime row = outer_tile + _PAD
+        comptime row = outer_tile + pad
         comptime size = size_of[dtype]()
         # A thread's copies share one k (`_async_position`).
         var kk = _async_position[outer_tile, bk, threads](Int(thread_idx.x), 0)[
@@ -1259,7 +1262,7 @@ struct Col2im(Operand):
     @staticmethod
     @always_inline
     def copy[
-        dtype: DType, outer_tile: Int, bk: Int, threads: Int
+        dtype: DType, outer_tile: Int, bk: Int, threads: Int, pad: Int
     ](
         p: _Global[dtype],
         g: Geometry,
@@ -1274,6 +1277,7 @@ struct Col2im(Operand):
             outer_tile: The rows (or columns) of a tile along `outer`.
             bk: The depth of a tile.
             threads: The threads of a block.
+            pad: How much longer than `outer_tile` a row of `s` is.
 
         Args:
             p: The operand.
@@ -1284,7 +1288,7 @@ struct Col2im(Operand):
         """
         comptime groups = outer_tile // 4
         comptime per = outer_tile * bk // 4 // threads
-        comptime row = outer_tile + _PAD
+        comptime row = outer_tile + pad
         comptime size = size_of[dtype]()
         var t = Int(thread_idx.x)
         var o = t % groups * 4
@@ -1749,6 +1753,7 @@ def conv2d[
     weight: GpuPointer[dtype],
     bias: Optional[GpuPointer[dtype]],
     s: ConvShape,
+    tf32: Bool = False,
 ) raises:
     """Queue y = conv2d(x, weight) (+ bias).
 
@@ -1762,6 +1767,11 @@ def conv2d[
         weight: The weight, [out_channels, channels, kernel_h, kernel_w].
         bias: The bias, [out_channels], if any.
         s: The sizes.
+        tf32: Whether float32 products may run on tensor cores in TF32.
+            Only products with K (channels x kernel) of at least 256 do:
+            with fewer, and in the two gradient passes, whose operands are
+            both gathered, the copies bound the time and the float32
+            kernels are faster.
 
     Raises:
         An error if a launch fails.
@@ -1782,28 +1792,28 @@ def conv2d[
     if bias:
         if wide and k_wide:
             _forward[_Weight[True], Planes[True, True]](
-                ctx, y, x, weight, g, gw, gy, s
+                ctx, y, x, weight, g, gw, gy, s, tf32
             )
         elif wide:
             _forward[_Weight[False], Planes[True, True]](
-                ctx, y, x, weight, g, gw, gy, s
+                ctx, y, x, weight, g, gw, gy, s, tf32
             )
         else:
             _forward[_Weight[False], Planes[False, True]](
-                ctx, y, x, weight, g, gw, gy, s
+                ctx, y, x, weight, g, gw, gy, s, tf32
             )
     else:
         if wide and k_wide:
             _forward[_Weight[True], Planes[True, False]](
-                ctx, y, x, weight, g, gw, gy, s
+                ctx, y, x, weight, g, gw, gy, s, tf32
             )
         elif wide:
             _forward[_Weight[False], Planes[True, False]](
-                ctx, y, x, weight, g, gw, gy, s
+                ctx, y, x, weight, g, gw, gy, s, tf32
             )
         else:
             _forward[_Weight[False], Planes[False, False]](
-                ctx, y, x, weight, g, gw, gy, s
+                ctx, y, x, weight, g, gw, gy, s, tf32
             )
 
 
@@ -1818,6 +1828,7 @@ def _forward[
     gw: Geometry,
     gy: Geometry,
     s: ConvShape,
+    tf32: Bool,
 ) raises:
     gemm[A, Im2col, C](
         ctx,
@@ -1830,6 +1841,7 @@ def _forward[
         s.out_channels,
         s.batch * s.out_h * s.out_w,
         s.patch(),
+        tf32=tf32 and s.patch() >= 256,
     )
 
 

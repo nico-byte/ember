@@ -2,13 +2,15 @@
 
 As in PyTorch, `set_float32_matmul_precision("high")` lets float32
 products run on tensor cores in TF32: each input is rounded to 10 bits of
-mantissa (to nearest, ties away from zero, as cuBLAS rounds) and the
+mantissa (to nearest, as cuBLAS rounds) and the
 products are summed in float32. Large products then take about a quarter
 less time; results differ from float32 ones by about 1e-4 relative instead
 of 1e-7. The default, "highest", keeps every product in float32.
 
-Convolutions do not use tensor cores yet: they stay in float32 whatever
-the setting (PyTorch has a separate switch for them,
+The setting also covers the forward pass of convolutions with at least
+256 inputs per output (channels x kernel), whose product is faster on
+tensor cores; the other convolution passes stay in float32, which is
+faster for them (PyTorch has a separate switch for convolutions,
 `torch.backends.cudnn.allow_tf32`, on by default). The setting applies to
 the GPU only: the CPU always computes in float32. A captured
 step keeps the kernels chosen when it was recorded.

@@ -490,6 +490,21 @@ def check_gpu_tf32(mut results: TensorTestResults) raises:
         1,
         "other rows finite",
     )
+
+    # A convolution forward pass with K = 48 x 9 >= 256 runs on tensor
+    # cores, with a bias and stride 2, sizes off the tiles.
+    var cx = _rand([2, 48, 31, 29])
+    var cw = _rand([40, 48, 3, 3])
+    var cb = _rand([40])
+    results.assert_close(
+        _max_relative(
+            conv2d(cx, cw, cb, stride=2, padding=1),
+            conv2d(cx.gpu(), cw.gpu(), cb.gpu(), stride=2, padding=1),
+        ),
+        0,
+        "tf32 conv2d",
+        atol=2e-3,
+    )
     set_float32_matmul_precision("highest")
 
 

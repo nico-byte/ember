@@ -132,8 +132,10 @@ for images, labels in batches:  # float32 [64, 784] and int labels [64]
   `ember.Tensor` is not an array: pass it to `tape.input()`.
 - `ember.set_float32_matmul_precision("high")` lets matrix products on the GPU use tensor
   cores in TF32, as `torch.set_float32_matmul_precision` does: large products take about a
-  quarter less time, and results differ from float32 by about 1e-4 relative. Convolutions stay
-  in float32. A captured step keeps the precision it was recorded with.
+  quarter less time, and results differ from float32 by about 1e-4 relative. It also covers
+  the forward pass of convolutions with at least 256 inputs per output (channels x kernel);
+  the other convolution passes are faster in float32 and stay there. A captured step keeps the
+  precision it was recorded with.
 
 ### Capturing the step
 
