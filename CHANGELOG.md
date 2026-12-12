@@ -2,6 +2,30 @@
 
 All changes to Ember, by version. `scripts/release.py` writes this file from the git history. Do not edit it by hand.
 
+## [0.3.0](https://github.com/nico-byte/ember/releases/tag/v0.3.0) - 2026-12-12
+
+- Add ember.compile: a Python function as one loop or one GPU kernel ([5eb8729](https://github.com/nico-byte/ember/commit/5eb872978685c26f1d48f08b06f330224bca01c7))
+- Keep the gradient of sum as one number; own log, square root, parallel sum ([bf27062](https://github.com/nico-byte/ember/commit/bf27062a66fa45c811fee9eff865a11563423efb))
+- Add map: a formula over tensors and scalars in one loop or one GPU kernel ([0b3f02a](https://github.com/nico-byte/ember/commit/0b3f02ab5ed7080aa42b6690ecc808a50a75c53e))
+- Sum long GPU products in ordered K slices, as cuBLAS does ([a97539e](https://github.com/nico-byte/ember/commit/a97539eedc03b3c5de347ea61e91b09defe99876))
+- Own exp in sigmoid: accurate in float64 and on the GPU, NaN kept ([17830f1](https://github.com/nico-byte/ember/commit/17830f1cee685f3a6c027be3f03f3bf7c3d8b802))
+- Own tanh formulas: accurate on the GPU, NaN kept, never beyond 1 ([31fc5ae](https://github.com/nico-byte/ember/commit/31fc5ae8a168e4f3d47441f0c54010296dee5776))
+- Fit the float64 direct weight-gradient kernel in shared memory ([b03e9d3](https://github.com/nico-byte/ember/commit/b03e9d3d1373e2e53aa51573b2160501894a71ac))
+- Sum long products in blocks on the CPU, widen 16-bit vector products and convolutions ([efdaae9](https://github.com/nico-byte/ember/commit/efdaae9023e6a501f1b2d12235ebadca2023e5a2))
+- Sum bfloat16 channels in float32 on the CPU, tests that can fail ([ad7459d](https://github.com/nico-byte/ember/commit/ad7459da9d90c726ec56495305c4cbc7564e457e))
+- Round bfloat16 sums once, exact channel sums, re-tuned 16-bit K splits ([6b2ce1d](https://github.com/nico-byte/ember/commit/6b2ce1d40c7097838473d6aa3e8e5fb5a4fc10ac))
+- Train in bfloat16: tensor-core products, autocast tapes, float32 master weights ([2040c64](https://github.com/nico-byte/ember/commit/2040c641dbde878443e1857822c6caa3ebb120d2))
+- Run conv forward passes on tensor cores in TF32 and round in one instruction ([06b5a36](https://github.com/nico-byte/ember/commit/06b5a362bb7a23d3d1f7d1091c520f75c60a0615))
+- Run float32 matmuls on tensor cores in TF32 when precision is high ([ee460a0](https://github.com/nico-byte/ember/commit/ee460a00698d0e9e1cfa98864031429585ffb838))
+- Train on the GPU and capture steps from Python ([5bfef63](https://github.com/nico-byte/ember/commit/5bfef63ee0adf3d32ab92d7df9e55abf3a0c3727))
+- Train on the GPU and capture a training step ([a3f6a63](https://github.com/nico-byte/ember/commit/a3f6a63ef2b8d70fa6860fc7ca0812f3821e066b))
+- Run matmul and conv2d on the GPU with Ember's own kernels ([13cc1e0](https://github.com/nico-byte/ember/commit/13cc1e02bd9ac445d679a13f2e45cd8a97c55567))
+- Document how the GPU kernels work ([9134bae](https://github.com/nico-byte/ember/commit/9134bae5c1e2b017c6790d0c2c5f501bae32875f))
+- Run reductions and max pooling on the GPU ([8247619](https://github.com/nico-byte/ember/commit/8247619e65428edca7f80d286766239da4dc46d3))
+- Run elementwise operations on the GPU ([5e3da88](https://github.com/nico-byte/ember/commit/5e3da882e9cce0db2e95eccfab36a031b687e26f))
+- Give tensors a device: CPU or GPU ([a463513](https://github.com/nico-byte/ember/commit/a463513726d5fc6eb0cb1c45f23bf81f967c9b35))
+- Add an experiments README with current results ([c8bbff9](https://github.com/nico-byte/ember/commit/c8bbff9d9c6dde8e67117ef4fd1d923e3a8a9c1f))
+
 ## [0.2.1](https://github.com/nico-byte/ember/releases/tag/v0.2.1) - 2026-12-10
 
 - Scale the CPU paths: bands, skinny linear, huge pages, mmap data ([87b7ec2](https://github.com/nico-byte/ember/commit/87b7ec284cf60f93f999ba79de3c26f72d10e619))
