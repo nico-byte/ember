@@ -8,6 +8,7 @@ later, GPU kernels.
 
 from std.algorithm import vectorize
 from std.collections import Array
+from std.math import sqrt
 from std.sys import simd_width_of
 
 from ember.kernels.cpu.parallel import parallel_vectorize
@@ -408,3 +409,42 @@ def pow[d: DType, w: Int](a: SIMD[d, w], b: SIMD[d, w]) -> SIMD[d, w]:
         The elementwise power.
     """
     return a**b
+
+
+@always_inline
+def root[d: DType, w: Int](a: SIMD[d, w], b: SIMD[d, w]) -> SIMD[d, w]:
+    """The square root of a, with the shape of a binary function, so that
+    `a ** 0.5` and `Tensor.sqrt` run it in the loops and GPU kernels of
+    the operators. `pow` takes 10 ns for an element on the CPU, the square
+    root instruction a fraction of one.
+
+    Parameters:
+        d: The element type.
+        w: The SIMD width.
+
+    Args:
+        a: The input.
+        b: Not used.
+
+    Returns:
+        The elementwise square root.
+    """
+    return sqrt(a)
+
+
+@always_inline
+def square[d: DType, w: Int](a: SIMD[d, w], b: SIMD[d, w]) -> SIMD[d, w]:
+    """The square a * a, with the shape of a binary function, for `a ** 2`.
+
+    Parameters:
+        d: The element type.
+        w: The SIMD width.
+
+    Args:
+        a: The input.
+        b: Not used.
+
+    Returns:
+        The elementwise square.
+    """
+    return a * a

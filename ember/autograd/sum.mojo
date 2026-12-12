@@ -25,7 +25,12 @@ def sum[dtype: DType, //](mut tape: Tape[dtype], x: Value) raises -> Value:
     """
     if tape[x].device().is_gpu():
         return tape.record(
-            "sum", [x], sum_on_device(tape[x]), _sum_backward[dtype], attrs=[1.0]
+            "sum",
+            [x],
+            sum_on_device(tape[x]),
+            _sum_backward[dtype],
+            attrs=[1.0],
+            takes_uniform=True,
         )
     var total = sum_all(tape[x].unsafe_ptr(), tape[x].size)
     return tape.record(
@@ -34,6 +39,7 @@ def sum[dtype: DType, //](mut tape: Tape[dtype], x: Value) raises -> Value:
         Tensor[dtype].scalar(Scalar[dtype](total)),
         _sum_backward[dtype],
         attrs=[1.0],
+        takes_uniform=True,
     )
 
 
@@ -62,6 +68,7 @@ def mean[dtype: DType, //](mut tape: Tape[dtype], x: Value) raises -> Value:
             total * Scalar[dtype](scale),
             _sum_backward[dtype],
             attrs=[scale],
+            takes_uniform=True,
         )
     var total = sum_all(tape[x].unsafe_ptr(), tape[x].size)
     return tape.record(
@@ -70,12 +77,22 @@ def mean[dtype: DType, //](mut tape: Tape[dtype], x: Value) raises -> Value:
         Tensor[dtype].scalar(Scalar[dtype](total * scale)),
         _sum_backward[dtype],
         attrs=[scale],
+        takes_uniform=True,
     )
 
 
 def _sum_backward[dtype: DType](mut tape: Tape[dtype], i: Int) raises:
-    """Every element gets the output gradient times the scale in attrs[0]."""
+    """Every element gets the output gradient times the scale in attrs[0].
+
+    Where the host knows the output gradient (it is the loss, or in host
+    memory), the input gets that one number and no tensor of equal
+    elements: see `Tape.accumulate_uniform`. A gradient on a GPU that is
+    not the loss's stays there, and `full_by` writes the tensor."""
     var x = tape.nodes[i].inputs[0]
     var y = tape.nodes[i].output
     var scale = tape.nodes[i].attrs[0]
+    var known = tape.host_grad(y)
+    if known:
+        tape.accumulate_uniform(x, known.value() * scale)
+        return
     tape.accumulate(x, full_by(tape.shape(x).copy(), tape.grad(y), scale))

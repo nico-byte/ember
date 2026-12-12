@@ -163,6 +163,13 @@ def check_gpu_elementwise(mut results: TensorTestResults) raises:
             _max_relative(b**a, gb**ga), 0, "pow" + tag, atol=1e-5
         )
         results.assert_close(
+            _max_relative(b**0.5, gb**0.5), 0, "root" + tag, atol=1e-6
+        )
+        results.assert_close(
+            _max_relative(b.sqrt(), gb.sqrt()), 0, "sqrt" + tag, atol=1e-6
+        )
+        results.assert_close(_max_relative(a**2, ga**2), 0, "square" + tag)
+        results.assert_close(
             _max_relative(a * 3, ga * 3), 0, "mul scalar" + tag
         )
         results.assert_close(_max_relative(relu(a), relu(ga)), 0, "relu" + tag)

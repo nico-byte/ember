@@ -146,6 +146,80 @@ def _exp64[w: Int](z0: SIMD[DType.float64, w]) -> SIMD[DType.float64, w]:
 
 
 @always_inline
+def log[d: DType, w: Int](x: SIMD[d, w]) -> SIMD[d, w]:
+    """Natural logarithm for `map` formulas, within 0.76 ulp in float32.
+    The 16-bit types are computed in float32; float64 uses the library.
+
+    The library's float32 `log` is off by 40,000 ulp next to 1 on the GPU,
+    where it is accurate to an absolute 1e-7 only. On the CPU it is within
+    0.87 ulp, but it does not get faster with threads: 524,288 elements
+    take 289 µs with it and 102 µs with this function.
+
+    log(0) is -infinity, a negative number gives a NaN, and infinity and
+    a NaN stay.
+
+    Parameters:
+        d: The element type.
+        w: The SIMD width.
+
+    Args:
+        x: The input.
+
+    Returns:
+        The elementwise logarithm.
+    """
+    comptime assert d.is_floating_point(), "needs a float type"
+    comptime if d == DType.float64:
+        return math.log(x)
+    else:
+        return _log32(x.cast[DType.float32]()).cast[d]()
+
+
+@always_inline
+def _log32[w: Int](x0: SIMD[DType.float32, w]) -> SIMD[DType.float32, w]:
+    """log(x) in float32, as Cephes' logf: x = 2^e m with m between
+    sqrt(1/2) and sqrt(2), and log(m) from a polynomial of degree 8 in
+    m - 1. e times ln(2) is added in two parts, the first with 9 bits, so
+    that it is exact.
+
+    A subnormal number has no exponent field to read: it is multiplied by
+    2^23 first. Zero, negative numbers, infinity and NaNs get their
+    results by selects at the end."""
+    comptime T = SIMD[DType.float32, w]
+    comptime I = SIMD[DType.int32, w]
+    var subnormal = x0.lt(T(1.17549435e-38))
+    var x = subnormal.select(x0 * 8388608.0, x0)
+    var bits = bitcast[DType.int32, w](x)
+    # The fraction with the exponent of 0.5: m is in [0.5, 1).
+    var m = bitcast[DType.float32, w]((bits & 0x007FFFFF) | 0x3F000000)
+    var e = (((bits >> 23) & 0xFF) - 126).cast[DType.float32]()
+    e = subnormal.select(e - 23, e)
+    # Below sqrt(1/2), 2 m - 1 takes the place of m - 1; both are exact.
+    var low = m.lt(T(0.707106781186547524))
+    e = low.select(e - 1, e)
+    m = low.select(m + m, m) - 1
+    var z = m * m
+    var p = T(7.0376836292e-2)
+    p = p.fma(m, -1.1514610310e-1)
+    p = p.fma(m, 1.1676998740e-1)
+    p = p.fma(m, -1.2420140846e-1)
+    p = p.fma(m, 1.4249322787e-1)
+    p = p.fma(m, -1.6668057665e-1)
+    p = p.fma(m, 2.0000714765e-1)
+    p = p.fma(m, -2.4999993993e-1)
+    p = p.fma(m, 3.3333331174e-1)
+    var y = p * m * z
+    y = e.fma(T(-2.12194440e-4), y)
+    y = z.fma(T(-0.5), y)
+    var r = e.fma(T(0.693359375), m + y)
+    var infinity = bitcast[DType.float32, w](I(0x7F800000))
+    r = x0.eq(T(0)).select(-infinity, r)
+    r = x0.lt(T(0)).select(bitcast[DType.float32, w](I(0x7FC00000)), r)
+    r = x0.eq(infinity).select(infinity, r)
+    return x0.eq(x0).select(r, x0)
+
+
+@always_inline
 def sigmoid_grad[
     d: DType, w: Int
 ](output: SIMD[d, w], grad_output: SIMD[d, w]) -> SIMD[d, w]:

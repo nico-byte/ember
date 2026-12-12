@@ -80,6 +80,9 @@ struct Node[dtype: DType](Copyable):
     a linear layer. Summaries and graphs show them."""
     var backward: BackwardFn[Self.dtype]
     """The backward function."""
+    var takes_uniform: Bool
+    """True if the backward function reads `Tape.uniform_grad` of the
+    output. For other nodes the tape writes such a gradient out first."""
 
     def __init__(
         out self,
@@ -90,6 +93,7 @@ struct Node[dtype: DType](Copyable):
         var attrs: List[Float64],
         var int_attrs: List[Int],
         var keeps: List[Value] = [],
+        takes_uniform: Bool = False,
     ):
         """Create a node.
 
@@ -101,6 +105,8 @@ struct Node[dtype: DType](Copyable):
             attrs: Scalar settings for the backward function.
             int_attrs: Integer data for the backward function.
             keeps: The values whose data the backward function reads.
+            takes_uniform: True if the backward function reads
+                `Tape.uniform_grad` of the output.
         """
         self.name = name
         self.inputs = inputs^
@@ -109,6 +115,7 @@ struct Node[dtype: DType](Copyable):
         self.attrs = attrs^
         self.int_attrs = int_attrs^
         self.keeps = keeps^
+        self.takes_uniform = takes_uniform
 
 
 struct Tape[dtype: DType](Sized):
@@ -147,6 +154,8 @@ struct Tape[dtype: DType](Sized):
     var _devices: List[Device]
     var _grads: List[Tensor[Self.dtype]]
     var _has_grad: List[Bool]
+    var _uniform: List[Bool]
+    var _uniform_value: List[Float64]
     var _got_grad: List[Bool]
     var _needs_grad: List[Bool]
     var _names: List[String]
@@ -160,6 +169,7 @@ struct Tape[dtype: DType](Sized):
     """The recorded operations, in the order they ran."""
     var _backward_done: Bool
     var _node: Int
+    var _unit_seed: Int
     var _held: Int
     var _peak: Int
 
@@ -170,6 +180,8 @@ struct Tape[dtype: DType](Sized):
         self._devices = List[Device]()
         self._grads = List[Tensor[Self.dtype]]()
         self._has_grad = List[Bool]()
+        self._uniform = List[Bool]()
+        self._uniform_value = List[Float64]()
         self._got_grad = List[Bool]()
         self._needs_grad = List[Bool]()
         self._names = List[String]()
@@ -182,6 +194,7 @@ struct Tape[dtype: DType](Sized):
         self.nodes = List[Node[Self.dtype]]()
         self._backward_done = False
         self._node = -1
+        self._unit_seed = -1
         self._held = 0
         self._peak = 0
 
@@ -198,6 +211,8 @@ struct Tape[dtype: DType](Sized):
         self._values.append(tensor^)
         self._grads.append(Tensor[Self.dtype](TensorLayout([0])))
         self._has_grad.append(False)
+        self._uniform.append(False)
+        self._uniform_value.append(0)
         self._got_grad.append(False)
         self._needs_grad.append(needs_grad)
         self._names.append(name)
@@ -226,6 +241,7 @@ struct Tape[dtype: DType](Sized):
             self._held -= self._grads[v.id].size
             self._grads[v.id] = Tensor[Self.dtype](TensorLayout([0]))
         self._has_grad[v.id] = False
+        self._uniform[v.id] = False
 
     def input(
         mut self, var tensor: Tensor[Self.dtype], *, name: String = ""
@@ -288,6 +304,8 @@ struct Tape[dtype: DType](Sized):
         self._devices.append(self._values[len(self._values) - 1].device())
         self._grads.append(p.grad_tensor())
         self._has_grad.append(p.has_grad())
+        self._uniform.append(False)
+        self._uniform_value.append(0)
         self._got_grad.append(False)
         self._needs_grad.append(True)
         self._names.append(name)
@@ -424,7 +442,72 @@ struct Tape[dtype: DType](Sized):
         """
         if not self._has_grad[v.id]:
             raise Error("Tape.grad: ", v, " has no gradient")
+        if self._uniform[v.id]:
+            raise Error(
+                "Tape.grad: the gradient of ",
+                self.name(v),
+                (
+                    " is one number; a backward function recorded with"
+                    " takes_uniform reads uniform_grad first"
+                ),
+            )
         return self._grads[v.id]
+
+    def uniform_grad(self, v: Value) -> Optional[Float64]:
+        """The gradient of a value where it is the same number for every
+        element, as below a `sum` or a `mean`: the tape then keeps the
+        number and no tensor.
+
+        Only the backward function of a node recorded with
+        `takes_uniform=True` sees such a gradient, and it must look here
+        before it calls `grad` or `take_grad`. For every other node the
+        tape writes the tensor out before the backward function runs, and
+        after the backward pass no gradient is left in this form.
+
+        Args:
+            v: The value.
+
+        Returns:
+            The number, or None if the gradient is a tensor or missing.
+        """
+        if self._uniform[v.id]:
+            return self._uniform_value[v.id]
+        return None
+
+    def host_grad(self, v: Value) raises -> Optional[Float64]:
+        """The gradient of a one-element value as a number, if the host
+        knows it without waiting for a GPU: a uniform gradient, the 1 that
+        `backward(loss)` starts from, or a gradient in host memory.
+
+        Args:
+            v: A value with one element.
+
+        Returns:
+            The gradient, or None if it is on a GPU or missing.
+
+        Raises:
+            An error if the gradient cannot be read.
+        """
+        if self._uniform[v.id]:
+            return self._uniform_value[v.id]
+        if not self._has_grad[v.id]:
+            return None
+        if v.id == self._unit_seed:
+            return 1.0
+        if self._grads[v.id].size == 1 and self._devices[v.id].is_cpu():
+            return Float64(self._grads[v.id].load(0))
+        return None
+
+    def _write_out(mut self, v: Value) raises:
+        """Turn a uniform gradient into a tensor."""
+        var full = Tensor[Self.dtype].uninitialized(
+            self._shapes[v.id], self._devices[v.id]
+        )
+        full.fill(Scalar[Self.dtype](self._uniform_value[v.id]))
+        self._uniform[v.id] = False
+        self._held -= self._grads[v.id].size
+        self._hold(full.size)
+        self._grads[v.id] = full^
 
     def take_grad(mut self, v: Value) raises -> Tensor[Self.dtype]:
         """The gradient of a node's output, for its backward function to
@@ -454,6 +537,8 @@ struct Tape[dtype: DType](Sized):
             )
         if not self._has_grad[v.id]:
             raise Error("Tape.take_grad: ", v, " has no gradient")
+        if self._uniform[v.id]:
+            self._write_out(v)
         ref g = self._grads[v.id]
         if not (self._freeable(v) and g._is_sole_owner() and g.is_contiguous()):
             return g.copy()
@@ -486,6 +571,8 @@ struct Tape[dtype: DType](Sized):
             raise Error(
                 "Tape.grad_buffer: ", self.name(v), " needs no gradient"
             )
+        if self._uniform[v.id]:
+            self._write_out(v)
         if not self._has_grad[v.id] and self._param_of[v.id] < 0:
             if self._grads[v.id].size != self._elements(v.id):
                 self._held -= self._grads[v.id].size
@@ -554,6 +641,7 @@ struct Tape[dtype: DType](Sized):
         var int_attrs: List[Int] = [],
         var keeps: List[Value] = [],
         keep_output: Bool = False,
+        takes_uniform: Bool = False,
     ) raises -> Value:
         """Add the output of an operation and, if it needs a gradient, a node.
 
@@ -572,6 +660,10 @@ struct Tape[dtype: DType](Sized):
                 other values; their shapes stay available through `shape`.
             keep_output: True if the backward function reads the output,
                 as for `relu`.
+            takes_uniform: True if the backward function reads
+                `uniform_grad` of the output before `grad` or `take_grad`.
+                Without it, the tape writes a uniform gradient out as a
+                tensor before the backward function runs.
 
         Returns:
             The handle of the output.
@@ -593,7 +685,14 @@ struct Tape[dtype: DType](Sized):
         if needs:
             self.nodes.append(
                 Node[Self.dtype](
-                    name, inputs^, out, backward, attrs^, int_attrs^, keeps^
+                    name,
+                    inputs^,
+                    out,
+                    backward,
+                    attrs^,
+                    int_attrs^,
+                    keeps^,
+                    takes_uniform,
                 )
             )
         return out
@@ -624,6 +723,13 @@ struct Tape[dtype: DType](Sized):
                 " with shape ",
                 TensorLayout(self._shapes[v.id]),
             )
+        if self._backward_done and v.id == self._unit_seed:
+            self._unit_seed = -1  # no longer only the 1 it started from
+        if self._uniform[v.id]:
+            # One number so far: the tensor takes it up.
+            grad = grad + Scalar[Self.dtype](self._uniform_value[v.id])
+            self._uniform[v.id] = False
+            self._has_grad[v.id] = False
         if not self._has_grad[v.id] and self._param_of[v.id] < 0:
             self._held -= self._grads[v.id].size
             self._hold(grad.size)
@@ -645,6 +751,46 @@ struct Tape[dtype: DType](Sized):
             dst.copy_from(grad)
         self.set_has_grad(v)
 
+    def accumulate_uniform(mut self, v: Value, value: Float64) raises:
+        """Add a gradient that is the same number for every element, as
+        `sum` and `mean` give their input.
+
+        The tape keeps the number. A backward function recorded with
+        `takes_uniform=True` reads it with `uniform_grad` and saves the
+        write and the read of a tensor of equal elements: 64 MB each for
+        16.8 million float32 elements. For other nodes, and for a value
+        whose gradient stays readable after the backward pass, the tape
+        writes the tensor out.
+
+        A parameter, and a value that already has a tensor as its gradient,
+        get the number added to every element at once.
+
+        Args:
+            v: The value.
+            value: The gradient of every element.
+
+        Raises:
+            An error if the tensor for a parameter cannot be written.
+        """
+        if not self._needs_grad[v.id]:
+            return
+        if self._backward_done and v.id == self._unit_seed:
+            self._unit_seed = -1
+        if self._uniform[v.id]:
+            self._uniform_value[v.id] += value
+            return
+        if self._has_grad[v.id] or self._param_of[v.id] >= 0:
+            var full = Tensor[Self.dtype].uninitialized(
+                self._shapes[v.id], self._devices[v.id]
+            )
+            full.fill(Scalar[Self.dtype](value))
+            self.accumulate(v, full^)
+            return
+        self._uniform[v.id] = True
+        self._uniform_value[v.id] = value
+        self._has_grad[v.id] = True
+        self._got_grad[v.id] = True
+
     def backward(mut self, loss: Value) raises:
         """Calculate the gradient of a one-element loss for every value.
 
@@ -664,6 +810,8 @@ struct Tape[dtype: DType](Sized):
             self._values[loss.id].layout.shape, self._devices[loss.id]
         )
         seed.fill(1)
+        # `host_grad` answers 1 for the loss without a read from the GPU.
+        self._unit_seed = loss.id
         self.backward(loss, seed^)
 
     def backward(mut self, output: Value, var seed: Tensor[Self.dtype]) raises:
@@ -703,6 +851,8 @@ struct Tape[dtype: DType](Sized):
         for i in reversed(range(len(self.nodes))):
             var y = self.nodes[i].output
             if self._has_grad[y.id]:
+                if self._uniform[y.id] and not self.nodes[i].takes_uniform:
+                    self._write_out(y)
                 var f = self.nodes[i].backward
                 self._node = i
                 f(self, i)
@@ -713,6 +863,10 @@ struct Tape[dtype: DType](Sized):
             for v in keeps:
                 if last_reader[v.id] == i and self._freeable(v):
                     self._free(v)
+        # What stays readable after the pass is a tensor.
+        for v in range(len(self._values)):
+            if self._uniform[v]:
+                self._write_out(Value(v))
         self._finish_casts()
 
     def _freeable(self, v: Value) -> Bool:
@@ -725,6 +879,8 @@ struct Tape[dtype: DType](Sized):
         self._devices.clear()
         self._grads.clear()
         self._has_grad.clear()
+        self._uniform.clear()
+        self._uniform_value.clear()
         self._got_grad.clear()
         self._needs_grad.clear()
         self._names.clear()
@@ -737,6 +893,7 @@ struct Tape[dtype: DType](Sized):
         self.nodes.clear()
         self._backward_done = False
         self._node = -1
+        self._unit_seed = -1
         self._held = 0
         self._peak = 0
 

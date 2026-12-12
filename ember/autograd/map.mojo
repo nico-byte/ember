@@ -39,7 +39,12 @@ def map[
         not contiguous.
     """
     return tape.record(
-        name, [x], map_eager[f](tape[x]), _backward1[dtype, df], keeps=[x]
+        name,
+        [x],
+        map_eager[f](tape[x]),
+        _backward1[dtype, df],
+        keeps=[x],
+        takes_uniform=True,
     )
 
 
@@ -83,6 +88,7 @@ def map[
         map_eager[f](tape[a], tape[b]),
         _backward2[dtype, da, db],
         keeps=[a, b],
+        takes_uniform=True,
     )
 
 
@@ -133,6 +139,7 @@ def map[
         map_eager[f](tape[a], tape[b], tape[c]),
         _backward3[dtype, da, db, dc],
         keeps=[a, b, c],
+        takes_uniform=True,
     )
 
 
@@ -163,11 +170,48 @@ def _chain3[
     return grad * d[w](a, b, c)
 
 
+# The same products with the gradient as the last value: below a `sum` or a
+# `mean` the gradient of the output is one number (`Tape.uniform_grad`), which
+# `map` takes as a scalar. The pass then reads the inputs only.
+
+
+@always_inline
+def _scaled1[
+    dtype: DType, df: Formula1[dtype], w: Int
+](x: SIMD[dtype, w], grad: SIMD[dtype, w]) -> SIMD[dtype, w]:
+    return grad * df[w](x)
+
+
+@always_inline
+def _scaled2[
+    dtype: DType, d: Formula2[dtype], w: Int
+](a: SIMD[dtype, w], b: SIMD[dtype, w], grad: SIMD[dtype, w]) -> SIMD[dtype, w]:
+    return grad * d[w](a, b)
+
+
+@always_inline
+def _scaled3[
+    dtype: DType, d: Formula3[dtype], w: Int
+](
+    a: SIMD[dtype, w],
+    b: SIMD[dtype, w],
+    c: SIMD[dtype, w],
+    grad: SIMD[dtype, w],
+) -> SIMD[dtype, w]:
+    return grad * d[w](a, b, c)
+
+
 def _backward1[
     dtype: DType, df: Formula1[dtype]
 ](mut tape: Tape[dtype], i: Int) raises:
     var x = tape.nodes[i].inputs[0]
     var y = tape.nodes[i].output
+    var one = tape.uniform_grad(y)
+    if one:
+        tape.accumulate(
+            x, map_eager[_scaled1[dtype, df, ...]](tape[x], one.value())
+        )
+        return
     # The gradient of the output is not read again: it becomes the result.
     var dx = tape.take_grad(y)
     map_eager_[_chain1[dtype, df, ...]](dx, tape[x])
@@ -180,6 +224,18 @@ def _backward2[
     var a = tape.nodes[i].inputs[0]
     var b = tape.nodes[i].inputs[1]
     var y = tape.nodes[i].output
+    var one = tape.uniform_grad(y)
+    if one:
+        var g = one.value()
+        if tape.needs_grad(a):
+            tape.accumulate(
+                a, map_eager[_scaled2[dtype, da, ...]](tape[a], tape[b], g)
+            )
+        if tape.needs_grad(b):
+            tape.accumulate(
+                b, map_eager[_scaled2[dtype, db, ...]](tape[a], tape[b], g)
+            )
+        return
     if tape.needs_grad(a):
         tape.accumulate(
             a,
@@ -199,6 +255,31 @@ def _backward3[
     var b = tape.nodes[i].inputs[1]
     var c = tape.nodes[i].inputs[2]
     var y = tape.nodes[i].output
+    var one = tape.uniform_grad(y)
+    if one:
+        var g = one.value()
+        if tape.needs_grad(a):
+            tape.accumulate(
+                a,
+                map_eager[_scaled3[dtype, da, ...]](
+                    tape[a], tape[b], tape[c], g
+                ),
+            )
+        if tape.needs_grad(b):
+            tape.accumulate(
+                b,
+                map_eager[_scaled3[dtype, db, ...]](
+                    tape[a], tape[b], tape[c], g
+                ),
+            )
+        if tape.needs_grad(c):
+            tape.accumulate(
+                c,
+                map_eager[_scaled3[dtype, dc, ...]](
+                    tape[a], tape[b], tape[c], g
+                ),
+            )
+        return
     if tape.needs_grad(a):
         tape.accumulate(
             a,

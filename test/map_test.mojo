@@ -1,10 +1,15 @@
 import std.math as math
+from std.memory import bitcast
 
 from ember import Device, Tensor, gpu_count
 from ember.autograd import Tape
 from ember.autograd import map as tape_map
+from ember.autograd import add as tape_add
+from ember.autograd import mean as tape_mean
+from ember.autograd import mul as tape_mul
 from ember.autograd import sum as tape_sum
 from ember.kernels.cpu import activation
+from ember.nn import Parameter, ParamRef
 from ember.ops import map, map_
 from test.utils.test_results import TensorTestResults
 
@@ -504,12 +509,234 @@ def check_map_inputs_on_tape(mut results: TensorTestResults) raises:
         )
 
 
+def _uniform_cases(
+    device: Device, x: Tensor[F32], w: Tensor[F32]
+) raises -> List[Tensor[F32]]:
+    """Gradients that are one number for every element on their way down:
+    `sum` and `mean` give their input such a gradient, `map` reads it as a
+    scalar, and every other reader gets a tensor."""
+    var out = List[Tensor[F32]]()
+    # A leaf below a mean: the number is written out after the pass.
+    var t1 = Tape[F32]()
+    var a = t1.leaf(x.to(device))
+    t1.backward(tape_mean(t1, a))
+    out.append(t1.grad(a).cpu())
+    # A mean right after a map: the map reads the number 1 / n.
+    var t2 = Tape[F32]()
+    var b = t2.leaf(x.to(device))
+    t2.backward(
+        tape_mean(t2, tape_map[_gelu[F32, ...], _gelu_grad[F32, ...]](t2, b))
+    )
+    out.append(t2.grad(b).cpu())
+    # A product between the map and the sum: `mul` reads tensors only, so
+    # the tape writes its gradient out, and the map gets a tensor.
+    var t3 = Tape[F32]()
+    var c = t3.leaf(x.to(device))
+    var weights = t3.input(w.to(device))
+    var y3 = tape_map[_gelu[F32, ...], _gelu_grad[F32, ...]](t3, c)
+    t3.backward(tape_sum(t3, tape_mul(t3, y3, weights)))
+    out.append(t3.grad(c).cpu())
+    # A map of a map: the outer one reads the number, the inner one the
+    # tensor that the outer one made.
+    var t4 = Tape[F32]()
+    var d = t4.leaf(x.to(device))
+    var inner = tape_map[_gelu[F32, ...], _gelu_grad[F32, ...]](t4, d)
+    t4.backward(
+        tape_sum(t4, tape_map[_gelu[F32, ...], _gelu_grad[F32, ...]](t4, inner))
+    )
+    out.append(t4.grad(d).cpu())
+    # One value below two sums: a number and a number.
+    var t5 = Tape[F32]()
+    var e = t5.leaf(x.to(device))
+    t5.backward(tape_add(t5, tape_sum(t5, e), tape_mean(t5, e)))
+    out.append(t5.grad(e).cpu())
+    # A number and a tensor for one value, in both orders of arrival.
+    var t6 = Tape[F32]()
+    var f = t6.leaf(x.to(device))
+    var plain = tape_sum(t6, f)
+    var curved = tape_sum(
+        t6, tape_map[_gelu[F32, ...], _gelu_grad[F32, ...]](t6, f)
+    )
+    t6.backward(tape_add(t6, plain, curved))
+    out.append(t6.grad(f).cpu())
+    var t7 = Tape[F32]()
+    var g = t7.leaf(x.to(device))
+    var curved7 = tape_sum(
+        t7, tape_map[_gelu[F32, ...], _gelu_grad[F32, ...]](t7, g)
+    )
+    var plain7 = tape_sum(t7, g)
+    t7.backward(tape_add(t7, curved7, plain7))
+    out.append(t7.grad(g).cpu())
+    # A parameter below a mean: its gradient buffer gets the number in
+    # every element.
+    var weight = Parameter[F32](x.to(device))
+    var t8 = Tape[F32]()
+    var h = t8.param(ParamRef[F32](weight), name="weight")
+    t8.backward(tape_mean(t8, h))
+    out.append(t8.grad(h).cpu())
+    # A parameter below a map and a sum.
+    var weight9 = Parameter[F32](x.to(device))
+    var t9 = Tape[F32]()
+    var k = t9.param(ParamRef[F32](weight9), name="weight")
+    t9.backward(
+        tape_sum(t9, tape_map[_gelu[F32, ...], _gelu_grad[F32, ...]](t9, k))
+    )
+    out.append(t9.grad(k).cpu())
+    return out^
+
+
+def check_uniform_gradients(mut results: TensorTestResults) raises:
+    print("\nTest: gradients that are one number")
+    var n = 1003
+    var x = _signed[F32](n)
+    var w = _signed[F32](n)
+    var want = List[Tensor[F32]]()
+    for _ in range(9):
+        want.append(Tensor[F32]([n]))
+    for i in range(n):
+        var u = Float64(x.load(i))
+        var slope = (_gelu_ref(u + 1e-6) - _gelu_ref(u - 1e-6)) / 2e-6
+        var v = _gelu_ref(u)
+        var outer = (_gelu_ref(v + 1e-6) - _gelu_ref(v - 1e-6)) / 2e-6
+        want[0].store(i, Float32(1.0 / Float64(n)))
+        want[1].store(i, Float32(slope / Float64(n)))
+        want[2].store(i, Float32(slope * Float64(w.load(i))))
+        want[3].store(i, Float32(outer * slope))
+        want[4].store(i, Float32(1.0 + 1.0 / Float64(n)))
+        want[5].store(i, Float32(1.0 + slope))
+        want[6].store(i, Float32(1.0 + slope))
+        want[7].store(i, Float32(1.0 / Float64(n)))
+        want[8].store(i, Float32(slope))
+    var names = [
+        "a leaf below a mean",
+        "a mean after a map",
+        "a product between map and sum",
+        "a map of a map",
+        "a sum and a mean of one value",
+        "a number, then a tensor",
+        "a tensor, then a number",
+        "a parameter below a mean",
+        "a parameter below a map and a sum",
+    ]
+    var devices: List[Device] = [Device.cpu()]
+    if gpu_count() > 0:
+        devices.append(Device.gpu())
+    for device in devices:
+        var got = _uniform_cases(device, x, w)
+        for k in range(9):
+            results.assert_close(
+                _worst(want[k], got[k]),
+                0,
+                String(names[k], " on ", device),
+                atol=2e-5,
+            )
+
+
+def _log[d: DType, w: Int](x: SIMD[d, w]) -> SIMD[d, w]:
+    return activation.log(x)
+
+
+def _log_ulps(device: Device, x: Tensor[F32]) raises -> Float64:
+    """The largest error of `activation.log` over `x`, in units of the last
+    place of the float64 result rounded to float32."""
+    var got = map[_log[F32, ...]](x.to(device)).cpu()
+    var worst = 0.0
+    for i in range(x.size):
+        var want = math.log(Float64(x.load(i)))
+        var a = abs(Float64(Float32(want)))
+        if a == 0:
+            if got.load(i) != 0:
+                return 1e30
+            continue
+        var ulp = 2.0 ** (math.floor(math.log2(a)) - 23)
+        worst = max(worst, abs(Float64(got.load(i)) - want) / ulp)
+    return worst
+
+
+def check_log(mut results: TensorTestResults) raises:
+    print("\nTest: log in a formula")
+    # Every 7,001st normal float32 from the smallest to the largest: more
+    # than one thread's worth, so the CPU runs them on several.
+    var first = 0x00800000
+    var n = (0x7F800000 - first) // 7001
+    var x = Tensor[F32]([n])
+    for i in range(n):
+        x.store(
+            i,
+            bitcast[F32, 1](SIMD[DType.int32, 1](Int32(first + i * 7001)))[0],
+        )
+    results.assert_close(
+        _log_ulps(Device.cpu(), x), 0, "log within 1 ulp", atol=1.0
+    )
+    # Next to 1, where the library's log on the GPU is 40,000 ulp off.
+    var near = Tensor[F32]([4096])
+    for i in range(4096):
+        near.store(i, Float32(1.0 + Float64(i - 2048) * 1.2e-7))
+    results.assert_close(
+        _log_ulps(Device.cpu(), near), 0, "log next to 1", atol=1.0
+    )
+
+    var infinity = Float32(1e30) * Float32(1e30)
+    var special = Tensor[F32]([6])
+    special.store(0, 0.0)
+    special.store(1, -1.0)
+    special.store(2, infinity)
+    special.store(3, infinity - infinity)
+    special.store(4, 1.0)
+    # The largest subnormal number: its exponent field is 0.
+    special.store(5, bitcast[F32, 1](SIMD[DType.int32, 1](0x007FFFFF))[0])
+    var devices: List[Device] = [Device.cpu()]
+    if gpu_count() > 0:
+        results.assert_close(
+            _log_ulps(Device.gpu(), x), 0, "log within 1 ulp, GPU", atol=1.0
+        )
+        results.assert_close(
+            _log_ulps(Device.gpu(), near), 0, "log next to 1, GPU", atol=1.0
+        )
+        devices.append(Device.gpu())
+    for device in devices:
+        var y = map[_log[F32, ...]](special.to(device)).cpu()
+        var name = String("log on ", device, ": ")
+        results.assert_close(
+            1.0 if y.load(0) == -infinity else 0.0,
+            1.0,
+            name + "0 gives -infinity",
+        )
+        results.assert_close(
+            1.0 if y.load(1) != y.load(1) else 0.0, 1.0, name + "-1 gives a NaN"
+        )
+        results.assert_close(
+            1.0 if y.load(2) == infinity else 0.0, 1.0, name + "infinity stays"
+        )
+        results.assert_close(
+            1.0 if y.load(3) != y.load(3) else 0.0, 1.0, name + "a NaN stays"
+        )
+        results.assert_close(
+            1.0 if y.load(4) == 0 else 0.0, 1.0, name + "1 gives 0"
+        )
+        results.assert_close(
+            Float64(y.load(5)), -87.33654486976, name + "subnormal", atol=1e-5
+        )
+
+    # float64 goes through the library.
+    var wide = Tensor[F64]([100])
+    for i in range(100):
+        wide.store(i, 0.01 + Float64(i) * 0.37)
+    var wide_log = map[_log[F64, ...]](wide)
+    var worst = 0.0
+    for i in range(100):
+        worst = max(worst, abs(wide_log.load(i) - math.log(wide.load(i))))
+    results.assert_close(worst, 0, "log in float64", atol=1e-14)
+
+
 def map_test() raises:
     var results = TensorTestResults()
     check_map(results)
+    check_log(results)
     check_map_errors(results)
     check_map_on_tape(results)
     check_map_inputs_on_tape(results)
+    check_uniform_gradients(results)
     results.print_summary()
     if results.failed > 0:
         raise Error(String(results.failed) + " map checks failed")

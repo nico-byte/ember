@@ -3,6 +3,7 @@
 from std.algorithm import vectorize
 from std.sys import simd_width_of
 
+from ember.kernels.cpu.parallel import parallel_for
 from ember.tensor._pointer import DataPointer
 
 
@@ -67,10 +68,20 @@ def sum_rows[
         vectorize[simd_width_of[dtype]()](cols, fold)
 
 
+comptime _SUM_BLOCK = 1 << 16
+"""Elements that `sum_all` adds into one partial sum. The blocks do not
+depend on the number of cores, so neither does the result."""
+
+
 def sum_all[
     dtype: DType, //
 ](src: Pointer[Scalar[dtype], _], size: Int) -> Float64:
     """The sum of `size` contiguous elements, accumulated in Float64.
+
+    Blocks of 65,536 elements are summed on all cores, each with four
+    vectors of Float64, and the sums of the blocks are added in order. One
+    Float64 loop over all elements took 7 ms for 16.8 million float32
+    elements: an addition must wait for the one before it.
 
     Parameters:
         dtype: The element type.
@@ -82,7 +93,52 @@ def sum_all[
     Returns:
         The sum.
     """
+    if size <= _SUM_BLOCK:
+        return _sum_block(src, size)
+    var blocks = (size + _SUM_BLOCK - 1) // _SUM_BLOCK
+    var partial = List[Float64](length=blocks, fill=0)
+    var pp = partial.unsafe_ptr()
+
+    def block(b: Int) {imm src, imm pp, imm size}:
+        var first = b * _SUM_BLOCK
+        pp.unsafe_store(
+            b,
+            _sum_block(src.unsafe_offset(first), min(_SUM_BLOCK, size - first)),
+        )
+
+    # An element costs a quarter of what one costs in an elementwise loop
+    # (0.03 ns): a task is worth its start from a million elements.
+    parallel_for(blocks, _SUM_BLOCK // 4, block)
     var total = Float64(0)
-    for i in range(size):
+    for b in range(blocks):
+        total += partial[b]
+    return total
+
+
+@always_inline
+def _sum_block[
+    dtype: DType, //
+](src: Pointer[Scalar[dtype], _], size: Int) -> Float64:
+    """The sum of one block: four accumulators, so that four additions run
+    at a time, then the last elements one by one."""
+    comptime F64 = DType.float64
+    comptime w = simd_width_of[F64]()
+    var a0 = SIMD[F64, w](0)
+    var a1 = SIMD[F64, w](0)
+    var a2 = SIMD[F64, w](0)
+    var a3 = SIMD[F64, w](0)
+    var i = 0
+    while i + 4 * w <= size:
+        a0 += src.unsafe_load[width=w](i).cast[F64]()
+        a1 += src.unsafe_load[width=w](i + w).cast[F64]()
+        a2 += src.unsafe_load[width=w](i + 2 * w).cast[F64]()
+        a3 += src.unsafe_load[width=w](i + 3 * w).cast[F64]()
+        i += 4 * w
+    while i + w <= size:
+        a0 += src.unsafe_load[width=w](i).cast[F64]()
+        i += w
+    var total = ((a0 + a1) + (a2 + a3)).reduce_add()
+    while i < size:
         total += Float64(src.unsafe_load(i))
+        i += 1
     return total

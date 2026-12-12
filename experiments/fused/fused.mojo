@@ -90,7 +90,7 @@ def focal[
     """The binary focal loss of each logit z with target t, gamma = 2:
     alpha_t (1 - p_t)^2 times the cross-entropy."""
     var p = activation.sigmoid(z)
-    var ce = max(z, 0) - z * t + log(1 + exp(-abs(z)))
+    var ce = max(z, 0) - z * t + activation.log(1 + exp(-abs(z)))
     var q = 1 - (p * t + (1 - p) * (1 - t))
     return (alpha * t + (1 - alpha) * (1 - t)) * q * q * ce
 

@@ -4,6 +4,7 @@ from std.python import Python, PythonObject
 
 from ember import Tensor, relu, relu_backward
 from ember.ops import gather_rows
+from ember.ops import sum as sum_all
 import ember.autograd as ag
 from ember.autograd import Tape
 from ember.interop import from_numpy, numpy_view
@@ -121,6 +122,17 @@ def check_elementwise(mut results: TensorTestResults) raises:
     _check(results, "a * b", a * b, a_np * b_np)
     _check(results, "a / b", a / b, a_np / b_np)
     _check(results, "b ** a", b**a, b_np**a_np)
+    # The exponents 0.5 and 2 take the square root and the product.
+    _check(results, "b ** 0.5", b**0.5, np.sqrt(b_np))
+    _check(results, "b.sqrt()", b.sqrt(), np.sqrt(b_np))
+    _check(results, "a ** 2", a**2.0, a_np * a_np)
+    _check(results, "b ** 1.5", b**1.5, b_np ** np.float32(1.5))
+    var negative = (b * -1.0) ** 0.5
+    results.assert_close(
+        1.0 if negative.load(0) != negative.load(0) else 0.0,
+        1.0,
+        "the root of a negative number is a NaN",
+    )
     _check(results, "a * 3", a * 3.0, a_np * np.float32(3.0))
     _check(results, "a - 0.5", a - 0.5, a_np - np.float32(0.5))
     var y = relu(a)
@@ -130,6 +142,44 @@ def check_elementwise(mut results: TensorTestResults) raises:
         "relu_backward",
         relu_backward(y, b),
         np.where(a_np > 0, b_np, np.float32(0)),
+    )
+
+
+def _sum_of[dtype: DType](n: Int) raises -> Float64:
+    """The sum of n small whole numbers minus their exact sum."""
+    var x = Tensor[dtype]([n])
+    var want = 0
+    for i in range(n):
+        var v = i % 7 - 3
+        x.store(i, Scalar[dtype](v))
+        want += v
+    return Float64(sum_all(x).load(0)) - Float64(want)
+
+
+def check_sum(mut results: TensorTestResults) raises:
+    """The sum runs in blocks of 65,536 elements on several cores: sizes
+    around one block, with a rest after the last vector, and with threads.
+    Whole numbers make every order of the additions exact."""
+    print("\nTest: sum of all elements")
+    for n in [1, 5, 1000, 65536, 65537, 300001, (1 << 22) + 13]:
+        results.assert_close(
+            _sum_of[F32](n), 0, String("sum of ", n, " float32"), atol=0
+        )
+    results.assert_close(
+        _sum_of[DType.float64](300001), 0, "sum of float64", atol=0
+    )
+    results.assert_close(
+        _sum_of[DType.bfloat16](70001), 0, "sum of bfloat16", atol=0
+    )
+    # Float64 accumulation: 0.1 added 3 million times is within a float32
+    # rounding of 300,000; a float32 accumulator is off by 2%.
+    var tenths = Tensor[F32]([3_000_000])
+    tenths.fill(0.1)
+    results.assert_close(
+        Float64(sum_all(tenths).load(0)),
+        3_000_000 * Float64(Float32(0.1)),
+        "sum accumulates in float64",
+        rtol=1e-7,
     )
 
 
@@ -512,6 +562,7 @@ def nn_test() raises:
     check_mlp_against_autograd(results)
     check_from_numpy(results)
     check_elementwise(results)
+    check_sum(results)
     check_numpy_view(results)
     check_view_lifetime(results)
     check_constructors(results)

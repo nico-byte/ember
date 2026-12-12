@@ -419,12 +419,39 @@ browser.
   keeps `t` alive while a kernel uses the pointer. Before this, the tests found a bug in
   `accumulate`, where a tensor was freed before the kernel that read it.
 
+### Gradients that are one number
+
+`sum` and `mean` give every element of their input the same gradient. The backward
+function of `sum` used to write it as a tensor (`full_by`), which the next backward
+function read: 64 MB each way for 16.8 million float32 elements, more than the formula
+between them.
+
+The tape can hold such a gradient as one Float64. `Tape.accumulate_uniform(v, value)` stores
+it, and two such gradients for one value add up as numbers.
+
+- An operation recorded with `takes_uniform=True` reads the number with
+  `Tape.uniform_grad(y)` before it calls `grad` or `take_grad`. `ember.autograd.map` and the
+  formulas of `ember.compile` do: `map` takes the number as a scalar, so their backward
+  pass reads the inputs only.
+- Before the backward function of any other node runs, the tape writes the tensor out. The
+  same happens for every gradient that is still a number when the pass ends, so `grad(v)`
+  of a leaf returns a tensor as before. A parameter gets the number added to its buffer at
+  once, and a tensor that arrives for the same value takes the number up.
+- `sum` needs the gradient of its own output as a number on the host. `Tape.host_grad`
+  gives it when it is a uniform gradient, the 1 that `backward(loss)` starts from, or a
+  gradient in host memory. A gradient on a GPU that is not the loss's stays there, and
+  `full_by` writes the tensor as before: reading it would wait for the GPU and cannot be
+  part of a captured step.
+
+`sum(gelu(x))`, forward and backward for 16.8 million elements on the GPU, takes 855 µs
+with it and took 1,295 µs before; PyTorch takes 859 µs.
+
 ### Extension points
 
 | To add             | Write                                                                                          |
 | ------------------ | ---------------------------------------------------------------------------------------------- |
 | A new operation    | One file: a forward function that records, a backward function that accumulates, and a gradient test. |
-| A new activation   | No file: `map[f, df](tape, x)` with the formula and its derivative, as functions of SIMD vectors; two and three inputs take one derivative each. Both passes run in one loop or one GPU kernel. |
+| A new activation   | No file: `map[f, df](tape, x)` with the formula and its derivative, as functions of SIMD vectors; two and three inputs take one derivative each. Both passes run in one loop or one GPU kernel. From Python, `ember.compile` writes both from a Python function. |
 | A new layer        | A Module struct that uses operations and gives a list of its parameters.                       |
 | A new loss         | An operation with a scalar output. Use a fused form where it is faster.                        |
 | A new optimizer    | A struct that conforms to `Optimizer`. It keeps its own state, for example the Adam moments, and adds its update loop to `kernels/cpu/optim.mojo`. |

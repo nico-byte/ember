@@ -2,6 +2,7 @@
 
 from std.memory import unsafe_memcpy
 from std.python import Python, PythonObject
+from std.sys import size_of
 
 from ember.tensor import TensorLayout, Tensor
 
@@ -42,6 +43,23 @@ def from_numpy[dtype: DType](array: PythonObject) raises -> Tensor[dtype]:
     return tensor^
 
 
+def _typestr[dtype: DType]() -> String:
+    """The `typestr` of the NumPy dtype with the memory layout of `dtype`
+    on a little-endian machine, e.g. "<f4". NumPy has no bfloat16: its name
+    here matches no array."""
+    comptime if dtype == DType.bfloat16:
+        return "bfloat16"
+    comptime size = size_of[Scalar[dtype]]()
+    var order = "|" if size == 1 else "<"
+    comptime if dtype == DType.bool:
+        return "|b1"
+    comptime if dtype.is_floating_point():
+        return String(order, "f", size)
+    comptime if dtype.is_signed():
+        return String(order, "i", size)
+    return String(order, "u", size)
+
+
 def numpy_view[dtype: DType](array: PythonObject) raises -> Tensor[dtype]:
     """A tensor over the memory of a NumPy array, without a copy.
 
@@ -63,25 +81,30 @@ def numpy_view[dtype: DType](array: PythonObject) raises -> Tensor[dtype]:
         An error if the array's dtype is not `dtype`, or a stride is not a
         whole number of elements.
     """
-    if String(array.dtype) != String(dtype):
+    # One attribute gives the type, the address and the shape. `str` of a
+    # dtype, which this function compared before, is Python code in NumPy.
+    var info = array.__array_interface__
+    if String(info["typestr"]) != _typestr[dtype]():
         raise Error(
             "numpy_view: the array has dtype ",
             String(array.dtype),
             ", not ",
             String(dtype),
         )
-    var itemsize = Int(py=array.itemsize)
+    comptime itemsize = size_of[Scalar[dtype]]()
     var shape = List[Int]()
     var strides = List[Int]()
-    for i in range(Int(py=array.ndim)):
-        shape.append(Int(py=array.shape[i]))
-        var stride = Int(py=array.strides[i])
+    var shape_tuple = info["shape"]
+    var stride_tuple = array.strides
+    for i in range(len(shape_tuple)):
+        shape.append(Int(py=shape_tuple[i]))
+        var stride = Int(py=stride_tuple[i])
         if stride % itemsize != 0:
             raise Error(
                 "numpy_view: a stride is not a whole number of elements"
             )
         strides.append(stride // itemsize)
-    var ptr = array.ctypes.data.unsafe_get_as_pointer[dtype]()
+    var ptr = info["data"][0].unsafe_get_as_pointer[dtype]()
     return Tensor[dtype]._external(
         ptr.unsafe_origin_cast[MutUntrackedOrigin](),
         TensorLayout(shape, strides),

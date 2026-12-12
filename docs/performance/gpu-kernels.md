@@ -268,6 +268,48 @@ The time of one call in µs, before and after:
 Float32 on the GPU is 10% slower at 4 million elements, where input and output just fit the
 GPU's L2 cache and the kernel is not waiting for memory, and unchanged at the other sizes.
 
+### log
+
+A `map` formula can call the `log` of `std.math`. Against `log` in float64, rounded to
+float32, over every 499th normal float32 value from the smallest to the largest:
+
+| `log` in a formula | Largest error | Also |
+| ------------------ | ------------: | ---- |
+| Library, CPU | 0.87 ulp | It does not get faster with threads: see below. |
+| Library, GPU | 40,407 ulp | At 1.000027. The result is right to an absolute 7e-8, so the error grows as the result approaches 0. A subnormal input returns -infinity. |
+| `activation.log`, CPU and GPU | 0.76 ulp | |
+
+`ember.kernels.cpu.activation.log` is Cephes' `logf` on SIMD vectors: x = 2^e m with m
+between sqrt(1/2) and sqrt(2), a polynomial of degree 8 in m - 1, and e times ln(2) added
+in two parts, the first with 9 bits, so that it is exact. A subnormal input has no exponent
+field to read and is multiplied by 2^23 first. Selects at the end give -infinity for 0, a NaN
+for a negative number, and keep infinity and NaNs. Float64 uses the library, and the 16-bit
+types are computed in float32. `ember.compile` writes this function for `np.log`.
+
+Microseconds for one `map` call with `log` alone, float32:
+
+| | Elements | Library `log` | `activation.log` |
+| --- | ---: | ---: | ---: |
+| CPU, 1 thread | 65,536 | 17.7 | 16.0 |
+| CPU, 1 thread | 262,144 | 72.5 | 65.4 |
+| CPU, 2 tasks | 524,288 | 289 | 102 |
+| CPU, 4 tasks | 1,048,576 | 291 | 103 |
+| CPU, 8 tasks | 2,097,152 | 304 | 156 |
+| GPU | 65,536 | 6.4 to 13.1 | 7.1 to 7.3 |
+| GPU | 16,777,216 | 386 | 384 |
+
+The library's `log` is vectorized on the CPU, 0.27 ns per element on one thread, but two
+tasks take four times as long as one thread takes for half the elements. The library's
+`exp` and `log1p` scale with the tasks (1,048,576 elements: 61 µs and 131 µs), so the cause
+is in that `log`; it was not looked for. On the GPU both are bound by memory.
+
+The CPU worker threads treat subnormal numbers as zero, also for the library's functions:
+`log` of a subnormal number is -infinity in a loop that runs as tasks, and -87.3 on the
+calling thread.
+
+A second attempt, `log1p` as `log(u) x / (u - 1)` with u = 1 + x, was 2.3 ulp off. The
+library's `log1p` is within 0.78 ulp on both devices and as fast, so formulas use it.
+
 ## Sum
 
 `sum_all` adds all elements in two kernels and uses no atomics, so the result is the same on
@@ -278,7 +320,8 @@ every run.
    Float64 partial sum.
 2. One block adds the partial sums and writes the result in the tensor's type.
 
-It accumulates in Float64 like the CPU `sum_all`. Adding every element in Float64 took 217 µs
+It accumulates in Float64 like the CPU `sum_all`, which adds blocks of 65,536 elements on
+all cores and then the block sums in order. Adding every element in Float64 took 217 µs
 for 16.8 million floats, against 170 µs for PyTorch, which adds in Float32: each Float64 add,
 slow on a consumer GPU, waited for the one before, and the next load waited with it. So each
 thread now loads 4 vectors at once (16 elements), adds them in Float32 and adds that to its
