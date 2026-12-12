@@ -111,10 +111,12 @@ size of its terms: for 256 images of 28 x 28 it came out 10% short. The float32 
 faster, 1.7 ms against 8.8 ms for a forward and backward pass of 64 x 8 x 28 x 28 to 16
 channels, since the blocked product widens 16-bit operands anyway.
 
-Not changed: on the GPU, a float32 product whose K is not split is one sum per thread.
-`matmul_tn` 128 x 784 x 4096 of random elements is off by 3.5e-6 there, against 3.7e-7 for
-cuBLAS. Block sums in that kernel need a second set of accumulators in registers, and their
-cost has not been measured.
+On the GPU, a float32 product whose K is not split is one sum per thread. `matmul_tn`
+128 x 784 x 4096 of random elements was off by 2.8e-6 there, against 4.4e-7 for cuBLAS.
+Block sums inside that kernel were measured and cost 9 to 42% of its speed. Products with a
+long K on small tiles now run K in slices instead, as cuBLAS does, and are both more accurate
+and faster; products on 128 x 128 tiles are unchanged.
+[Ordered slices](gpu-kernels.md#ordered-slices) has the method and the numbers.
 
 ## Block sizes from the cache
 

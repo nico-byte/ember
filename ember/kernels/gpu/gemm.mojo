@@ -23,15 +23,20 @@ How a thread block works, for a tile of `BM` rows and `BN` columns of C:
 3. Thread blocks run in groups of 8 block rows, so blocks that run at the
    same time share tiles of A and B in the L2 cache.
 
-With split-K, the grid also splits K into chunks; each chunk writes its
-own partial product, and a second kernel adds them in a fixed order, so
-the result is the same on every run.
+With split-K, the grid also splits K into slices, and the result is the
+same on every run. The slices either write one partial product each, which
+a second kernel adds in a fixed order, or add their sums to C from their
+own blocks, one slice after the other (the ordered split, as CUTLASS's
+serial split-K). `_choose_async` picks the form: ordered slices for a long
+K on 64 x 64 tiles when the product has many tiles, partial products
+otherwise, and always for convolutions.
 """
 
 from std.collections import Array
 from std.math import ceildiv
 from std.memory import bitcast, stack_allocation
 from std.sys import size_of
+from std.sys.intrinsics import llvm_intrinsic
 from std.utils.numerics import get_accum_type
 from std.utils.static_tuple import StaticTuple
 
@@ -322,9 +327,18 @@ trait Operand:
 trait Output:
     """How the kernel writes C."""
 
+    comptime SLICES: Bool
+    """Whether the slices of a split K may add their sums to C one after
+    the other: a `store` with `accumulate` then adds exactly `v`, nothing
+    else (no bias)."""
+
     @staticmethod
     def store[
-        dtype: DType, vdtype: DType, width: Int, accumulate: Bool
+        dtype: DType,
+        vdtype: DType,
+        width: Int,
+        accumulate: Bool,
+        fresh: Bool = False,
     ](
         c: GpuPointer[dtype],
         g: Geometry,
@@ -347,6 +361,10 @@ trait Output:
             vdtype: The element type of the values.
             width: How many consecutive elements.
             accumulate: Whether to add to C instead of overwriting it.
+            fresh: With `accumulate`, whether another block of this launch
+                wrote C: the load then bypasses the L1 cache, which may
+                hold what C was before (L1 is not coherent between
+                multiprocessors).
 
         Args:
             c: The output.
@@ -594,10 +612,17 @@ struct StridedOutput[vector: Bool](Output):
         vector: Whether every row starts 16-byte aligned.
     """
 
+    comptime SLICES = True
+    """See `Output.SLICES`."""
+
     @staticmethod
     @always_inline
     def store[
-        dtype: DType, vdtype: DType, width: Int, accumulate: Bool
+        dtype: DType,
+        vdtype: DType,
+        width: Int,
+        accumulate: Bool,
+        fresh: Bool = False,
     ](
         c: GpuPointer[dtype],
         g: Geometry,
@@ -615,6 +640,10 @@ struct StridedOutput[vector: Bool](Output):
             vdtype: The element type of the values.
             width: How many consecutive elements.
             accumulate: Whether to add to C instead of overwriting it.
+            fresh: With `accumulate`, whether another block of this launch
+                wrote C: the load then bypasses the L1 cache, which may
+                hold what C was before (L1 is not coherent between
+                multiprocessors).
 
         Args:
             c: The output.
@@ -634,9 +663,9 @@ struct StridedOutput[vector: Bool](Output):
                     c.unsafe_store[alignment=align](
                         at,
                         (
-                            c.unsafe_load[width=width, alignment=align](
-                                at
-                            ).cast[vdtype]()
+                            c.unsafe_load[
+                                width=width, alignment=align, volatile=fresh
+                            ](at).cast[vdtype]()
                             + v
                         ).cast[dtype](),
                     )
@@ -648,9 +677,10 @@ struct StridedOutput[vector: Bool](Output):
                 comptime if accumulate:
                     c.unsafe_store(
                         at + i,
-                        (c.unsafe_load(at + i).cast[vdtype]() + v[i]).cast[
-                            dtype
-                        ](),
+                        (
+                            c.unsafe_load[volatile=fresh](at + i).cast[vdtype]()
+                            + v[i]
+                        ).cast[dtype](),
                     )
                 else:
                     c.unsafe_store(at + i, v[i].cast[dtype]())
@@ -1376,6 +1406,7 @@ def _gemm_async_kernel[
     C: Output,
     tiles: Tiles,
     accumulate: Bool,
+    ordered: Bool = False,
 ](
     c: GpuPointer[dtype],
     a: GpuPointer[dtype],
@@ -1388,9 +1419,22 @@ def _gemm_async_kernel[
     k: Int64,
     splits: Int64,
     k_chunk: Int64,
+    locks: GpuPointer[DType.int32],
 ):
     """The product with a `tiles.stages`-deep pipeline of `cp.async`
-    copies; otherwise as `_gemm_kernel`."""
+    copies; otherwise as `_gemm_kernel`.
+
+    With `ordered`, the slices of a split K write C themselves: `c` is the
+    output, not a buffer of partial products, and `locks` holds one zero
+    per tile of C and batch. The block of slice s waits until the lock of
+    its tile shows s, adds its sums to C (slice 0 writes them, or adds
+    them for C += A B) and sets the lock to s + 1; the last slice sets it
+    to 0. So every element is the sum of its slices in their order, as
+    with partial products, without the buffer and the second kernel.
+
+    A block can only wait for a slice that has started: blocks start in
+    the order of their index, and the slice is its slowest part.
+    """
     comptime BM = tiles.bm
     comptime BN = tiles.bn
     comptime BK = tiles.bk
@@ -1610,26 +1654,58 @@ def _gemm_async_kernel[
                     comptime for jn in range(TN):
                         acc[i][jn] = ta[i].fma(tb[jn], acc[i][jn])
 
-    comptime for i in range(TM):
-        var r = row0 + (i // 4) * 4 * TY + ty * 4 + i % 4
-        if r < M:
-            comptime for h in range(TN // 4):
-                var col = col0 + h * 4 * TX + tx * 4
-                C.store[dtype, dtype, 4, accumulate](
-                    c,
-                    gc,
-                    z,
-                    r,
-                    col,
-                    SIMD[dtype, 4](
-                        acc[i][h * 4],
-                        acc[i][h * 4 + 1],
-                        acc[i][h * 4 + 2],
-                        acc[i][h * 4 + 3],
-                    ),
-                    M,
-                    N,
-                )
+    # Where C is: the plane of a partial product, or the batch.
+    var plane = z
+    var slice = 0
+    comptime if ordered:
+        plane = batch
+        slice = z % Int(splits)
+        # One thread watches the lock; the others wait for it at the
+        # barrier.
+        if t == 0:
+            var lock = locks.unsafe_offset(batch * tiles_m * tiles_n + bid)
+            while Int(lock.unsafe_load[volatile=True](0)) != slice:
+                pass
+        barrier()
+    # The slices after the first add to what the slices before wrote.
+    comptime for later in range(2 if ordered else 1):
+        if (slice != 0) == (later == 1):
+            comptime for i in range(TM):
+                var r = row0 + (i // 4) * 4 * TY + ty * 4 + i % 4
+                if r < M:
+                    comptime for h in range(TN // 4):
+                        var col = col0 + h * 4 * TX + tx * 4
+                        C.store[
+                            dtype,
+                            dtype,
+                            4,
+                            accumulate or later == 1,
+                            later == 1,
+                        ](
+                            c,
+                            gc,
+                            plane,
+                            r,
+                            col,
+                            SIMD[dtype, 4](
+                                acc[i][h * 4],
+                                acc[i][h * 4 + 1],
+                                acc[i][h * 4 + 2],
+                                acc[i][h * 4 + 3],
+                            ),
+                            M,
+                            N,
+                        )
+    comptime if ordered:
+        # Every thread's stores are visible to the other blocks before
+        # the lock moves on.
+        llvm_intrinsic["llvm.nvvm.membar.gl", NoneType]()
+        barrier()
+        if t == 0:
+            var lock = locks.unsafe_offset(batch * tiles_m * tiles_n + bid)
+            lock.unsafe_store[volatile=True](
+                0, Int32(slice + 1 if slice + 1 < Int(splits) else 0)
+            )
 
 
 def _add_partials_kernel[
@@ -1720,6 +1796,7 @@ def _launch[
     k: Int,
     batches: Int,
     splits: Int,
+    ordered: Bool = False,
 ) raises:
     var grid = ceildiv(m, tiles.bm) * ceildiv(n, tiles.bn)
     # The cp.async pipeline for 4-byte elements of AFFINE operands; the
@@ -1729,7 +1806,7 @@ def _launch[
         B.AFFINE or B.PIPELINED
     ):
         _launch_async[dtype, A, B, C, tiles, accumulate](
-            ctx, c, a, b, ga, gb, gc, m, n, k, batches, splits
+            ctx, c, a, b, ga, gb, gc, m, n, k, batches, splits, ordered
         )
     else:
         if splits == 1:
@@ -1809,6 +1886,7 @@ def _launch_async[
     k: Int,
     batches: Int,
     splits: Int,
+    ordered: Bool,
 ) raises:
     var grid = ceildiv(m, tiles.bm) * ceildiv(n, tiles.bn)
     if splits == 1:
@@ -1826,12 +1904,38 @@ def _launch_async[
             Int64(k),
             Int64(1),
             Int64(k),
+            GpuPointer[DType.int32](unsafe_from_address=Int(c)),
             grid_dim=(grid, 1, batches),
             block_dim=tiles.threads(),
         )
         return
-    # Split-K: partial products of each K chunk, then their sum.
     var chunk = ceildiv(ceildiv(k, splits), tiles.bk) * tiles.bk
+    comptime if C.SLICES:
+        if ordered:
+            # Split-K, ordered: the slices add their sums to C themselves,
+            # in their order, each tile behind a lock that starts at 0.
+            var locks = ctx.enqueue_create_buffer[DType.int32](batches * grid)
+            locks.enqueue_fill(0)
+            ctx.enqueue_function[
+                _gemm_async_kernel[dtype, A, B, C, tiles, accumulate, True],
+            ](
+                c,
+                a,
+                b,
+                ga,
+                gb,
+                gc,
+                Int64(m),
+                Int64(n),
+                Int64(k),
+                Int64(splits),
+                Int64(chunk),
+                locks.unsafe_ptr(),
+                grid_dim=(grid, 1, batches * splits),
+                block_dim=tiles.threads(),
+            )
+            return
+    # Split-K: partial products of each K chunk, then their sum.
     var parts = ctx.enqueue_create_buffer[dtype](batches * splits * m * n)
     var p = parts.unsafe_ptr()
     var gp = Geometry(0)
@@ -1851,6 +1955,7 @@ def _launch_async[
         Int64(k),
         Int64(splits),
         Int64(chunk),
+        GpuPointer[DType.int32](unsafe_from_address=Int(p)),
         grid_dim=(grid, 1, batches * splits),
         block_dim=tiles.threads(),
     )
@@ -2051,17 +2156,32 @@ def _choose_async[
 ) raises:
     """Launch the `cp.async` kernel with the tile and K split for the shape.
 
-    The rules come from a sweep of 17 tiles and 1 to 16 splits over 24
-    shapes (squares, linear layers at batch 64 and 256 forward and
-    backward, long K, few rows), measured in cycles. In order:
+    The rules come from two sweeps, measured in cycles: 17 tiles and 1 to
+    16 splits over 24 shapes (squares, linear layers at batch 64 and 256
+    forward and backward, long K, few rows), and 6 tiles in 1 to 16 slices
+    over 27 shapes with K from 1024 to 16384. A long K runs in slices where
+    that costs no time: one sum per thread over K = 4096 is off by 9 times
+    as much as slices of 512. In order:
 
     1. 128 x 128 tiles, if they give every multiprocessor two blocks, or
        one block and K is at least 512: they read A and B least often.
-    2. With at most 32 rows, 32 x 64 tiles if they fill the GPU.
+       Never in slices: their arithmetic bounds the time, and slices took
+       16 to 34% longer.
+    2. With at most 32 rows, 32 x 64 tiles if they fill the GPU; with K
+       from 4096 in 2 ordered slices, which cost nothing (4 took 11%
+       longer).
     3. 64 x 64, then 32 x 32 tiles, the first that fills the GPU. A larger
        tile with fewer blocks lost: on the [128 x 3136] weight gradient of
        a linear layer with K = 256, 128 x 64 tiles took 21% longer than
-       64 x 64.
+       64 x 64. With a long K, 64 x 64 tiles in slices replace both:
+       - 64 x 64 fills the GPU and K is at least 4096: ordered slices of
+         512, at most 16.
+       - Only 32 x 32 fills it and K is at least 1024: with fewer than 16
+         tiles of 64 x 64, partial products as in rule 5 (the slices of a
+         tile all run at once, and ordered ones would wait for each
+         other); else ordered slices of 256 to 512, at least 3 blocks per
+         multiprocessor. If 64 x 64 tiles cover more than a quarter beyond
+         C, only from K = 4096.
     4. Otherwise the tiles cannot fill the GPU. With K below 192, 32 x 32
        tiles without a split: the sums of a split need a second kernel,
        which costs more than it saves. Else K is split so that about 1.8
@@ -2080,17 +2200,42 @@ def _choose_async[
             ctx, c, a, b, ga, gb, gc, m, n, k, batches, splits
         )
 
+    @always_inline
+    @__parameter
+    def ordered[T: Tiles](slices: Int) raises:
+        _launch[dtype, A, B, C, T, accumulate](
+            ctx, c, a, b, ga, gb, gc, m, n, k, batches, slices, True
+        )
+
     var large = _blocks(LARGE, m, n, batches)
     if _padding(LARGE, m, n) <= 1.25 and (
         large >= 2 * sms or (large >= sms and k >= 512)
     ):
         run[LARGE](1)
     elif m <= 32 and _blocks(ROWS_32, m, n, batches) >= sms:
-        run[ROWS_32](1)
+        if k >= 4096:
+            ordered[ROWS_32](2)
+        else:
+            run[ROWS_32](1)
     elif _fills(TILE_64, m, n, batches, sms):
-        run[TILE_64](1)
+        if k >= 4096:
+            ordered[TILE_64](min(k // 512, 16))
+        else:
+            run[TILE_64](1)
     elif _fills(SMALL, m, n, batches, sms) or k < 192:
-        run[SMALL](1)
+        var blocks = _blocks(TILE_64, m, n, batches)
+        if k < 1024:
+            run[SMALL](1)
+        elif blocks < 16:
+            run[SPLIT_64](max(1, min(ceildiv(16 * sms, 9 * blocks), k // 128)))
+        elif _padding(TILE_64, m, n) <= 1.25:
+            ordered[TILE_64](
+                min(max(ceildiv(3 * sms, blocks), k // 512), k // 256, 16)
+            )
+        elif k >= 4096:
+            ordered[TILE_64](min(k // 512, 16))
+        else:
+            run[SMALL](1)
     else:
         var target = 16 * sms
         var splits = max(

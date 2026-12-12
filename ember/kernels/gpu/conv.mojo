@@ -1561,10 +1561,17 @@ struct Planes[vector: Bool, has_bias: Bool](Output):
         has_bias: Whether to add bias[m] to every element.
     """
 
+    comptime SLICES = False
+    """See `Output.SLICES`: each store would add the bias again."""
+
     @staticmethod
     @always_inline
     def store[
-        dtype: DType, vdtype: DType, width: Int, accumulate: Bool
+        dtype: DType,
+        vdtype: DType,
+        width: Int,
+        accumulate: Bool,
+        fresh: Bool = False,
     ](
         c: GpuPointer[dtype],
         g: Geometry,
@@ -1582,6 +1589,7 @@ struct Planes[vector: Bool, has_bias: Bool](Output):
             vdtype: The element type of the values.
             width: How many consecutive elements.
             accumulate: Whether to add to C instead of overwriting it.
+            fresh: Whether a load of C bypasses the L1 cache.
 
         Args:
             c: The output.
@@ -1609,9 +1617,9 @@ struct Planes[vector: Bool, has_bias: Bool](Output):
                 var at = (img * channels + m) * plane + q
                 comptime align = width * size_of[dtype]()
                 comptime if accumulate:
-                    value += c.unsafe_load[width=width, alignment=align](
-                        at
-                    ).cast[vdtype]()
+                    value += c.unsafe_load[
+                        width=width, alignment=align, volatile=fresh
+                    ](at).cast[vdtype]()
                 c.unsafe_store[alignment=align](at, value.cast[dtype]())
                 return
         comptime for i in range(width):
@@ -1620,9 +1628,10 @@ struct Planes[vector: Bool, has_bias: Bool](Output):
                 comptime if accumulate:
                     c.unsafe_store(
                         at,
-                        (c.unsafe_load(at).cast[vdtype]() + value[i]).cast[
-                            dtype
-                        ](),
+                        (
+                            c.unsafe_load[volatile=fresh](at).cast[vdtype]()
+                            + value[i]
+                        ).cast[dtype](),
                     )
                 else:
                     c.unsafe_store(at, value[i].cast[dtype]())

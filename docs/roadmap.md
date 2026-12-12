@@ -181,5 +181,9 @@ Limits of the series for Ember:
   slower kernel that stages tiles in registers.
 - A captured step fixes what its host code decided at the capture: the shapes, the learning
   rate, and which parameters get a gradient. A different batch size needs its own capture.
+- On the GPU, a float32 product on 128 x 128 tiles (1024 x 1024 and larger) is one sum per
+  thread over all of K: 1024 x 1024 x 1024 of equal elements is off by 1.1e-5, 3 times
+  cuBLAS's error. Smaller products with a long K run in
+  [slices](performance/gpu-kernels.md#ordered-slices).
 - `ember.ops.sum` of a large tensor on the CPU is a single-threaded Float64 loop (7 ms for
   16.8 million elements).

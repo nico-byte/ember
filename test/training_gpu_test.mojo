@@ -9,6 +9,7 @@ from ember import Device, Tensor, gpu_count
 import ember.autograd as ag
 from ember.autograd import Tape, Value
 from ember.nn import Conv2d, Linear, ParamRef
+from ember.ops import matmul_tn
 from ember.optim import SGD, Adam
 from ember.tensor import StepGraph, capture
 from test.utils.test_results import TensorTestResults
@@ -521,6 +522,40 @@ def check_capture_errors(mut results: TensorTestResults) raises:
     )
 
 
+def check_captured_slices(mut results: TensorTestResults) raises:
+    print("\nTest: a product in K slices in a captured step")
+    # The slices of this product add to C in order, behind locks in a
+    # buffer of the launch. A replay has to find that buffer and its zeros
+    # again, with new inputs at every replay.
+    var gpu = Device.gpu()
+    var a = Tensor[F32].zeros([4096, 128], gpu)
+    var b = Tensor[F32].zeros([4096, 784], gpu)
+    var c = Tensor[F32].zeros([128, 784], gpu)
+
+    def step() raises {imm a, imm b, imm c}:
+        var out = c.view()
+        out.copy_from(matmul_tn(a, b))
+
+    var graph = capture(gpu, step)
+    var worst = 0.0
+    var worst_eager = 0.0
+    for s in range(4):
+        var host_a = _rand([4096, 128], 100 + s)
+        var host_b = _rand([4096, 784], 200 + s)
+        a.copy_from(host_a)
+        b.copy_from(host_b)
+        graph.replay()
+        worst = max(worst, _max_diff(matmul_tn(host_a, host_b), c.cpu()))
+        # The slices add in one order: the same bits as outside the graph.
+        worst_eager = max(worst_eager, _max_diff(matmul_tn(a, b), c))
+    # Sums of 4096 products between -1 and 1 cancel: the CPU and the GPU,
+    # which add in different orders, differ by up to 1e-4.
+    results.assert_close(worst, 0, "replays against the CPU", atol=5e-4)
+    results.assert_close(
+        worst_eager, 0, "replays against the eager product", atol=0
+    )
+
+
 def training_gpu_test() raises:
     var results = TensorTestResults()
     if gpu_count() == 0:
@@ -533,6 +568,7 @@ def training_gpu_test() raises:
     check_bf16_steps(results)
     check_float64_conv(results)
     check_capture_errors(results)
+    check_captured_slices(results)
     results.print_summary()
     if results.failed > 0:
         raise Error(String(results.failed) + " GPU training checks failed")

@@ -748,6 +748,101 @@ def check_gpu_matmul(mut results: TensorTestResults) raises:
     results.assert_close(Float64(Int(raised)), 1, "mixed devices refused")
 
 
+def _all_equal(shape: List[Int], value: Float32) -> Tensor[F32]:
+    var t = Tensor[F32](shape)
+    for i in range(t.size):
+        t.store(i, value)
+    return t^
+
+
+def _worst_error(got: Tensor[F32], want: Float64) raises -> Float64:
+    """The largest |got - want| / want over the elements of a GPU tensor; 1
+    for a NaN."""
+    var back = got.cpu()
+    var worst = 0.0
+    for i in range(back.size):
+        var d = abs(Float64(back.load(i)) - want) / want
+        if not (d <= 1):
+            return 1
+        worst = max(worst, d)
+    return worst
+
+
+def check_gpu_long_sums(mut results: TensorTestResults) raises:
+    if gpu_count() == 0:
+        print("\nSkipped: long sums on the GPU (no GPU)")
+        return
+    print("\nTest: long sums in float32 on the GPU")
+    # Equal elements round the same way at every add: as one sum per
+    # thread over K = 4096 these products were off by 5e-5. K now runs in
+    # slices of at most 512 terms, which are exact here, and so is their
+    # sum. Every round has to agree: the slices of a tile wait for each
+    # other, and one that read C too early would lose the slices before it.
+    var e = Float32(77) / 256
+    var want = 4096 * Float64(e) * Float64(e)
+    var a = _all_equal([4096, 128], e).gpu()
+    var b = _all_equal([4096, 784], e).gpu()
+    var x = _all_equal([512, 4096], e).gpu()
+    var y = _all_equal([4096, 512], e).gpu()
+    var worst_tn = 0.0
+    var worst = 0.0
+    for _ in range(10):
+        worst_tn = max(worst_tn, _worst_error(matmul_tn(a, b), want))
+        worst = max(worst, _worst_error(matmul(x, y), want))
+    results.assert_close(
+        Float64(Int(worst_tn <= 1e-6)),
+        1,
+        String("matmul_tn 128 x 784 with K = 4096 (", worst_tn, ")"),
+    )
+    results.assert_close(
+        Float64(Int(worst <= 1e-6)),
+        1,
+        String("matmul 512 x 512 with K = 4096 (", worst, ")"),
+    )
+    # Random products in ordered slices against the CPU, [m, n, k]: K off
+    # the slices and the tiles, few rows, and C off the tiles.
+    var shapes: List[List[Int]] = [
+        [128, 784, 4096],
+        [120, 300, 4099],
+        [250, 250, 3001],
+        [64, 2048, 4096],
+        [300, 250, 1024],
+    ]
+    for s in shapes:
+        var m = s[0]
+        var n = s[1]
+        var k = s[2]
+        var p = _rand([m, k])
+        var q = _rand([k, n])
+        var pt = _rand([k, m])
+        var tag = String(" ", m, "x", n, "x", k)
+        results.assert_close(
+            _max_relative(matmul(p, q), matmul(p.gpu(), q.gpu())),
+            0,
+            "matmul in slices" + tag,
+            atol=1e-5,
+        )
+        var c = _rand([m, n])
+        var cg = c.gpu()
+        matmul_tn_into(c, pt, q, accumulate=True)
+        matmul_tn_into(cg, pt.gpu(), q.gpu(), accumulate=True)
+        results.assert_close(
+            _max_relative(c, cg),
+            0,
+            "matmul_tn accumulate in slices" + tag,
+            atol=1e-5,
+        )
+    # Each product of a batch has its own locks.
+    var u = _rand([3, 120, 1100])
+    var v = _rand([3, 1100, 250])
+    results.assert_close(
+        _max_relative(matmul(u, v), matmul(u.gpu(), v.gpu())),
+        0,
+        "batched in slices",
+        atol=1e-5,
+    )
+
+
 def check_precision_setting(mut results: TensorTestResults) raises:
     print("\nTest: float32 matmul precision")
     results.assert_close(
@@ -971,6 +1066,7 @@ def device_test() raises:
     check_gpu_reductions(results)
     check_gpu_pooling(results)
     check_gpu_matmul(results)
+    check_gpu_long_sums(results)
     check_precision_setting(results)
     check_gpu_tf32(results)
     check_gpu_bfloat16(results)

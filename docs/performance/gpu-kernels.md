@@ -306,20 +306,37 @@ every turn of the loop (30 to 64 moves per tile).
 | `SPLIT_64` | 64 x 64 x 16 | 8 x 4 | 4 | Few tiles and K up to 16384, split. |
 | `MEDIUM` | 64 x 64 x 32 | 4 x 4 | 3 | Few tiles and longer K, split: 256 threads. |
 
-When the tiles leave multiprocessors idle but K is long, K is split: each split writes a
-partial product and a second kernel adds them in a fixed order, so the result is the same at
-every run.
+K is split for two reasons: when the tiles leave multiprocessors idle, the splits give them
+work, and when K is long, each split is a shorter sum, which loses less to rounding. A split
+takes one of two forms:
 
-`_choose_async` picks the tile and the split by rules taken from a sweep: 17 tiles times 1 to
-16 splits, on 24 shapes (the squares and long K below, and the linear layers of the MNIST
-models at batch 64 and 256, forward and backward), measured in cycles:
+- **Partial products.** Each split writes its product to a buffer and a second kernel adds
+  them in a fixed order.
+- **[Ordered slices](#ordered-slices).** Each slice adds its sums to C itself, one slice
+  after the other, with no buffer and no second kernel.
+
+Both give the same result at every run.
+
+`_choose_async` picks the tile and the split by rules taken from two sweeps, measured in
+cycles: 17 tiles times 1 to 16 splits on 24 shapes (the squares and long K below, and the
+linear layers of the MNIST models at batch 64 and 256, forward and backward), and 6 tiles in
+1 to 16 slices on 27 shapes with K from 1024 to 16384:
 
 1. 128 x 128 tiles if they give each multiprocessor two blocks, or one block when K is at
    least 512. Larger tiles read A and B less often, but only pay when K is long: on a
-   [256 x 3136] product with K = 128 they took 19% longer than 64 x 64.
-2. With at most 32 rows, 32 x 64 tiles if they fill the GPU.
+   [256 x 3136] product with K = 128 they took 19% longer than 64 x 64. They never run in
+   slices.
+2. With at most 32 rows, 32 x 64 tiles if they fill the GPU; from K = 4096 in 2 ordered
+   slices.
 3. `TILE_64`, then `SMALL`, the first that gives each multiprocessor a block without
-   covering more than a quarter beyond C.
+   covering more than a quarter beyond C. With a long K, 64 x 64 tiles in slices replace
+   both:
+    - `TILE_64` fills the GPU and K is at least 4096: ordered slices of 512 terms, at most
+      16.
+    - Only `SMALL` fills it and K is at least 1024: with 16 or more tiles of 64 x 64,
+      ordered slices of 256 to 512 terms that give each multiprocessor 3 blocks (from
+      K = 4096 only, if those tiles cover more than a quarter beyond C); with fewer tiles,
+      partial products on `SPLIT_64`.
 4. Otherwise, with K below 192, `SMALL` without a split: the sums of a split need a second
    kernel, about 2 µs, which costs more than it saves. With longer K, `SMALL` with K split for
    about 1.8 blocks per multiprocessor, in chunks of at least 64.
@@ -336,6 +353,97 @@ with cold caches and 2.6% with warm caches.
 
 Elements that are not 4 bytes wide, and operands that cannot copy whole tiles, use the older
 kernel, `_gemm_kernel`, which stages the next tile in registers (the `STAGED_*` tiles).
+
+### Ordered slices
+
+One sum per thread over a long K loses accuracy: every add rounds, and when the terms are
+alike each add rounds the same way. Over K = 4096 equal terms the sum is off by 9 times as
+much as sums of 512 terms added afterwards.
+
+cuBLAS has no block sums in its kernel either. Its float32 kernels are CUTLASS's SIMT kernels
+(`cutlass_80_simt_sgemm_128x128_8x4`, `128x64_8x5`, `64x64_8x5`, `128x32_8x5` in the
+profiler), one sum per thread like Ember's, but with K in slices along the z axis of the
+grid. The profiler shows 8 slices of 64 x 64 tiles for a [128 x 784] product with K = 4096,
+9 of 128 x 64 for 512 x 512 with K = 4096, 3 for 1024 x 1024 x 1024, and a single one for
+4096 x 4096 x 4096. Sums simulated in those slices give cuBLAS's results bit for bit. For a
+small C the slices write partial products and `splitKreduce_kernel` adds them; otherwise the
+slices of a tile add to C one after the other inside the product kernel (CUTLASS's serial
+split-K).
+
+Ember's ordered slices are that second form. With `ordered`, `_gemm_async_kernel` runs
+slice s of each tile in plane s of the grid. Every tile of C has a lock: an int32 with the
+number of the slice whose turn it is, in a buffer that the launch creates and fills with
+zeros. A block that has its sums waits until the lock shows its slice, writes (slice 0) or
+adds (the others) its sums to C, and stores the next number in the lock. Two details make
+this correct on a GPU:
+
+- The first-level caches of two multiprocessors are not coherent. A block could read C or
+  the lock from its own cache, from before another block's write. Both loads bypass the
+  cache (`ld.volatile` in the PTX).
+- The writes to C must be visible before the next slice runs: a memory fence (`membar.gl`)
+  comes before the store to the lock.
+
+Without both, 8 slices lost updates within 40 rounds of one product. With either one the
+test passed; both are kept. In a [captured step](#step-capture) the buffer of the locks
+belongs to the graph, and each replay fills it again. The output writer of a convolution adds
+the bias in its store, which every slice would repeat, so convolutions keep partial products
+(`Output.SLICES`).
+
+The largest error of a product, relative to its largest element, for equal elements and for
+random ones in [0, 1):
+
+| Product (float32) | One sum per thread | Now | cuBLAS |
+| ----------------- | -----------------: | --: | -----: |
+| `matmul_tn` 128 x 784 x 4096 | 3.4e-5, 2.8e-6 | 3.7e-6, 4.4e-7 | 3.7e-6, 4.4e-7 |
+| 512 x 512 x 4096 | 3.4e-5, 2.6e-6 | 3.7e-6, 3.4e-7 | 3.7e-6, 3.5e-7 |
+| 32 x 4096 x 4096 | 3.4e-5, 3.2e-6 | 8.1e-6, 1.5e-6 | 8.2e-6, 1.1e-6 |
+| 1024 x 1024 x 1024 | 1.1e-5, 1.6e-6 | the same | 3.3e-6, 5.5e-7 |
+| 1024 x 1024 x 8192 | 4.8e-5, 3.6e-6 | the same | 9e-8, 9.9e-7 |
+| 2048 x 2048 x 16384 | 1.2e-4, 6.1e-6 | the same | 2.1e-5, 2.5e-6 |
+| 4096 x 4096 x 4096 | 3.4e-5, 3.1e-6 | the same | 3.4e-5, 3.0e-6 |
+
+Products on 128 x 128 tiles stay one sum per thread. That tile is bound by its arithmetic,
+so slices only add blocks and took 16 to 34% longer; cuBLAS, which slices 1024 x 1024 x 1024
+three times, takes 11% longer than Ember there. Block sums inside the kernel cost more still.
+Both are in [what was tried](#what-was-tried-and-not-used).
+
+The slices are also faster, since the small tiles they replace waited for memory with few
+blocks per multiprocessor. Thousands of cycles with cold caches, before, now, and PyTorch:
+
+| Product | Before | Now | PyTorch | Now against PyTorch |
+| ------- | -----: | --: | ------: | ------------------: |
+| `matmul_tn` 128 x 784, K = 1024 | 70.4 | 67.8 | 105.2 | -36% |
+| K = 2048 | 132.0 | 109.4 | 108.3 | +1.0% |
+| K = 4096 | 254.0 | 189.5 | 193.0 | -1.8% |
+| K = 8192 | 498.9 | 346.4 | 358.2 | -3.3% |
+| K = 16384 | 989.6 | 665.3 | 644.8 | +3.2% |
+| 256 x 256, K = 4096 | 202.8 | 141.3 | 141.1 | +0.1% |
+| K = 16384 | 782.9 | 486.2 | 425.9 | +14% |
+| 512 x 512, K = 4096 | 497.0 | 460.1 | 425.4 | +8.2% |
+| K = 8192 | 991.5 | 869.3 | 787.4 | +10% |
+| `matmul_nt` 256 x 512, K = 2048 | 224.9 | 164.7 | 251.8 | -35% |
+| 64 x 2048, K = 4096 | 336.4 | 256.7 | 284.6 | -9.8% |
+| 128 x 640, K = 4096 | 301.6 | 170.0 | 197.3 | -14% |
+| 200 x 300, K = 5000 | 223.4 | 203.7 | 246.3 | -17% |
+| 32 x 4096, K = 4096 | 424.7 | 429.7 | 430.6 | -0.2% |
+| 192 x 192, K = 1024 (partial products) | 49.1 | 39.7 | 52.9 | -25% |
+| K = 4096 | 170.1 | 84.5 | 125.0 | -32% |
+| 128 x 320, K = 4096 (partial products) | 200.1 | 93.1 | 154.8 | -40% |
+| 150 x 250, K = 4096 (partial products) | 220.9 | 119.6 | 118.5 | +0.9% |
+
+The products of the first sweep take the same cycles as before, within 2%. In wall time a
+[128 x 784] product with K = 4096 went from 91 to 70 µs: the buffer of the locks and its
+fill cost less than the slices save.
+
+Still more than 5% behind cuBLAS: 512 x 512 from K = 2048 (7 to 10%) and 256 x 256 with
+K = 16384. cuBLAS runs them on 128 x 64 tiles, a shape the `cp.async` kernel does not have
+yet.
+
+A slice that waits is not free. Its block keeps one thread polling the lock, and that thread
+takes instruction slots from the warps of its multiprocessor that still work. When the
+slices of a tile follow each other in time, as with many tiles and few multiprocessors, at
+most one waits. When they all run at once, all but one wait: with fewer than 16 tiles of
+64 x 64, partial products are up to 25% faster than ordered slices, and the rule uses them.
 
 ### Tensor cores (TF32)
 
@@ -865,6 +973,11 @@ to move the 4096 product by up to 7%.
 | Tensor-core tiles for 2 blocks per multiprocessor, or 6 stages | With padded rows, 6 stages of 64 x 64 do not fit twice in shared memory. On 1024 x 1024 x 1024 the 2-block tiles with 5 stages took 302,000 cycles and 6 stages at one block 374,000, against 293,000 for 128 x 128. A swizzled layout would fit 6 stages twice; it was not tried, as cuBLAS's 6-stage kernel keeps the tensor pipe only 4 points busier. |
 | TF32 for the input and weight gradients of convolutions | 1.2 to 2 times the float32 kernels' time: both operands are gathered, element by element, and the copies bound the time. The forward pass with fewer than 256 inputs per output took up to 3.3 times as long. |
 | Adding the split-K partials in the same kernel: the last block of a tile (counted with an atomic) sums them in split order | Deterministic and one launch less, but one block per tile does the whole sum while the others have finished: 33,000 cycles for the sum of 8 splits of a 256 x 128 tile against 8,000 for the separate kernel. |
+| Block sums inside the unsplit float32 kernel: a second set of accumulators in registers, added into every 512 terms by a branch in the tile loop | Exactly cuBLAS's error, but 37% slower on 128 x 128 tiles (376,000 to 518,000 cycles on 1024 x 1024 x 1024, 21.5 to 29.4 million on 4096 x 4096), 13% on 64 x 64 and 8.5% on 32 x 32. The cost is there even when the branch is never taken: 128 + 128 sums do not fit in 255 registers, and with the branch in the loop ptxas orders the loads and the barrier differently. |
+| The same with the totals in local memory and the tile loop nested in a loop over blocks | 42% and 34% slower on the two squares, 33% on 64 x 64 tiles, 21% on 32 x 32. |
+| The same with the totals in registers, added in the outer loop | 14% slower on 1024 x 1024 x 1024, 18% on 64 x 64 tiles, 9% on 32 x 32: the outer loop adds 19 instructions per turn that every warp runs, to a tile loop of 340. |
+| K in slices on 128 x 128 tiles, ordered or as partial products | The tile is bound by its arithmetic, not by waiting for memory, so slices only add blocks: 1024 x 1024 x 1024 took 447,000 to 471,000 cycles in 2 to 8 ordered slices against 377,000, K = 8192 took 3.43 million against 2.90, and 2048 x 2048 x 2048 3.14 against 2.92. Partial products cost 16 to 34%. |
+| Ordered slices for products whose slices all run at the same time | The blocks of a tile finish together and all but one wait. A waiting block still runs its polling thread, which takes instruction slots from the warps that work: 64 x 64 with K = 65536 in 36 slices took 338,000 cycles against 233,000 with partial products, a [256 x 128] product with K = 3136 in 2 slices 101,000 against 80,000. Without the wait, which gives the slices no order, they took 222,000 and 72,000. A pause between the polls made it worse: 382,000 and 113,000 with 8 writes to local memory, 369,000 and 113,000 with 100 turns of arithmetic. |
 | The direct weight-gradient kernel reading the output gradient straight from global memory | Each lane read its own channel's plane: 29% hits in L1, 25 to 35% slower than the GEMM. Staging the rows in shared memory made it 20 to 32% faster than the GEMM. |
 | A cost model for the tile and split, fitted to the sweep (block waves, occupancy, chunk length, partial sums) | Its best fit still picked tiles up to 3.4 times slower than the best on some shapes. Rules by tile count and chunk length came within 6%. |
 | 64 x 64 tiles with K = 65536 split 64 times | 285,000 cycles, against 228,000 for the 256-thread 64 x 64 tile split 36 times. |
