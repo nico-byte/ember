@@ -30,6 +30,11 @@ memory, so a step has almost no page faults, and the kernel's share of the CPU t
 | Conv splits each image into bands of output rows when the batch has fewer images than cores, or when one image's im2col buffer is larger than 1 MB | Batch-1 conv uses all cores; SD19 `conv2` 210 to 124 µs. The scratch memory of a core no longer grows with the image. |
 | Tensors of 2 MiB or more ask Linux for transparent huge pages | The SD19 forward at batch 64 took 15.6–22.5 ms, depending on how many page faults the heap layout caused (80,000 to 1,000,000). Now 13.3–17 ms with about 6,000. A cache of freed buffers was slower (18.2 ms) and held 40 MB more. |
 | The trainers memory-map their image files (`mmap_mode="r"`) | The page cache holds the images, so the system can reclaim them and a dataset larger than the RAM trains. |
+| `sum` adds blocks of 65,536 elements on all cores, each with four Float64 vectors, and then the block sums in order | One Float64 loop took 7.2 ms for 16.8 million float32 elements and 440 µs for 1 million: each addition waited for the one before. Now 130 µs and 29 µs. The blocks do not depend on the core count, so neither does the result. Threads start from 1 million elements per task: below that one thread is faster. |
+| `x ** 0.5` and `Tensor.sqrt()` run the square root, `x ** 2` a product | The general power takes 10 ns per element on the CPU: 653 µs for 65,536 elements, against 3.5 µs for the root. PyTorch makes the same exchange. On the GPU the power was no slower. |
+| `log` for formulas (`ember.kernels.cpu.activation.log`), within 0.76 ulp | The library's float32 `log` does not get faster with threads on the CPU (524,288 elements: 289 µs, against 102 µs), and on the GPU it is 40,000 ulp off next to 1. [Measurements](performance/gpu-kernels.md#log). |
+| The gradient below `sum` and `mean` stays one number (`Tape.accumulate_uniform`); `map` reads it as a scalar | `sum(gelu(x))` forward and backward for 16.8 million elements: 1,295 µs to 855 µs on the GPU, where PyTorch takes 859 µs, and 13.2 ms to 2.9 ms on the CPU together with the faster `sum`. The backward pass no longer writes and reads 64 MB of equal elements. |
+| NumPy views check the array's type through `__array_interface__` | `str(array.dtype)` is Python code in NumPy and took 2.5 µs of each view. `ember.tanh` of 64 elements from Python: 7.9 µs to 3.1 µs. |
 
 Two planned steps turned out differently:
 
@@ -91,7 +96,7 @@ The steps:
    | --------- | --: | --: | ------------: |
    | `max_pool2d` | 341 µs | 187 µs | 450 GB/s |
    | `max_pool2d_backward` | 2207 µs | 408 µs | 370 GB/s |
-   | `sum` | 7235 µs | 172 µs | 390 GB/s |
+   | `sum` | 130 µs | 172 µs | 390 GB/s |
    | `sum_rows`, 131,072 x 128 | 731 µs | 190 µs | 353 GB/s |
 
    Against PyTorch 2.15 (CUDA 13.2) on the same card: elementwise operations, `sum` and
@@ -186,11 +191,13 @@ Limits of the series for Ember:
   cuBLAS's error. Smaller products with a long K run in
   [slices](performance/gpu-kernels.md#ordered-slices).
 - `map` takes at most eight values and writes one tensor: a step that updates three tensors
-  is three passes. On the tape it takes one to three inputs.
-- A formula that calls `log` runs the scalar library function on the CPU: the focal loss
-  takes 51 µs for 65,536 elements, against 23 µs under `torch.compile`. `exp` and `sqrt`
-  are vectorized.
-- `x ** 0.5` calls `pow` for each element, 10 ns on the CPU, and there is no square-root
-  operator. A `map` formula with `sqrt` takes 0.06 ns per element.
-- `ember.ops.sum` of a large tensor on the CPU is a single-threaded Float64 loop (7 ms for
-  16.8 million elements).
+  is three passes. On the tape it takes one to three inputs in Mojo, and up to seven
+  arrays and numbers through `ember.compile` in Python.
+- A formula of `ember.compile` has one output, does not broadcast and contains no
+  reduction. Each formula compiles for about 5 s at its first call on a machine.
+- The gradient that a formula gives a parameter is computed into a new tensor and copied
+  into the parameter's buffer, one pass more than for another value. The layers write
+  theirs in place.
+- A loop of fewer than 262,144 elements runs on one thread, whatever the formula costs:
+  the focal loss terms take 44 µs for 65,536 elements, against 23 µs under
+  `torch.compile`.

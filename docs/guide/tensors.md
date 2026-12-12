@@ -79,8 +79,10 @@ other sizes, the CPU and PyTorch.
 - **The formula** takes and returns SIMD vectors of the element type, of any width `w`: the
   CPU loop calls it with the SIMD width of the machine and with width 1 for the last
   elements, a GPU thread with 4 elements of float32. It can call other such functions:
-  `tanh`, `sigmoid` and `relu` from `ember.kernels.cpu.activation`, the functions of
-  `std.math` (`exp`, `log`, `sqrt`), and your own.
+  `tanh`, `sigmoid`, `relu` and `log` from `ember.kernels.cpu.activation`, the functions
+  of `std.math` (`exp`, `log1p`, `sqrt`), and your own. Take `log` from Ember: the
+  library's is off by 40,000 ulp next to 1 on the GPU and does not get faster with threads
+  on the CPU ([measurements](../performance/gpu-kernels.md#log)).
 - **One to eight values.** The first is a tensor. Each of the others is a tensor of the same
   shape on the same device, or a scalar: a `Scalar` of the element type or a `Float64`.
   The formula gets a scalar in every lane of a vector. All tensors must be contiguous; `map`
@@ -96,7 +98,9 @@ other sizes, the CPU and PyTorch.
   `map[f, da, db, dc](tape, a, b, c)`. Each derivative is a formula of the same inputs. The
   backward pass multiplies the gradient by it, one pass for each input that needs a
   gradient.
-- **From Python** a formula cannot be passed: `map` compiles it with the Mojo program.
+- **From Python**, `ember.compile` turns a Python function into such a formula, works out
+  its derivatives and compiles both at the first call: see
+  [Your own formulas](../getting-started/python.md#your-own-formulas).
 
 The [fused formulas experiment](../experiments/fused.md) times eight formulas, from
 activations to an AdamW step, against PyTorch and `torch.compile`.

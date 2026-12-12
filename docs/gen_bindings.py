@@ -9,13 +9,16 @@ Usage:
 The page shows
   - every public Mojo name (from `mojo doc`) and its Python binding, as
     python/bindings.toml records it: bound, planned, skipped, or untracked;
+  - the Python names with no Mojo counterpart (`[python_only.<name>]` in
+    bindings.toml), each with the reason it exists;
   - whether a binding is in the last release or only on master;
   - whether PyPI has the last release, and the unreleased commits that change
     the package, so you can see when a release is due.
 
 With --check, problems (a "bound" name that ember.__all__ lacks, an entry for
-a Mojo name that does not exist, a Python export with no entry) end the
-program with exit code 1, after the page is written. With --check-only it
+a Mojo name that does not exist, a Python export with no entry, a Python-only
+name without a reason) end the program with exit code 1, after the page is
+written. With --check-only it
 only checks: no page, no PyPI request. The pre-push hook uses this.
 """
 
@@ -38,6 +41,8 @@ PY_INIT = "python/ember/__init__.py"
 # Changes here change what `pip install ember-mojo` gives you.
 PACKAGE_PATHS = ["ember", "python/ember", "pyproject.toml"]
 STATUSES = ("bound", "planned", "skip")
+# The table of bindings.toml that lists Python names with no Mojo counterpart.
+PYTHON_ONLY = "python_only"
 # Packages with no stable API; nothing in them gets a binding.
 INTERNAL_PACKAGES = {"kernels"}
 
@@ -228,6 +233,7 @@ def release_section(url: str) -> tuple[list[str], list[tuple[str, str, str]]]:
 def build(doc_json: Path, offline: bool = False) -> tuple[str, list[str]]:
     api = mojo_api(json.loads(doc_json.read_text(encoding="utf-8")))
     entries = tomllib.loads(BINDINGS.read_text(encoding="utf-8"))
+    python_only = entries.pop(PYTHON_ONLY, {})
     exports = python_exports((ROOT / PY_INIT).read_text(encoding="utf-8"))
     tags = release_tags()
     released = python_exports(
@@ -258,11 +264,30 @@ def build(doc_json: Path, offline: bool = False) -> tuple[str, list[str]]:
 
     for name in sorted(set(entries) - set(api)):
         problems.append(f"`{name}` is in bindings.toml but is no public Mojo name.")
-    # Every Python name wraps a Mojo name: Python gets no API of its own.
+    # Every Python name wraps a Mojo name, or is listed as Python-only with
+    # the reason: Python gets no API of its own by accident.
     bound_names = {e.get("python") for e in entries.values()}
-    for name in sorted(exports - bound_names - {"__version__"}):
+    only_rows = []
+    for name, entry in sorted(python_only.items()):
+        note = entry.get("note", "").strip() if isinstance(entry, dict) else ""
+        if not note:
+            problems.append(
+                f"`ember.{name}` is listed as Python-only without a `note` that "
+                "says why it has no Mojo counterpart."
+            )
+        if name not in exports:
+            problems.append(
+                f"`ember.{name}` is listed as Python-only, but `__all__` lacks it."
+            )
+        if name in bound_names:
+            problems.append(
+                f"`ember.{name}` is listed as Python-only and bound to a Mojo name."
+            )
+        only_rows.append((name, "released" if name in released else "master", note))
+    for name in sorted(exports - bound_names - set(python_only) - {"__version__"}):
         problems.append(
-            f"`ember.{name}` is exported, but bindings.toml binds no Mojo name to it."
+            f"`ember.{name}` is exported, but bindings.toml binds no Mojo name to "
+            f"it and does not list it under `[{PYTHON_ONLY}.{name}]`."
         )
 
     counts = {s: sum(r.status == s for r in rows) for s in LABELS}
@@ -310,6 +335,24 @@ def build(doc_json: Path, offline: bool = False) -> tuple[str, list[str]]:
         )
     out.append("")
 
+    if only_rows:
+        out += [
+            "## Python only",
+            "",
+            (
+                "Names of the Python package with no Mojo counterpart. The Mojo "
+                "library stays the source of the API; a name is listed here only "
+                "where a fast Python library needs logic that Mojo does not, and "
+                "`python/bindings.toml` gives the reason."
+            ),
+            "",
+            "| Python | Status | Why |",
+            "| --- | --- | --- |",
+        ]
+        for name, status, note in only_rows:
+            out.append(f"| `ember.{name}` | {chip(status)} | {cell(note)} |")
+        out.append("")
+
     out += [
         "## Adding a binding",
         "",
@@ -327,6 +370,12 @@ def build(doc_json: Path, offline: bool = False) -> tuple[str, list[str]]:
         (
             "A new public Mojo name appears here as untracked until "
             "`python/bindings.toml` has an entry for it."
+        ),
+        "",
+        (
+            "A Python name that wraps no Mojo name needs a table "
+            "`[python_only.<name>]` with a `note` in `python/bindings.toml`. "
+            "Without it the check fails."
         ),
         "",
     ]

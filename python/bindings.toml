@@ -11,8 +11,13 @@
 #   status = "planned"  it should get a binding; note = what it would look like
 #   status = "skip"     it gets no binding; note = why
 #
-# Every name in ember.__all__ must be bound to a Mojo name: the Python package
-# has no API that the Mojo library lacks.
+# Every name in ember.__all__ must be bound to a Mojo name, or be listed as
+# Python-only: the Python package gets no API of its own by accident.
+#
+# Python-only names are for logic that a fast Python library needs and Mojo
+# does not. There is none at the moment. One table per Python name at the end
+# of this file:
+#   [python_only.<name>]   note = why it has no Mojo counterpart (required)
 
 ["ember.ops.matmul"]
 status = "bound"
@@ -23,12 +28,14 @@ status = "bound"
 python = "matmul_nt"
 
 ["ember.ops.matmul_into"]
-status = "planned"
-note = "As an `out=` argument of `ember.matmul`, to reuse an output array."
+status = "bound"
+python = "matmul"
+note = "The `out=` argument of `ember.matmul`, to reuse an output array."
 
 ["ember.ops.matmul_nt_into"]
-status = "planned"
-note = "As an `out=` argument of `ember.matmul_nt`."
+status = "bound"
+python = "matmul_nt"
+note = "The `out=` argument of `ember.matmul_nt`."
 
 ["ember.ops.gather_rows"]
 status = "skip"
@@ -324,3 +331,50 @@ note = "The in-place form of `scale_by`, for backward functions."
 ["ember.ops.full_by"]
 status = "skip"
 note = "Used by the backward functions of `sum` and `mean`."
+
+["ember.ops.map"]
+status = "bound"
+python = "compile"
+note = "The formula is a compile-time parameter in Mojo, so no function can take it from Python. `ember.compile` writes the formula from a Python function and compiles a module that calls `map_`."
+
+["ember.ops.map_"]
+status = "bound"
+python = "compile"
+note = "A compiled function writes into a new array or into `out=`, which may be an input."
+
+["ember.autograd.map"]
+status = "bound"
+python = "compile"
+note = "A compiled function that gets an `ember.Value` records the formula on the tape. `ember.compile` works out the derivatives that the Mojo function takes as formulas."
+
+["ember.ops.Formula1"]
+status = "skip"
+note = "The Mojo type of a formula of 1 value. Python has no such value: `ember.compile` writes the formulas."
+
+["ember.ops.Formula2"]
+status = "skip"
+note = "The Mojo type of a formula of 2 values. Python has no such value: `ember.compile` writes the formulas."
+
+["ember.ops.Formula3"]
+status = "skip"
+note = "The Mojo type of a formula of 3 values. Python has no such value: `ember.compile` writes the formulas."
+
+["ember.ops.Formula4"]
+status = "skip"
+note = "The Mojo type of a formula of 4 values. Python has no such value: `ember.compile` writes the formulas."
+
+["ember.ops.Formula5"]
+status = "skip"
+note = "The Mojo type of a formula of 5 values. Python has no such value: `ember.compile` writes the formulas."
+
+["ember.ops.Formula6"]
+status = "skip"
+note = "The Mojo type of a formula of 6 values. Python has no such value: `ember.compile` writes the formulas."
+
+["ember.ops.Formula7"]
+status = "skip"
+note = "The Mojo type of a formula of 7 values. Python has no such value: `ember.compile` writes the formulas."
+
+["ember.ops.Formula8"]
+status = "skip"
+note = "The Mojo type of a formula of 8 values. Python has no such value: `ember.compile` writes the formulas."

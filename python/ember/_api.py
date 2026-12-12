@@ -38,6 +38,7 @@ from collections.abc import Iterable, Sequence
 import numpy as np
 
 from . import _ext
+from ._compile import _Sym
 
 __all__ = [
     "SGD",
@@ -435,7 +436,7 @@ class Value:
 
 def relu(x):
     """max(0, x) of a Value or an array."""
-    if isinstance(x, Value):
+    if isinstance(x, (Value, _Sym)):
         return x.relu()
     return _ext.relu(_f32(x))
 
@@ -447,14 +448,14 @@ def relu_(x: Value) -> Value:
 
 def sigmoid(x):
     """The sigmoid of a Value or an array."""
-    if isinstance(x, Value):
+    if isinstance(x, (Value, _Sym)):
         return x.sigmoid()
     return _ext.sigmoid(_f32(x))
 
 
 def tanh(x):
     """The tanh of a Value or an array."""
-    if isinstance(x, Value):
+    if isinstance(x, (Value, _Sym)):
         return x.tanh()
     return _ext.tanh(_f32(x))
 

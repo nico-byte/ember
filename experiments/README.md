@@ -27,6 +27,7 @@ much as the arithmetic; at 128 x 128, the matmul and convolution kernels do the 
 | `mnist/train_cnn.py` | The MNIST CNN in Python with the `ember-mojo` package. This is the Python training API, with the same model and SGD as `train_cnn.mojo`. |
 | `fused/fused.mojo` | Nine formulas as operators and as `map` calls, on the CPU and the GPU, each checked against float64. |
 | `fused/fused_torch.py` | The same formulas in PyTorch: as operators, as the built-in function, and through `torch.compile`. |
+| `fused/fused_compile.py` | Four of them from Python: as NumPy operations and through `ember.compile`. Needs the installed package. |
 
 All trainers:
 
@@ -120,6 +121,7 @@ More detail, including where the time of an SD19 step goes, is in the docs:
 make fused                                             # all sizes, CPU and GPU
 uv run mojo run -I . -D N=1048576 experiments/fused/fused.mojo
 uv run python experiments/fused/fused_torch.py          # or with the element count
+uv run python experiments/fused/fused_compile.py        # needs the installed package
 ```
 
 A formula written with tensor operators runs one loop and writes one temporary tensor for
@@ -137,7 +139,7 @@ on an RTX 5060 Ti, measured on 2026-12-12 with PyTorch 2.15:
 | Focal loss terms | 2 tensors, 1 scalar | | 527 | 9,745 | | 532 |
 | Normalization | 5 tensors, 1 scalar | 2,847 | 1,013 | 2,854 | | 1,020 |
 | AdamW step, in place | 4 tensors, 5 scalars | 5,413 | 1,753 | 5,575 | 3,223 | 1,278 |
-| GELU with gradient | 1 tensor | | 1,295 | 10,640 | 859 | |
+| GELU with gradient | 1 tensor | | 855 | 10,640 | 859 | |
 
 An empty cell means that the library has no such form: Ember's operators have no `exp`,
 `log`, `abs` or comparison, and PyTorch has no built-in Squareplus.
@@ -146,11 +148,13 @@ An empty cell means that the library has no such form: Ember's operators have no
   time. Both are bound by memory: 64 MB per tensor at 370 GB/s.
 - **The AdamW step is 37 % slower than `torch.compile`**: a formula has one output, so the
   step is three kernels, and `torch.compile` writes the three tensors from one.
-- **The gradient case is 51 % slower than PyTorch's built-in GELU**: Ember's `sum` writes
-  its gradient as a 64 MB tensor of ones.
+- **The gradient case is as fast as PyTorch's built-in GELU**: the gradient of `sum` stays
+  one number, which the backward formula takes as a scalar.
 - **On the CPU**, `map` is 2 to 7 times faster than PyTorch at this size, and up to
-  2.4 times slower than `torch.compile` for cheap formulas at 1 million elements, where the
+  2.6 times slower than `torch.compile` for cheap formulas at 1 million elements, where the
   cost to start threads counts.
+- **From Python**, `ember.compile` turns a function of NumPy operations into such a
+  formula, with its derivative: `fused_compile.py` times four of them against NumPy.
 
 The other sizes, the CPU tables and the accuracy are in
 [the docs](../docs/experiments/fused.md).

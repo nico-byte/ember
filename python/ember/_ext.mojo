@@ -101,9 +101,8 @@ def PyInit__ext() abi("C") -> PythonObject:
             .def_method[PyTensor.to]("to")
             .def_method[PyTensor.copy_from]("copy_from")
         )
-        _ = (
-            m.add_type[PyStepGraph]("StepGraph")
-            .def_method[PyStepGraph.replay]("replay")
+        _ = m.add_type[PyStepGraph]("StepGraph").def_method[PyStepGraph.replay](
+            "replay"
         )
         _register_tape[F32](m, "Tape")
         _register_tape[BF16](m, "TapeBF16")
@@ -179,6 +178,7 @@ def _register_tape[
     _ = (
         m.add_type[PyTape[dtype]](name)
         .def_init_defaultable[PyTape[dtype]]()
+        .def_method[PyTape[dtype].address]("address")
         .def_method[PyTape[dtype].input]("input")
         .def_method[PyTape[dtype].input_tensor]("input_tensor")
         .def_method[PyTape[dtype].copy_value]("copy_value")
@@ -212,9 +212,7 @@ def _register_tape[
 # --------------------------------------------------------------------------- #
 
 
-def _host_to_numpy[
-    dtype: DType
-](t: Tensor[dtype]) raises -> PythonObject:
+def _host_to_numpy[dtype: DType](t: Tensor[dtype]) raises -> PythonObject:
     """A new array with a copy of `t`, which is in host memory."""
     var np = Python.import_module("numpy")
     var shape = Python.list()
@@ -507,7 +505,9 @@ struct PyTensor(Movable, Writable):
         if self.is_int:
             writer.write("Tensor(", self.i.layout, ", int32, ", self.i.device())
         else:
-            writer.write("Tensor(", self.f.layout, ", float32, ", self.f.device())
+            writer.write(
+                "Tensor(", self.f.layout, ", float32, ", self.f.device()
+            )
         writer.write(")")
 
     def write_repr_to(self, mut writer: Some[Writer]):
@@ -527,7 +527,9 @@ struct PyTensor(Movable, Writable):
         ref s = py_self.downcast_value_ptr[Self]()[]
         if s.is_int:
             if s.i.size != 1:
-                raise Error("Tensor.item: the tensor has ", s.i.size, " elements")
+                raise Error(
+                    "Tensor.item: the tensor has ", s.i.size, " elements"
+                )
             return PythonObject(Int(s.i.cpu().load(0)))
         if s.f.size != 1:
             raise Error("Tensor.item: the tensor has ", s.f.size, " elements")
@@ -691,6 +693,14 @@ struct PyTape[dtype: DType](Defaultable, Movable, Writable):
         writer.write("Tape(", len(self.tape), " nodes)")
 
     @staticmethod
+    def address(py_self: PythonObject) raises -> PythonObject:
+        """The address of the Mojo tape, for the modules that
+        `ember.compile` builds: they record on this tape from their own
+        shared library. It is valid while the Python object lives."""
+        ref t = py_self.downcast_value_ptr[Self]()[].tape
+        return PythonObject(Int(UnsafePointer(to=t)))
+
+    @staticmethod
     def input(
         py_self: PythonObject, array: PythonObject, name: PythonObject
     ) raises -> PythonObject:
@@ -710,9 +720,7 @@ struct PyTape[dtype: DType](Defaultable, Movable, Writable):
         ref s = x.downcast_value_ptr[PyTensor]()[]
         if s.is_int:
             raise Error("Tape.input: the tensor must be float32")
-        return _id(
-            t.input(_narrow[Self.dtype](s.f.view()), name=String(name))
-        )
+        return _id(t.input(_narrow[Self.dtype](s.f.view()), name=String(name)))
 
     @staticmethod
     def copy_value(

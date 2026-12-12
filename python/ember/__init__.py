@@ -38,6 +38,7 @@ with warnings.catch_warnings():
     warnings.filterwarnings("ignore", "builtin type", DeprecationWarning)
     from . import _ext  # compiled from _ext.mojo on the first import
 from ._api import *
+from ._compile import compile
 
 try:
     __version__ = version("ember-mojo")
@@ -64,6 +65,7 @@ __all__ = [
     "Value",
     "__version__",
     "capture",
+    "compile",
     "conv2d",
     "cross_entropy",
     "get_float32_matmul_precision",
@@ -93,14 +95,33 @@ def _result_dtype(a: np.ndarray, b: np.ndarray) -> np.dtype:
     return dtype
 
 
-def _gemm(a: np.ndarray, b: np.ndarray, transpose_b: bool) -> np.ndarray:
-    """One 2D product. `a` and `b` must be C-contiguous and of one float dtype."""
+def _check_out(name: str, out, shape: tuple, dtype: np.dtype, a, b) -> None:
+    """Raise unless the kernel can write a result of `shape` and `dtype` into
+    `out` while it reads `a` and `b`."""
+    if not isinstance(out, np.ndarray):
+        raise TypeError(f"{name}: out= must be a NumPy array, not {type(out).__name__}")
+    if out.dtype != dtype:
+        raise TypeError(f"{name}: out= has dtype {out.dtype}, the result has {dtype}")
+    if out.shape != shape:
+        raise ValueError(f"{name}: out= has shape {out.shape}, the result has {shape}")
+    if not out.flags.c_contiguous or not out.flags.writeable:
+        raise ValueError(f"{name}: out= must be a writeable C-contiguous array")
+    if np.may_share_memory(out, a) or np.may_share_memory(out, b):
+        raise ValueError(f"{name}: out= overlaps an operand")
+
+
+def _gemm(
+    a: np.ndarray, b: np.ndarray, transpose_b: bool, out: np.ndarray | None = None
+) -> np.ndarray:
+    """One 2D product, into `out` if given. `a`, `b` and `out` must be
+    C-contiguous and of one float dtype."""
     m, k = a.shape
     n = b.shape[0] if transpose_b else b.shape[1]
+    if out is None:
+        out = np.empty((m, n), dtype=a.dtype)
     if k == 0:
-        return np.zeros((m, n), dtype=a.dtype)
-    out = np.empty((m, n), dtype=a.dtype)
-    if out.size:
+        out[...] = 0
+    elif out.size:
         _ext.gemm(out, a, b, 1 if transpose_b else 0)
     return out
 
@@ -113,7 +134,7 @@ def _gemm_into(out: np.ndarray, a: np.ndarray, b: np.ndarray) -> None:
         _ext.gemm(out, np.ascontiguousarray(a), np.ascontiguousarray(b), 0)
 
 
-def matmul(a, b) -> np.ndarray:
+def matmul(a, b, out: np.ndarray | None = None) -> np.ndarray:
     """Matrix product with the semantics of `numpy.matmul` and `torch.matmul`.
 
     - 1D @ 1D: dot product, returns a 0-dimensional array.
@@ -125,14 +146,21 @@ def matmul(a, b) -> np.ndarray:
     Args:
         a: The left operand, with at least 1 dimension.
         b: The right operand, with at least 1 dimension.
+        out: An array for the result, to reuse its memory: a writeable
+            C-contiguous array with the shape and the dtype of the result that
+            does not overlap `a` or `b`. For a large result this saves the page
+            faults of a new array.
 
     Returns:
-        A new array. Its dtype is float64 if an operand is float64, else
-        float32.
+        `out` if it is given, else a new array. The dtype of the result is
+        float64 if an operand is float64, else float32.
 
     Raises:
-        TypeError: If the dtypes are not float32 or float64.
-        ValueError: If an operand has 0 dimensions or the shapes do not fit.
+        TypeError: If the dtypes are not float32 or float64, or `out` is not
+            an array of the result dtype.
+        ValueError: If an operand has 0 dimensions, the shapes do not fit, or
+            `out` has another shape, is not writeable and C-contiguous, or
+            overlaps an operand.
     """
     a = np.asarray(a)
     b = np.asarray(b)
@@ -155,30 +183,40 @@ def matmul(a, b) -> np.ndarray:
             f"matmul: inner dimensions do not match: {a.shape[-1]} and {b.shape[-2]}"
         )
 
-    if a.ndim == 2 and b.ndim == 2:
-        out = _gemm(a, b, transpose_b=False)
-    else:
+    # The shape that the caller sees, and the one that the kernels write.
+    batch = ()
+    if a.ndim > 2 or b.ndim > 2:
         try:
             batch = np.broadcast_shapes(a.shape[:-2], b.shape[:-2])
         except ValueError:
             raise ValueError(
                 f"matmul: cannot broadcast batch dimensions {a.shape[:-2]} and {b.shape[:-2]}"
             ) from None
-        m, n = a.shape[-2], b.shape[-1]
+    full = batch + (a.shape[-2], b.shape[-1])
+    shape = full
+    if len(squeeze) == 2:  # 1D @ 1D, or batches of it
+        shape = full[:-2]
+    elif squeeze:
+        shape = full[:-2] + (full[-1] if squeeze[0] == -2 else full[-2],)
+    result = out
+    if out is not None:
+        _check_out("matmul", out, shape, dtype, a, b)
+        out = out.reshape(full)
+
+    if not batch:
+        out = _gemm(a, b, transpose_b=False, out=out)
+    else:
         a_full = np.broadcast_to(a, batch + a.shape[-2:])
         b_full = np.broadcast_to(b, batch + b.shape[-2:])
-        out = np.empty(batch + (m, n), dtype=dtype)
+        if out is None:
+            out = np.empty(full, dtype=dtype)
         for index in np.ndindex(*batch):
             _gemm_into(out[index], a_full[index], b_full[index])
 
-    if len(squeeze) == 2:  # 1D @ 1D, or batches of it
-        return out.reshape(out.shape[:-2])
-    if squeeze:
-        return out.squeeze(squeeze[0])
-    return out
+    return out.reshape(shape) if result is None else result
 
 
-def matmul_nt(a, b) -> np.ndarray:
+def matmul_nt(a, b, out: np.ndarray | None = None) -> np.ndarray:
     """Calculate `a @ b.T` for 2D arrays, without a copy of `b.T`.
 
     Use this function when `b` is stored as [out, in], as a layer weight is.
@@ -188,13 +226,19 @@ def matmul_nt(a, b) -> np.ndarray:
     Args:
         a: The left operand, shape [m, k].
         b: The right operand before the transpose, shape [n, k].
+        out: An array for the result, to reuse its memory: a writeable
+            C-contiguous array of shape [m, n] with the dtype of the result
+            that does not overlap `a` or `b`.
 
     Returns:
-        A new array with shape [m, n].
+        `out` if it is given, else a new array with shape [m, n].
 
     Raises:
-        TypeError: If the dtypes are not float32 or float64.
-        ValueError: If an operand is not 2D or the `k` dimensions do not match.
+        TypeError: If the dtypes are not float32 or float64, or `out` is not
+            an array of the result dtype.
+        ValueError: If an operand is not 2D, the `k` dimensions do not match,
+            or `out` has another shape, is not writeable and C-contiguous, or
+            overlaps an operand.
     """
     a = np.asarray(a)
     b = np.asarray(b)
@@ -203,8 +247,8 @@ def matmul_nt(a, b) -> np.ndarray:
     if a.shape[1] != b.shape[1]:
         raise ValueError(f"matmul_nt: shapes {a.shape} and {b.shape}.T are not aligned")
     dtype = _result_dtype(a, b)
-    return _gemm(
-        np.ascontiguousarray(a, dtype=dtype),
-        np.ascontiguousarray(b, dtype=dtype),
-        transpose_b=True,
-    )
+    a = np.ascontiguousarray(a, dtype=dtype)
+    b = np.ascontiguousarray(b, dtype=dtype)
+    if out is not None:
+        _check_out("matmul_nt", out, (a.shape[0], b.shape[0]), dtype, a, b)
+    return _gemm(a, b, transpose_b=True, out=out)

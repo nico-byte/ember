@@ -30,6 +30,13 @@ y = ember.matmul_nt(a, w)  # a @ w.T, with no copy of w.T
   `TypeError`.
 - The result is float64 if an operand is float64. Else it is float32.
 - Shapes that do not fit cause a `ValueError`.
+- `out=` gives both functions an array for the result: `ember.matmul(a, b, out=c)` writes
+  into `c` and returns it. `c` must be a writeable C-contiguous array with the shape and
+  the dtype of the result, and must not overlap an operand. A new array of
+  64 MB or more costs more than a thin product that fills it, because its pages are
+  mapped at the first write: `[4096, 64] @ [64, 4096]` takes 2.9 to 4.1 ms into a new
+  array and 1.3 ms into `out=`, and with a 256 MB result 19.4 ms and 8.5 ms. A square
+  product of 2048 is 3 % faster or the same.
 
 ## Training
 
@@ -196,6 +203,100 @@ of 300 steps. Times vary by up to 30% between runs. The models are those of
 Copying a new batch into the step's inputs from NumPy adds 0.06 to 0.17 ms: each copy waits
 until it is done.
 
+## Your own formulas
+
+The tape has few operations from Python: a `Value` adds and multiplies, and there are
+`relu`, `sigmoid` and `tanh`. Another activation or loss term written with NumPy runs one
+loop, and makes one temporary array, for each operation, and it has no gradient.
+
+`ember.compile` turns a Python function into one loop, or one GPU kernel, with its
+derivative:
+
+```python
+import numpy as np
+import ember
+
+
+@ember.compile
+def gelu(x):
+    return 0.5 * x * (1 + np.tanh(0.7978845608 * (x + 0.044715 * x**3)))
+
+
+@ember.compile
+def huber(prediction, target, delta=1.0):
+    d = abs(prediction - target)
+    return np.where(d < delta, 0.5 * d * d, delta * (d - 0.5 * delta))
+
+
+y = gelu(array)                               # a float32 array
+loss = huber(model(tape.input(x)), targets, 0.5).mean()   # on the tape
+tape.backward(loss)
+```
+
+- **On arrays** the function returns a new float32 array, or writes into `out=`, which may
+  be one of the inputs. **On Values** it records one operation on the tape, on the device
+  of the Values, and returns a Value. An array beside a Value joins the tape as an input, a
+  `Parameter` as a parameter.
+- **The derivative comes from the formula.** `compile` works it out for each input, and the
+  backward pass is one more loop or kernel for each input that needs a gradient. No
+  backward function is written.
+- **What a formula can contain:** `+ - * / **`, comparisons, `&`, `|` and `~` between
+  conditions, `abs`, NumPy's `exp`, `log`, `log1p`, `log2`, `log10`, `sqrt`, `tanh`,
+  `maximum`, `minimum`, `where`, `clip`, `square` and `sign`, and `ember.relu`,
+  `ember.sigmoid` and `ember.tanh`. It returns one expression of its arguments.
+- **Arguments** are arrays or Values of one shape (there is no broadcasting) and numbers,
+  at most seven together. A number, such as `delta` above, is a value of the loop: it can
+  change at every call. A string, a bool or `None` selects a formula: each value compiles
+  its own.
+- **The function runs once, with placeholders instead of data.** Python's `if` cannot
+  branch on the elements (use `np.where`), and a variable from outside the function is
+  fixed at the value it had at the first call.
+- **The first call of a formula compiles it**, about 5 s; a tape of `"bfloat16"` compiles
+  its own form. The result is kept in `~/.cache/ember-mojo/compiled` (or the directory in
+  `EMBER_COMPILE_CACHE`), about 0.5 MB each, and a later process loads it in under 1 ms.
+  A new version of the package compiles the formulas again.
+- `fn.source(*args)` returns the Mojo code that a call compiles.
+
+Microseconds per call on arrays, on a Ryzen 7 9850X3D, against the same function without
+`compile` (NumPy 2.5):
+
+| Formula | Elements | NumPy | `ember.compile` | With `out=` |
+| ------- | -------: | ----: | --------------: | ----------: |
+| GELU | 65,536 | 2,336 | 13.9 | 13.7 |
+| Squareplus | 65,536 | 27.5 | 8.9 | 8.9 |
+| Huber terms | 65,536 | 68.0 | 10.8 | 10.6 |
+| Focal terms | 65,536 | 156.5 | 51.8 | 51.6 |
+| GELU | 1,048,576 | 37,032 | 96.9 | 97.9 |
+| Squareplus | 1,048,576 | 505.5 | 82.7 | 80.7 |
+| Huber terms | 1,048,576 | 2,056 | 102.9 | 101.0 |
+| Focal terms | 1,048,576 | 2,285 | 273.0 | 266.9 |
+| GELU | 16,777,216 | 622,331 | 3,278 | 1,375 |
+| Squareplus | 16,777,216 | 21,715 | 4,602 | 1,329 |
+| Huber terms | 16,777,216 | 53,086 | 6,291 | 2,748 |
+| Focal terms | 16,777,216 | 117,180 | 6,664 | 3,343 |
+
+- NumPy takes 35 ns per element for this GELU, nearly all of it for `x**3`, which it
+  computes with the general power (37 ms for 1,048,576 elements, against 0.13 ms for
+  `x * x * x`). `compile` writes the products for the exponents 2, 3 and 4, and a square
+  root for 0.5.
+- For 16.8 million elements a new result array costs more than the formula: its 64 MB are
+  mapped page by page at the first write. `out=` reuses an array.
+- A call on an array of 64 elements takes 4.5 µs.
+
+On a tape, the forward and the backward pass of `gelu(p).sum()` for a parameter `p` take
+33 µs, 315 µs and 5.7 ms on the CPU and 47 µs, 66 µs and 1.23 ms on an RTX 5060 Ti for 65,536, 1,048,576 and 16,777,216
+elements. [The fused formulas experiment](../experiments/fused.md) has the same formulas in
+Mojo and in PyTorch.
+
+How it works: the function is called once with objects that record each operation instead
+of computing it. From that expression `compile` writes a Mojo module with the formula and
+its derivatives as [`map`](../guide/tensors.md#a-formula-in-one-pass) formulas, builds it
+with the Mojo compiler that the package depends on, and loads it as a second extension
+module. That module records on the tape of the main extension through the tape's address,
+and it launches through the same GPU context, so a
+[captured step](#capturing-the-step) records a compiled formula as any other operation.
+Both modules are built from the same Mojo sources; the cache key contains a hash of them.
+
 ## The first import compiles the kernel
 
 The package contains the Mojo source of Ember, not compiled code. The first
@@ -214,7 +315,8 @@ about 1 GB.
 ## Copies
 
 The functions read the NumPy arrays in place. They make a copy of an input only when it is
-not C-contiguous or does not have the result dtype. The result is always a new array.
+not C-contiguous or does not have the result dtype. The result is a new array, unless
+`out=` names one.
 
 ## Speed from Python
 

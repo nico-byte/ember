@@ -21,7 +21,8 @@ Run `make hooks` once per clone. It points Git at `scripts/hooks`, and from then
   `python/bindings.toml`, the hook runs `mojo doc` and
   `docs/gen_bindings.py --check-only` on the pushed commit. A `bound` entry that
   `ember.__all__` lacks, an entry for a Mojo name that does not exist, or a Python
-  export without an entry stops the push. The docs build would fail on the same
+  export without an entry stops the push. A Python name with no Mojo counterpart needs a
+  `[python_only.<name>]` table with a `note` that gives the reason. The docs build would fail on the same
   problems. See [Python bindings](python-bindings.md).
 
 The bindings check needs Mojo. The hook uses `$MOJO`, then `mojo` on the `PATH`, then

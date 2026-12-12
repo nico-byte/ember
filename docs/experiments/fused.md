@@ -10,6 +10,11 @@ runs one loop, and writes one temporary tensor, for each operator. As a
 times the same formulas in PyTorch: as operators, as the built-in function where PyTorch has
 one, and as the operators through `torch.compile`, which fuses them when the program runs.
 
+[`fused_compile.py`](https://github.com/nico-byte/ember/blob/master/experiments/fused/fused_compile.py)
+times four of them from Python: as NumPy operations and through
+[`ember.compile`](../getting-started/python.md#your-own-formulas), which turns the Python
+function into a `map` formula.
+
 ## The formulas
 
 | Formula | Reads | Per element |
@@ -39,7 +44,8 @@ var losses = map[huber](predictions, targets, delta)
 ```
 
 Ember's operators cannot express Mish, the Huber terms or the focal terms: it has no `exp`,
-`log`, `abs` or comparison for tensors. For these, `map` is the only form, and the table has
+`log`, `abs` or comparison for tensors. The square roots of the operator forms are
+`x ** 0.5`, which runs the square root. For these, `map` is the only form, and the table has
 no operator time. The gradient case uses `ember.autograd.map[gelu, gelu_grad]`, which takes
 the derivative as a second formula.
 
@@ -49,6 +55,7 @@ the derivative as a second formula.
 make fused                                             # all sizes, CPU and GPU
 uv run mojo run -I . -D N=1048576 experiments/fused/fused.mojo
 uv run python experiments/fused/fused_torch.py          # or with the element count
+uv run python experiments/fused/fused_compile.py        # needs the installed package
 ```
 
 Both programs print a table: microseconds per call, as the best of 8 rounds of about 20 ms
@@ -78,7 +85,7 @@ threads in both libraries) under WSL2, measured on 2026-12-12. Microseconds per 
 | Focal terms | | 527 | 9,745 | | 532 |
 | Normalization | 2,847 | 1,013 | 2,854 | | 1,020 |
 | AdamW step | 5,413 | 1,753 | 5,575 | 3,223 | 1,278 |
-| GELU with gradient | | 1,295 | 10,640 | 859 | |
+| GELU with gradient | | 855 | 10,640 | 859 | |
 
 1,048,576 elements:
 
@@ -92,7 +99,7 @@ threads in both libraries) under WSL2, measured on 2026-12-12. Microseconds per 
 | Focal terms | | 9.5 | 236.2 | | 13.6 |
 | Normalization | 44.9 | 12.6 | 60.1 | | 13.9 |
 | AdamW step | 154.1 | 24.3 | 145.0 | 72.2 | 18.8 |
-| GELU with gradient | | 70.4 | 538.0 | 236.9 | |
+| GELU with gradient | | 54.3 | 538.0 | 236.9 | |
 
 65,536 elements:
 
@@ -106,7 +113,7 @@ threads in both libraries) under WSL2, measured on 2026-12-12. Microseconds per 
 | Focal terms | | 7.1 | 139.0 | | 15.0 |
 | Normalization | 35.5 | 6.8 | 40.0 | | 13.9 |
 | AdamW step | 76.3 | 19.2 | 93.4 | 44.3 | 13.9 |
-| GELU with gradient | | 77.9 | 385.7 | 237.0 | |
+| GELU with gradient | | 36.0 | 385.7 | 237.0 | |
 
 What the numbers show:
 
@@ -124,12 +131,12 @@ What the numbers show:
   formula has one output: 1,753 µs. `torch.compile` writes the three tensors from one
   kernel and reads each input once: 1,278 µs, 27 % less. The in-place calls that
   `torch.optim.AdamW` makes take 3,223 µs.
-- **The gradient case is 51 % slower than PyTorch's built-in GELU at the large size** and
-  3 times faster at the small ones. Both passes of the formula are one kernel each in both
-  libraries. The difference is the loss: Ember's `sum` writes its gradient as a tensor of
-  ones (64 MB), which the backward formula then reads. PyTorch keeps it as one number.
-  A model's loss is not a sum over 16.8 million activations, so a training step does not
-  pay this.
+- **The gradient case is as fast as PyTorch's built-in GELU at the large size** and 3 to 7
+  times faster at the small ones, where it is four launches (54 to 84 µs in three runs at
+  1,048,576 elements). Both passes of the formula are one kernel each in both libraries.
+  The gradient of `sum` is one number for all elements: the tape keeps it as a number, and
+  the backward formula takes it as a scalar. When `sum` wrote it as a tensor of ones
+  (64 MB), which the backward formula then read, the case took 1,295 µs.
 
 ### CPU
 
@@ -137,43 +144,43 @@ What the numbers show:
 
 | Formula | Ember, operators | Ember, `map` | PyTorch, operators | PyTorch, built-in | `torch.compile` |
 | ------- | ---------------: | -----------: | -----------------: | ----------------: | --------------: |
-| GELU | 20,832 | 1,343 | 84,854 | 10,067 | 9,538 |
-| SiLU | 4,758 | 1,371 | 17,860 | 8,139 | 8,019 |
-| Mish | | 1,323 | 63,120 | 13,441 | 8,548 |
-| Squareplus | 33,495 | 1,276 | 42,295 | | 7,995 |
-| Huber terms | | 2,766 | 66,756 | 8,911 | 8,804 |
-| Focal terms | | 3,297 | 202,766 | | 11,230 |
-| Normalization | 47,429 | 7,221 | 54,570 | | 12,228 |
-| AdamW step | 68,256 | 8,073 | 115,601 | 25,049 | 25,990 |
-| GELU with gradient | | 13,228 | 191,147 | 20,706 | |
+| GELU | 21,890 | 1,512 | 84,854 | 10,067 | 9,538 |
+| SiLU | 5,092 | 1,835 | 17,860 | 8,139 | 8,019 |
+| Mish | | 1,408 | 63,120 | 13,441 | 8,548 |
+| Squareplus | 9,515 | 1,361 | 42,295 | | 7,995 |
+| Huber terms | | 3,079 | 66,756 | 8,911 | 8,804 |
+| Focal terms | | 3,060 | 202,766 | | 11,230 |
+| Normalization | 17,010 | 6,948 | 54,570 | | 12,228 |
+| AdamW step | 38,310 | 8,046 | 115,601 | 25,049 | 25,990 |
+| GELU with gradient | | 2,889 | 191,147 | 20,706 | |
 
 1,048,576 elements:
 
 | Formula | Ember, operators | Ember, `map` | PyTorch, operators | PyTorch, built-in | `torch.compile` |
 | ------- | ---------------: | -----------: | -----------------: | ----------------: | --------------: |
-| GELU | 539.7 | 76.5 | 3,401.8 | 194.0 | 205.3 |
-| SiLU | 133.8 | 72.9 | 52.2 | 51.7 | 56.6 |
-| Mish | | 80.9 | 1,707.4 | 398.6 | 70.0 |
-| Squareplus | 2,972.8 | 56.9 | 125.6 | | 25.8 |
-| Huber terms | | 69.7 | 1,549.5 | 24.4 | 35.9 |
-| Focal terms | | 365.0 | 6,610.6 | | 280.7 |
-| Normalization | 3,069.3 | 94.4 | 1,196.7 | | 66.4 |
-| AdamW step | 3,495.7 | 171.8 | 3,176.3 | 136.5 | 70.0 |
-| GELU with gradient | | 888.9 | 2,056.7 | 374.0 | |
+| GELU | 550.4 | 78.0 | 3,401.8 | 194.0 | 205.3 |
+| SiLU | 136.9 | 71.7 | 52.2 | 51.7 | 56.6 |
+| Mish | | 76.2 | 1,707.4 | 398.6 | 70.0 |
+| Squareplus | 307.7 | 58.8 | 125.6 | | 25.8 |
+| Huber terms | | 72.8 | 1,549.5 | 24.4 | 35.9 |
+| Focal terms | | 244.6 | 6,610.6 | | 280.7 |
+| Normalization | 372.4 | 103.0 | 1,196.7 | | 66.4 |
+| AdamW step | 870.5 | 181.8 | 3,176.3 | 136.5 | 70.0 |
+| GELU with gradient | | 220.1 | 2,056.7 | 374.0 | |
 
 65,536 elements:
 
 | Formula | Ember, operators | Ember, `map` | PyTorch, operators | PyTorch, built-in | `torch.compile` |
 | ------- | ---------------: | -----------: | -----------------: | ----------------: | --------------: |
-| GELU | 28.8 | 9.1 | 54.8 | 11.8 | 27.1 |
-| SiLU | 10.4 | 7.9 | 12.7 | 10.9 | 9.3 |
-| Mish | | 9.0 | 35.0 | 83.0 | 9.7 |
-| Squareplus | 668.1 | 4.0 | 22.6 | | 7.9 |
-| Huber terms | | 3.0 | 97.7 | 5.8 | 7.9 |
-| Focal terms | | 51.5 | 109.9 | | 23.3 |
-| Normalization | 674.7 | 10.6 | 30.5 | | 8.5 |
-| AdamW step | 714.1 | 10.0 | 63.3 | 31.9 | 9.5 |
-| GELU with gradient | | 63.1 | 169.7 | 67.8 | |
+| GELU | 30.7 | 9.1 | 54.8 | 11.8 | 27.1 |
+| SiLU | 10.7 | 8.0 | 12.7 | 10.9 | 9.3 |
+| Mish | | 9.1 | 35.0 | 83.0 | 9.7 |
+| Squareplus | 14.1 | 4.1 | 22.6 | | 7.9 |
+| Huber terms | | 3.7 | 97.7 | 5.8 | 7.9 |
+| Focal terms | | 43.8 | 109.9 | | 23.3 |
+| Normalization | 27.7 | 10.8 | 30.5 | | 8.5 |
+| AdamW step | 46.4 | 10.7 | 63.3 | 31.9 | 9.5 |
+| GELU with gradient | | 25.7 | 169.7 | 67.8 | |
 
 What the numbers show:
 
@@ -182,21 +189,61 @@ What the numbers show:
   fault. `torch.sigmoid(x)` takes 8.4 ms and `torch.sigmoid(x, out=y)` 1.4 ms. Ember asks
   for transparent huge pages for buffers of 2 MiB and more, so its new result has 32 pages
   instead of 16,384.
-- **At 1 million elements, `torch.compile` is up to 2.4 times faster for cheap formulas**
-  (Squareplus, Huber, AdamW). Every Ember formula takes 57 to 94 µs there, whatever it
-  computes: the loop runs as 4 tasks, and starting them costs 5 to 30 µs
+- **At 1 million elements, `torch.compile` is up to 2.6 times faster for cheap formulas**
+  (Squareplus, Huber, AdamW). One Ember formula takes 59 to 103 µs there, whatever it
+  computes, except the focal terms: the loop runs as 4 tasks, and starting them costs 5 to
+  30 µs
   ([no thread pool in Mojo 1.2](../roadmap.md)). PyTorch's pool is already running.
-- **At 65,536 elements the loop runs on the calling thread**, and `map` is equal to or
-  faster than `torch.compile`, except for the focal terms.
-- **The focal terms are 2.2 times slower than `torch.compile` at 65,536 elements.** The
-  formula calls `log`, which is the scalar library function on the CPU: 0.8 ns per element
-  on one thread. `exp` and `sqrt` are vectorized.
-- **Ember's operator times for Squareplus, the normalization and AdamW are the time of
-  `pow`.** Ember has no square-root operator, so the operator form writes `x ** 0.5`:
-  10 ns per element. In the formula, `sqrt` is one instruction.
-- **The gradient case at 1 million elements is 2.4 times slower than PyTorch's built-in.**
-  About 440 of Ember's 889 µs are `sum`, a single-threaded float64 loop on the CPU
-  ([roadmap](../roadmap.md)).
+- **At 65,536 elements the loop runs on the calling thread**, and `map` is faster than
+  `torch.compile` for five of the eight formulas. The AdamW step and the normalization
+  are 13 % and 27 % slower.
+- **The focal terms are 1.9 times slower than `torch.compile` at 65,536 elements** and
+  faster from 1 million. The formula computes two `exp` and a `log`, 0.67 ns per element
+  on the one thread that a loop of this size gets. With the library's `log` it took
+  51.5 µs at 65,536 elements and 365 µs at 1 million, where that function does not get
+  faster with threads; Ember's own takes 43.8 µs and 245 µs
+  ([measurements](../performance/gpu-kernels.md#log)).
+- **The operator forms of Squareplus, the normalization and AdamW contain `x ** 0.5`**,
+  which runs the square root. As the general power, 10 ns per element, Squareplus took
+  668 µs at 65,536 elements and 33.5 ms at 16.8 million.
+- **The gradient case is 1.7 to 7 times faster than PyTorch's built-in.** At 1 million
+  elements it took 889 µs, 440 of them in `sum`, then a single-threaded float64 loop, and
+  the rest partly in a tensor of ones as the gradient of the sum. `sum` now adds blocks on
+  all cores (29 µs), and its gradient stays one number.
+
+### From Python
+
+`fused_compile.py` on the CPU, with the installed package: the function as NumPy operations
+on float32 arrays, through `ember.compile` with a new result array, and with `out=`.
+
+| Formula | Elements | NumPy | `ember.compile` | With `out=` |
+| ------- | -------: | ----: | --------------: | ----------: |
+| GELU | 65,536 | 2,336 | 13.9 | 13.7 |
+| Squareplus | 65,536 | 27.5 | 8.9 | 8.9 |
+| Huber terms | 65,536 | 68.0 | 10.8 | 10.6 |
+| Focal terms | 65,536 | 156.5 | 51.8 | 51.6 |
+| GELU | 1,048,576 | 37,032 | 96.9 | 97.9 |
+| Squareplus | 1,048,576 | 505.5 | 82.7 | 80.7 |
+| Huber terms | 1,048,576 | 2,056 | 102.9 | 101.0 |
+| Focal terms | 1,048,576 | 2,285 | 273.0 | 266.9 |
+| GELU | 16,777,216 | 622,331 | 3,278 | 1,375 |
+| Squareplus | 16,777,216 | 21,715 | 4,602 | 1,329 |
+| Huber terms | 16,777,216 | 53,086 | 6,291 | 2,748 |
+| Focal terms | 16,777,216 | 117,180 | 6,664 | 3,343 |
+
+- **`ember.compile` runs the loop that `map` runs in Mojo.** With `out=`, the times at
+  16.8 million elements are those of the Mojo table above. At 65,536 elements a call takes
+  5 to 8 µs longer than in Mojo and at 1 million 20 to 28 µs longer; the second difference
+  was not looked into.
+- **A new result array of 64 MB costs more than the formula**: NumPy's allocation is
+  mapped page by page at the first write.
+- **NumPy's GELU is slow because of `x**3`**, which NumPy 2.5 computes with the general
+  power: 35 ns per element, against 0.13 ns for `x * x * x`. `compile` writes the product.
+
+The forward and the backward pass of `gelu(p).sum()` for a parameter `p` on a tape take
+33 µs, 315 µs and 5.7 ms on the CPU and 47 µs, 66 µs and 1.23 ms on the GPU, for 65,536, 1,048,576 and 16,777,216
+elements. This is more than the Mojo case above, whose input is no parameter: the gradient
+of a parameter is copied into the parameter's buffer.
 
 ### Accuracy
 

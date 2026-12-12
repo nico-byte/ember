@@ -118,6 +118,66 @@ def test_matmul_errors(a, b, error):
         ember.matmul(a, b)
 
 
+@pytest.mark.parametrize(
+    "sa, sb",
+    [
+        ((5, 7), (7, 3)),
+        ((7,), (7,)),
+        ((7,), (7, 3)),
+        ((5, 7), (7,)),
+        ((2, 3, 5, 7), (3, 7, 4)),
+    ],
+)
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_matmul_out(sa, sb, dtype):
+    a, b = rand(*sa, dtype=dtype), rand(*sb, dtype=dtype)
+    want = ember.matmul(a, b)
+    out = np.full(want.shape, np.nan, dtype=dtype)
+    assert ember.matmul(a, b, out=out) is out
+    np.testing.assert_array_equal(out, want)
+
+
+def test_matmul_out_writes_into_a_slice_and_zero_k():
+    a, b = rand(4, 6), rand(6, 5)
+    stack = np.zeros((3, 4, 5), dtype=np.float32)
+    ember.matmul(a, b, out=stack[1])
+    np.testing.assert_array_equal(stack[1], ember.matmul(a, b))
+    assert not stack[0].any() and not stack[2].any()
+    out = np.ones((4, 3), dtype=np.float32)
+    ember.matmul(rand(4, 0), rand(0, 3), out=out)
+    assert not out.any()
+
+
+def test_matmul_nt_out():
+    a, b = rand(6, 9), rand(4, 9)
+    out = np.empty((6, 4), dtype=np.float32)
+    assert ember.matmul_nt(a, b, out=out) is out
+    np.testing.assert_array_equal(out, ember.matmul_nt(a, b))
+
+
+def test_matmul_out_errors():
+    a, b = rand(4, 6), rand(6, 4)
+    with pytest.raises(TypeError, match="NumPy array"):
+        ember.matmul(a, b, out=[[0.0] * 4] * 4)
+    with pytest.raises(TypeError, match="dtype"):
+        ember.matmul(a, b, out=np.empty((4, 4), dtype=np.float64))
+    with pytest.raises(ValueError, match="shape"):
+        ember.matmul(a, b, out=np.empty((4, 5), dtype=np.float32))
+    with pytest.raises(ValueError, match="C-contiguous"):
+        ember.matmul(a, b, out=np.empty((4, 8), dtype=np.float32)[:, ::2])
+    locked = np.empty((4, 4), dtype=np.float32)
+    locked.flags.writeable = False
+    with pytest.raises(ValueError, match="writeable"):
+        ember.matmul(a, b, out=locked)
+    square = rand(4, 4)
+    with pytest.raises(ValueError, match="overlaps"):
+        ember.matmul(square, b[:4], out=square)
+    with pytest.raises(ValueError, match="overlaps"):
+        ember.matmul_nt(a, a, out=a.reshape(6, 4)[:4])
+    with pytest.raises(ValueError, match="shape"):
+        ember.matmul_nt(a, a, out=np.empty((4, 5), dtype=np.float32))
+
+
 def test_matmul_nt_errors():
     with pytest.raises(ValueError):
         ember.matmul_nt(rand(3), rand(3, 3))

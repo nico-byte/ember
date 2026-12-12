@@ -45,6 +45,8 @@ The first import compiles Ember for your CPU (a few seconds). See
   cross-entropy losses. `optim.SGD` and `optim.Adam`
   update the parameters from their gradients.
 - The same training API from Python, on NumPy arrays (`pip install ember-mojo`).
+- `ember.compile` in Python: a function of NumPy operations becomes one loop or one GPU
+  kernel, with its derivative, on arrays and on the tape.
 
 ```mojo
 from ember import Tensor, matmul
