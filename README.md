@@ -34,6 +34,8 @@ The first import compiles Ember for your CPU (a few seconds). See
 - `Tensor[dtype]`: an N-D row-major tensor with elementwise arithmetic, transposes, reshapes,
   2D views. NumPy arrays come in through `ember.interop`: `from_numpy` copies, `numpy_view`
   does not.
+- `map`: a formula over the elements of up to eight tensors and scalars, compiled into one
+  loop or one GPU kernel, with no temporary tensors.
 - `matmul` with `torch.matmul` semantics (1-D, 2-D, batched, broadcasting), and `matmul_nt`
   for `a @ b.T` without copying `b.T`.
 - `autograd.Tape`: reverse-mode automatic differentiation. The forward pass records each

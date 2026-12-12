@@ -424,6 +424,7 @@ browser.
 | To add             | Write                                                                                          |
 | ------------------ | ---------------------------------------------------------------------------------------------- |
 | A new operation    | One file: a forward function that records, a backward function that accumulates, and a gradient test. |
+| A new activation   | No file: `map[f, df](tape, x)` with the formula and its derivative, as functions of SIMD vectors; two and three inputs take one derivative each. Both passes run in one loop or one GPU kernel. |
 | A new layer        | A Module struct that uses operations and gives a list of its parameters.                       |
 | A new loss         | An operation with a scalar output. Use a fused form where it is faster.                        |
 | A new optimizer    | A struct that conforms to `Optimizer`. It keeps its own state, for example the Adam moments, and adds its update loop to `kernels/cpu/optim.mojo`. |
@@ -442,7 +443,7 @@ browser.
 | Freeing in backward        | Saved tensors and gradients go when the graph is freed          | Each value and gradient goes after the last node that reads it        |
 | Higher-order derivatives   | Yes, with `create_graph`                                       | Not planned                                                           |
 | Hooks                      | Tensor hooks and module hooks                                  | Later, as an optional callback for each node                          |
-| Fusion and memory planning | Through `torch.compile` and AOTAutograd                        | Fused operations, written by hand. Buffer reuse works because the shapes do not change. |
+| Fusion and memory planning | Through `torch.compile` and AOTAutograd                        | Fused operations, written by hand, and `map` for a formula of the user, fused by the Mojo compiler. Buffer reuse works because the shapes do not change. |
 | Devices                    | CPU and accelerators, one thread for each device               | CPU                                                                   |
 
 The two systems use the same algorithm. The tape does not support higher-order derivatives or

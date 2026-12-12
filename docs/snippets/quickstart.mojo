@@ -1,7 +1,33 @@
 from ember import Tensor, matmul, matmul_nt, relu
+from ember.kernels.cpu import activation
 from ember.nn import Linear
+from ember.ops import map, map_
 
 comptime F32 = DType.float32
+
+
+# --8<-- [start:formula]
+def gelu[w: Int](x: SIMD[F32, w]) -> SIMD[F32, w]:
+    """GELU in its tanh form, for vectors of any width."""
+    var inner = 0.7978845608 * (x + 0.044715 * x * x * x)
+    return 0.5 * x * (1 + activation.tanh(inner))
+
+
+def weighted[
+    w: Int
+](a: SIMD[F32, w], b: SIMD[F32, w], c: SIMD[F32, w]) -> SIMD[F32, w]:
+    """Pick a where c is positive, b elsewhere."""
+    return c.gt(0).select(a, b)
+
+
+def step[
+    w: Int
+](p: SIMD[F32, w], g: SIMD[F32, w], lr: SIMD[F32, w]) -> SIMD[F32, w]:
+    """One SGD step. The scalar lr arrives in every lane of a vector."""
+    return p - lr * g
+
+
+# --8<-- [end:formula]
 
 
 def main() raises:
@@ -21,6 +47,15 @@ def main() raises:
     var d = matmul_nt(a, w)  # a @ w.T -> [64, 10], without a copy of w.T
     print(c.shape(), d.shape())
     # --8<-- [end:matmul]
+
+    # --8<-- [start:map]
+    var g = map[gelu](a)  # one pass over a, no temporary tensors
+    var picked = map[weighted](a, g, a)  # tensors of one shape
+    var lr: Float32 = 0.1  # only known at run time: passed as a scalar
+    var stepped = map[step](a, g, lr)
+    map_[gelu](g)  # in place: g = gelu(g)
+    print(g.shape(), picked.shape(), stepped.shape())
+    # --8<-- [end:map]
 
     # --8<-- [start:layer]
     var layer = Linear[F32](128, 10)

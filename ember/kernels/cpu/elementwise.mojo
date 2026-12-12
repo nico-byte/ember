@@ -7,6 +7,7 @@ later, GPU kernels.
 """
 
 from std.algorithm import vectorize
+from std.collections import Array
 from std.sys import simd_width_of
 
 from ember.kernels.cpu.parallel import parallel_vectorize
@@ -26,6 +27,28 @@ comptime BinaryFn[dtype: DType] = def[w: Int](
     SIMD[dtype, w], SIMD[dtype, w]
 ) thin -> SIMD[dtype, w]
 """A function applied to each pair of elements: dst = f(a, b).
+
+Parameters:
+    dtype: The element type.
+"""
+
+
+comptime MAP_VALUES = 8
+"""The most values, tensors and scalars together, that a `ValuesFn` takes."""
+
+comptime Values[dtype: DType, w: Int] = Array[SIMD[dtype, w], MAP_VALUES]
+"""The values of one step of a `formula` loop: `w` elements of each tensor,
+and each scalar `w` times.
+
+Parameters:
+    dtype: The element type.
+    w: The SIMD width.
+"""
+
+comptime ValuesFn[dtype: DType] = def[w: Int](Values[dtype, w]) thin -> SIMD[
+    dtype, w
+]
+"""A function of up to `MAP_VALUES` values: dst = f(values).
 
 Parameters:
     dtype: The element type.
@@ -154,6 +177,49 @@ def binary_inplace_right[
         dst.unsafe_store(
             i, f[w](a.unsafe_load[width=w](i), dst.unsafe_load[width=w](i))
         )
+
+    parallel_vectorize[simd_width_of[dtype]()](size, body)
+
+
+@always_inline
+def formula[
+    dtype: DType, //, n: Int, scalars: Int, f: ValuesFn[dtype]
+](
+    dst: MutPointer[Scalar[dtype], _],
+    addresses: SIMD[DType.int64, MAP_VALUES],
+    constants: SIMD[dtype, MAP_VALUES],
+    size: Int,
+):
+    """Write dst[i] = f(values) for `size` contiguous elements, where value
+    j is element i of a tensor or one scalar.
+
+    One loop for any number of inputs: `unary` and `binary` are the cases
+    that the tensor operators use.
+
+    Parameters:
+        dtype: The element type.
+        n: The number of values, at most `MAP_VALUES`.
+        scalars: Bit j is set if value j is the scalar `constants[j]`, and
+            clear if it is read from the memory at `addresses[j]`.
+        f: The function.
+
+    Args:
+        dst: The output; it may be one of the inputs.
+        addresses: The address of the first element of each tensor.
+        constants: The scalars.
+        size: The number of elements.
+    """
+
+    def body[w: Int](i: Int) {imm dst, imm addresses, imm constants}:
+        var values = Values[dtype, w](fill=SIMD[dtype, w](0))
+        comptime for j in range(n):
+            comptime if (scalars >> j) & 1 == 1:
+                values[j] = SIMD[dtype, w](constants[j])
+            else:
+                values[j] = MutPointer[Scalar[dtype], MutAnyOrigin](
+                    unsafe_from_address=Int(addresses[j])
+                ).unsafe_load[width=w](i)
+        dst.unsafe_store(i, f[w](values))
 
     parallel_vectorize[simd_width_of[dtype]()](size, body)
 

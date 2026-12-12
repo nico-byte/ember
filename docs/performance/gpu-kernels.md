@@ -100,6 +100,69 @@ thread reads each input with one 16-byte load (`ld.global.v2.b64` in the PTX). W
 guarantee the compiler must assume 4-byte alignment and splits each vector into four 4-byte
 loads. Views that start elsewhere, such as a slice from the second element, use that version.
 
+### map
+
+`ember.ops.map` compiles a formula of the caller into one kernel, `_formula_kernel`. A
+formula of many operations then reads each input once, instead of one kernel and one
+temporary tensor per operation.
+
+The kernel is the same for every formula shape. It takes up to eight values, and two
+compile-time parameters say how many there are and which of them are scalars. The addresses
+of the tensors arrive as one vector of eight 64-bit integers and the scalars as one vector
+of eight elements, so the arguments do not depend on the count. A compile-time loop over
+the values emits a load of 4 elements for each tensor and a broadcast for each scalar, and
+the formula runs on the result. For one tensor this is the code of `_unary_kernel`. The CPU
+loop, `formula` in `ember.kernels.cpu.elementwise`, is built the same way.
+
+More inputs do not cost throughput. A sum of the inputs for 16,777,216 float32 elements:
+
+| Input tensors | Time | Memory read and written |
+| ------------: | ---: | ----------------------: |
+| 1 | 365 µs | 367 GB/s |
+| 2 | 521 µs | 386 GB/s |
+| 3 | 692 µs | 388 GB/s |
+| 5 | 1,016 µs | 396 GB/s |
+
+GELU in its tanh form, written as nine tensor operations and as one formula, in microseconds
+per call for float32 (the best of 12 rounds; PyTorch 2.15 beside it):
+
+| Elements | Ember, operators | Ember, `map` | PyTorch, operators | `F.gelu(approximate="tanh")` | `torch.compile` of the operators |
+| -------- | ---------------: | -----------: | -----------------: | ---------------------------: | -------------------------------: |
+| 16,777,216 | 3,758 | 363 | 3,806 | 369 | 366 |
+| 1,048,576 | 70.0 | 7.8 | 74.9 | 8.8 | 11.1 |
+| 65,536 | 52.3 | 6.0 | 64.5 | 6.4 | 10.9 |
+
+The large tensor is bound by memory: the nine operations read or write its 64 MB 22 times,
+the formula twice, and 0.36 ms for 128 MB is the 350 GB/s that `add` reaches. The small
+ones are bound by the launches, 9 against 1. The fused kernel is as fast as the one Inductor
+generates for PyTorch, without a compiler at run time: Mojo compiles the formula with the
+program.
+
+The same on the CPU (Ryzen 7 9850X3D), where `map_` writes into its input:
+
+| Elements | Ember, operators | Ember, `map` | Ember, `map_` | PyTorch, operators | `F.gelu(approximate="tanh")` | `torch.compile` |
+| -------- | ---------------: | -----------: | ------------: | -----------------: | ---------------------------: | --------------: |
+| 16,777,216 | 21,865 | 2,338 | 550 | 83,307 | 9,882 | 10,076 |
+| 1,048,576 | 548 | 74.9 | 70.3 | 4,321 | 136 | 153 |
+| 65,536 | 29.9 | 8.9 | 14.5 | 55.1 | 9.4 | 13.0 |
+
+For 16.8 million elements, `map` spends three quarters of its time on the new 64 MB tensor:
+the first write to each of its pages is a page fault. How long that takes depends on the
+layout of the heap: the [fused formulas experiment](../experiments/fused.md) measured
+1,343 µs for the same call.
+
+`map` is eight functions, one for each count of values, in front of the one kernel. A single
+function with a variable argument list did not compile in Mojo 1.2: the type of the formula
+depends on the count, and a parameter whose type depends on the length of an inferred
+argument list is not matched (`cannot be converted`), nor can a list of types stand before
+the `//` that makes the formula the first parameter.
+
+A formula has one output. An optimizer step that updates three tensors is three kernels: an
+AdamW step for 16,777,216 parameters takes 1.75 ms, against 1.28 ms for `torch.compile`,
+which writes all three from one kernel, and 3.22 ms for the in-place calls of
+`torch.optim`. The [fused formulas experiment](../experiments/fused.md) has this and seven
+other formulas.
+
 ### tanh
 
 `tanh` does not call the standard library's. Against a 120-bit reference (200,000 values from

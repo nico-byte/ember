@@ -56,6 +56,51 @@ The loops use SIMD.
     Both tensors must have the same number of elements. Ember does not check this.
     PyTorch broadcasts `[2, 3] + [3]`, but Ember reads past the end of the smaller tensor.
 
+### A formula in one pass
+
+Each operator runs its own loop and writes a new tensor. A formula written with operators
+therefore reads and writes memory once per operation: GELU in its tanh form,
+`0.5 * x * (1 + tanh(0.798 * (x + 0.0447 * x³)))`, is nine loops and eight temporary tensors.
+`map` from `ember.ops` takes the formula as a function and compiles it into one loop, or
+into one kernel on a GPU. It reads each input once and writes the result once.
+
+```mojo
+--8<-- "docs/snippets/quickstart.mojo:formula"
+```
+
+```mojo
+--8<-- "docs/snippets/quickstart.mojo:map"
+```
+
+For 16.8 million float32 elements, GELU takes 0.36 ms with `map` on an RTX 5060 Ti and
+3.76 ms as operators; [the GPU kernels page](../performance/gpu-kernels.md#map) has the
+other sizes, the CPU and PyTorch.
+
+- **The formula** takes and returns SIMD vectors of the element type, of any width `w`: the
+  CPU loop calls it with the SIMD width of the machine and with width 1 for the last
+  elements, a GPU thread with 4 elements of float32. It can call other such functions:
+  `tanh`, `sigmoid` and `relu` from `ember.kernels.cpu.activation`, the functions of
+  `std.math` (`exp`, `log`, `sqrt`), and your own.
+- **One to eight values.** The first is a tensor. Each of the others is a tensor of the same
+  shape on the same device, or a scalar: a `Scalar` of the element type or a `Float64`.
+  The formula gets a scalar in every lane of a vector. All tensors must be contiguous; `map`
+  checks this and raises an error, and it does not broadcast. Every count of values runs the
+  same loop and the same GPU kernel.
+- **A number that is only known at run time is a scalar argument.** The formula is a
+  compile-time parameter of `map`, so it cannot read a variable of the function that calls
+  `map`: the compiler rejects that. A learning rate or a threshold comes in as a value, as
+  `lr` above. A number that is known when the program is compiled can stand in the formula.
+- **`map_`** writes the result into its first tensor and makes no new one.
+- **On the tape**, `ember.autograd.map` records a formula of one to three inputs together
+  with its derivatives: `map[f, df](tape, x)`, `map[f, da, db](tape, a, b)` and
+  `map[f, da, db, dc](tape, a, b, c)`. Each derivative is a formula of the same inputs. The
+  backward pass multiplies the gradient by it, one pass for each input that needs a
+  gradient.
+- **From Python** a formula cannot be passed: `map` compiles it with the Mojo program.
+
+The [fused formulas experiment](../experiments/fused.md) times eight formulas, from
+activations to an AdamW step, against PyTorch and `torch.compile`.
+
 ## Shapes
 
 - **`reshape(shape)`** returns a new tensor with the same elements and a new shape. The

@@ -185,5 +185,12 @@ Limits of the series for Ember:
   thread over all of K: 1024 x 1024 x 1024 of equal elements is off by 1.1e-5, 3 times
   cuBLAS's error. Smaller products with a long K run in
   [slices](performance/gpu-kernels.md#ordered-slices).
+- `map` takes at most eight values and writes one tensor: a step that updates three tensors
+  is three passes. On the tape it takes one to three inputs.
+- A formula that calls `log` runs the scalar library function on the CPU: the focal loss
+  takes 51 µs for 65,536 elements, against 23 µs under `torch.compile`. `exp` and `sqrt`
+  are vectorized.
+- `x ** 0.5` calls `pow` for each element, 10 ns on the CPU, and there is no square-root
+  operator. A `map` formula with `sqrt` takes 0.06 ns per element.
 - `ember.ops.sum` of a large tensor on the CPU is a single-threaded Float64 loop (7 ms for
   16.8 million elements).

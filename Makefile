@@ -3,7 +3,7 @@
 MOJO := uv run mojo
 SOURCES := ember test experiments docs/snippets main.mojo benchmark_matmul.mojo
 
-.PHONY: help test test-python wheel release changelog hooks list-tests run bench mnist-data mnist sd19-data sd19 docs-api docs docs-serve format clean
+.PHONY: help test test-python wheel release changelog hooks list-tests run bench mnist-data mnist sd19-data sd19 fused docs-api docs docs-serve format clean
 
 help:
 	@echo "Ember Build System"
@@ -22,6 +22,7 @@ help:
 	@echo "  mnist       - Train the MNIST MLP example"
 	@echo "  sd19-data   - Download NIST SD19 (~1 GB) and sample 128x128 digits"
 	@echo "  sd19        - Train the SD19 digits MLP (large matmuls)"
+	@echo "  fused       - Time long formulas as operators and as one map call"
 	@echo "  docs        - Build the documentation site into site/"
 	@echo "  docs-serve  - Serve the documentation at http://127.0.0.1:8000"
 	@echo "  format      - Format Mojo and Python sources"
@@ -73,6 +74,9 @@ sd19-data:
 
 sd19:
 	@$(MOJO) run -I . experiments/sd19/train.mojo
+
+fused:
+	@$(MOJO) run -I . experiments/fused/fused.mojo
 
 docs-api:
 	@mkdir -p build

@@ -9,6 +9,10 @@ match) and how fast it is and how much memory it needs.
 | [`mnist/`](mnist) | Handwritten digits, 28 x 28 pixels, 60,000 training and 10,000 test images | An MLP and a CNN |
 | [`sd19/`](sd19) | The same task at 128 x 128 pixels: digits from [NIST Special Database 19](https://www.nist.gov/srd/nist-special-database-19), with no writer in both sets | An MLP and a CNN |
 
+[`fused/`](fused) is not a training run: it times long elementwise formulas (activations,
+loss terms, a normalization, an AdamW step) as tensor operators and as one `map` call, in
+Ember and in PyTorch. See [Fused formulas](#fused-formulas) below.
+
 SD19 is there because MNIST's matrices are small. At 28 x 28, starting threads costs about as
 much as the arithmetic; at 128 x 128, the matmul and convolution kernels do the work.
 
@@ -21,6 +25,8 @@ much as the arithmetic; at 128 x 128, the matmul and convolution kernels do the 
 | `train_cnn.mojo` | The CNN, in Mojo with Ember. |
 | `train_torch.py`, `train_cnn_torch.py` | The same models in PyTorch. |
 | `mnist/train_cnn.py` | The MNIST CNN in Python with the `ember-mojo` package. This is the Python training API, with the same model and SGD as `train_cnn.mojo`. |
+| `fused/fused.mojo` | Nine formulas as operators and as `map` calls, on the CPU and the GPU, each checked against float64. |
+| `fused/fused_torch.py` | The same formulas in PyTorch: as operators, as the built-in function, and through `torch.compile`. |
 
 All trainers:
 
@@ -107,3 +113,44 @@ What the numbers show:
 
 More detail, including where the time of an SD19 step goes, is in the docs:
 [MNIST](../docs/experiments/mnist.md) and [SD19](../docs/experiments/sd19.md).
+
+## Fused formulas
+
+```sh
+make fused                                             # all sizes, CPU and GPU
+uv run mojo run -I . -D N=1048576 experiments/fused/fused.mojo
+uv run python experiments/fused/fused_torch.py          # or with the element count
+```
+
+A formula written with tensor operators runs one loop and writes one temporary tensor for
+each operator. `map` compiles the formula into one loop, or one GPU kernel, and takes up to
+eight tensors and run-time scalars. Microseconds per call for 16,777,216 float32 elements
+on an RTX 5060 Ti, measured on 2026-12-12 with PyTorch 2.15:
+
+| Formula | Reads | Ember, operators | Ember, `map` | PyTorch, operators | PyTorch, built-in | `torch.compile` |
+| ------- | ----- | ---------------: | -----------: | -----------------: | ----------------: | --------------: |
+| GELU, tanh form | 1 tensor | 3,778 | 364 | 3,976 | 398 | 399 |
+| SiLU | 1 tensor | 895 | 364 | 973 | 371 | 367 |
+| Mish | 1 tensor | | 364 | 3,072 | 368 | 368 |
+| Squareplus | 1 tensor, 1 scalar | 1,984 | 363 | 2,004 | | 371 |
+| Huber loss terms | 2 tensors, 1 scalar | | 530 | 3,310 | 608 | 530 |
+| Focal loss terms | 2 tensors, 1 scalar | | 527 | 9,745 | | 532 |
+| Normalization | 5 tensors, 1 scalar | 2,847 | 1,013 | 2,854 | | 1,020 |
+| AdamW step, in place | 4 tensors, 5 scalars | 5,413 | 1,753 | 5,575 | 3,223 | 1,278 |
+| GELU with gradient | 1 tensor | | 1,295 | 10,640 | 859 | |
+
+An empty cell means that the library has no such form: Ember's operators have no `exp`,
+`log`, `abs` or comparison, and PyTorch has no built-in Squareplus.
+
+- **`map` is as fast as the kernel `torch.compile` generates**, without a compiler at run
+  time. Both are bound by memory: 64 MB per tensor at 370 GB/s.
+- **The AdamW step is 37 % slower than `torch.compile`**: a formula has one output, so the
+  step is three kernels, and `torch.compile` writes the three tensors from one.
+- **The gradient case is 51 % slower than PyTorch's built-in GELU**: Ember's `sum` writes
+  its gradient as a 64 MB tensor of ones.
+- **On the CPU**, `map` is 2 to 7 times faster than PyTorch at this size, and up to
+  2.4 times slower than `torch.compile` for cheap formulas at 1 million elements, where the
+  cost to start threads counts.
+
+The other sizes, the CPU tables and the accuracy are in
+[the docs](../docs/experiments/fused.md).

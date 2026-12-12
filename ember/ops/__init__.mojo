@@ -1,5 +1,6 @@
 """Tensor operations: matrix products, convolution, pooling, activations,
-reductions and batch gathering.
+reductions, batch gathering and `map`, a formula over the elements in one
+pass.
 """
 
 from .matmul import (
@@ -13,6 +14,7 @@ from .matmul import (
 from .activation import relu, relu_, relu_backward, sigmoid, tanh
 from .conv import conv2d, max_pool2d, max_pool2d_backward
 from .gather import gather_rows
+from .map import map, map_
 from .precision import (
     allow_tf32,
     get_float32_matmul_precision,

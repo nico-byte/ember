@@ -17,6 +17,7 @@ from .add import add
 from .conv import conv2d, max_pool2d
 from .cross_entropy import cross_entropy
 from .linear import linear
+from .map import map
 from .mse import mse
 from .mul import mul
 from .relu import relu, relu_

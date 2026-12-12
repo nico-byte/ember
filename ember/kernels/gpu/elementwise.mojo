@@ -23,7 +23,13 @@ from std.sys import size_of
 from max.gpu import global_idx
 from max.gpu.host import DeviceAttribute, DeviceContext
 
-from ember.kernels.cpu.elementwise import BinaryFn, UnaryFn
+from ember.kernels.cpu.elementwise import (
+    MAP_VALUES,
+    BinaryFn,
+    UnaryFn,
+    Values,
+    ValuesFn,
+)
 
 comptime GpuPointer[dtype: DType] = MutPointer[Scalar[dtype], MutAnyOrigin]
 """A pointer to GPU memory, as kernels take it.
@@ -112,6 +118,44 @@ def _binary_kernel[
     else:
         for j in range(i, n):
             dst.unsafe_store(j, f[1](a.unsafe_load(j), b.unsafe_load(j)))
+
+
+def _formula_kernel[
+    dtype: DType, n: Int, scalars: Int, aligned: Bool, f: ValuesFn[dtype]
+](
+    dst: GpuPointer[dtype],
+    addresses: SIMD[DType.int64, MAP_VALUES],
+    constants: SIMD[dtype, MAP_VALUES],
+    size: Int64,
+):
+    """dst = f(values): value j is a scalar if bit j of `scalars` is set,
+    else an element of the tensor at `addresses[j]`."""
+    var i = Int(global_idx.x) * _WIDTH[dtype]
+    var count = Int(size)
+    comptime align = _ALIGNED[dtype] if aligned else size_of[dtype]()
+    if i + _WIDTH[dtype] <= count:
+        var values = Values[dtype, _WIDTH[dtype]](
+            fill=SIMD[dtype, _WIDTH[dtype]](0)
+        )
+        comptime for j in range(n):
+            comptime if (scalars >> j) & 1 == 1:
+                values[j] = SIMD[dtype, _WIDTH[dtype]](constants[j])
+            else:
+                values[j] = GpuPointer[dtype](
+                    unsafe_from_address=Int(addresses[j])
+                ).unsafe_load[width=_WIDTH[dtype], alignment=align](i)
+        dst.unsafe_store[alignment=align](i, f[_WIDTH[dtype]](values))
+    else:
+        for e in range(i, count):
+            var values = Values[dtype, 1](fill=Scalar[dtype](0))
+            comptime for j in range(n):
+                comptime if (scalars >> j) & 1 == 1:
+                    values[j] = constants[j]
+                else:
+                    values[j] = GpuPointer[dtype](
+                        unsafe_from_address=Int(addresses[j])
+                    ).unsafe_load(e)
+            dst.unsafe_store(e, f[1](values))
 
 
 def _binary_scalar_kernel[
@@ -209,6 +253,62 @@ def binary[
             dst,
             a,
             b,
+            Int64(size),
+            grid_dim=_blocks[dtype](size),
+            block_dim=_BLOCK,
+        )
+
+
+def formula[
+    dtype: DType, //, n: Int, scalars: Int, f: ValuesFn[dtype]
+](
+    ctx: DeviceContext,
+    dst: GpuPointer[dtype],
+    addresses: SIMD[DType.int64, MAP_VALUES],
+    constants: SIMD[dtype, MAP_VALUES],
+    size: Int,
+) raises:
+    """Queue dst[i] = f(values) for `size` contiguous elements, where value
+    j is element i of a tensor or one scalar: one kernel for any number of
+    inputs.
+
+    Parameters:
+        dtype: The element type.
+        n: The number of values, at most `MAP_VALUES`.
+        scalars: Bit j is set if value j is the scalar `constants[j]`, and
+            clear if it is read from the memory at `addresses[j]`.
+        f: The function.
+
+    Args:
+        ctx: The context of the GPU that holds the memory.
+        dst: The output; it may be one of the inputs.
+        addresses: The address of the first element of each tensor, and 0
+            for a scalar.
+        constants: The scalars.
+        size: The number of elements.
+
+    Raises:
+        An error if the launch fails.
+    """
+    if size == 0:
+        return
+    var bits = Int(dst)
+    for j in range(n):
+        bits |= Int(addresses[j])
+    if bits % _ALIGNED[dtype] == 0:
+        ctx.enqueue_function[_formula_kernel[dtype, n, scalars, True, f]](
+            dst,
+            addresses,
+            constants,
+            Int64(size),
+            grid_dim=_blocks[dtype](size),
+            block_dim=_BLOCK,
+        )
+    else:
+        ctx.enqueue_function[_formula_kernel[dtype, n, scalars, False, f]](
+            dst,
+            addresses,
+            constants,
             Int64(size),
             grid_dim=_blocks[dtype](size),
             block_dim=_BLOCK,
