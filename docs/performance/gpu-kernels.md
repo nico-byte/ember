@@ -85,10 +85,11 @@ of the roadmap) removes the cost of every launch, the lookup included.
 
 The elementwise kernels apply the same SIMD formulas as the CPU loops (`add`, `relu`,
 `sigmoid`, ...), so both devices compute each element the same way. The GPU results differ from
-the CPU only where the GPU's math functions round differently: at most 12 ulp (8.4e-7
-relative), for `sigmoid` in float32, whose `exp` is 12 ulp from the exact value on the GPU and
-1 on the CPU. `tanh` is Ember's own formula ([below](#tanh)) and returns the same bits on both
-devices in float32 and float64.
+the CPU only where the two call different math functions. In float32 that is `**`, with the
+standard library's `pow` (up to 38 ulp apart, 2.5e-6 relative), and `sigmoid`, with the
+library's `exp` on the CPU and Ember's on the GPU ([below](#sigmoid); up to 4 ulp apart
+between -30 and 30). `tanh` is Ember's own formula ([below](#tanh)) and returns the same bits
+on both devices in float32 and float64, as `sigmoid` does in float64.
 
 Each thread handles 4 consecutive elements, 16 bytes of float32, in blocks of 256 threads; the
 last thread of an odd-sized tensor handles the rest one by one.
@@ -149,8 +150,60 @@ The time of one call in µs (best of 300 rounds of 10), before and after:
 | GPU, float64 | 16,000,000 | 1,886 | 2,995 | 1,991 |
 
 Float64 on the GPU takes 1.5 times PyTorch's time; before, it was as fast and wrong from the
-8th digit on. `sigmoid` still calls the library's `exp`, which in float64 is up to 43,000 ulp
-(4.8e-12 relative) from the exact value on both devices.
+8th digit on.
+
+### sigmoid
+
+`sigmoid` was 1 / (1 + exp(-x)) with the standard library's `exp`. Against the same reference,
+for inputs from -100 to 100 (-740 to 40 in float64) whose result is not subnormal:
+
+| Library `exp` in `sigmoid` | Largest error | Also |
+| -------------------------- | ------------: | ---- |
+| CPU, float32 | 5.2 ulp | At -85; 2.1 within -9.5 to 9.5. A NaN returns 0. |
+| CPU, bfloat16 | 2 ulp | A NaN returns 0. |
+| CPU and GPU, float64 | 2.6 million ulp | At -706; 43,000 (4.8e-12 relative) at -11.8. A NaN returns 0. |
+| GPU, float32 | 60 ulp | At -84.6; 12 at -11. The error grows with \|x\|. |
+| GPU, bfloat16 | 2 ulp | |
+
+On the CPU the library's `exp` returns infinity for a NaN, so `sigmoid` returned 0: a diverged
+step looked like a layer of zeros.
+
+Now:
+
+- **float32 on the GPU:** Ember's `exp`: 2^k exp(r) with -x = k ln 2 + r, ln 2 in two parts so
+  that k times the first is exact (with one part the error grows with \|k\|, as above), and
+  the polynomial of Cephes' `expf` for exp(r). 2.4 ulp, the same as PyTorch on the CPU (3.0 on
+  the GPU).
+- **float32 on the CPU:** the library's `exp`, 5.2 ulp: Ember's is 4% slower there.
+- **bfloat16 and float16:** in float32 with the library's `exp`, whose errors round away:
+  0.5 ulp, and a third faster on the CPU than in 16 bits.
+- **float64:** Ember's `exp` with the Taylor series to degree 13: 2.0 ulp, the same bits on
+  both devices and the same error as PyTorch.
+- **A NaN** is put back with a select on `x.eq(x)`. `x.ne(x)` does not find it: Mojo's `ne` is
+  an ordered comparison, false for a NaN.
+
+Where the exact result is subnormal (below -87.3 in float32, -708.4 in float64) the result is
+0 at the latest from -88.4 and -709.8, as before and as in PyTorch.
+
+The time of one call in µs, before and after:
+
+| | Elements | Before | After | PyTorch |
+| --- | ---: | ---: | ---: | ---: |
+| CPU, float32 | 65,536 | 6.9 | 7.0 | 6.9 |
+| CPU, float32 | 1,000,000 | 30.7 | 31.0 | 32.7 |
+| CPU, bfloat16 | 65,536 | 14.2 | 9.5 | 9.5 |
+| CPU, bfloat16 | 1,000,000 | 57.7 | 39.8 | 38.5 |
+| CPU, float64 | 65,536 | 22.0 | 22.6 | 15.3 |
+| CPU, float64 | 1,000,000 | 90.5 | 89.1 | 76.8 |
+| GPU, float32 | 1,000,000 | 8.6 | 8.6 | |
+| GPU, float32 | 4,000,000 | 18.9 | 20.9 | 86.7 |
+| GPU, float32 | 16,000,000 | 349 | 349 | 352 |
+| GPU, bfloat16 | 4,000,000 | 12.4 | 12.5 | 14.1 |
+| GPU, float64 | 4,000,000 | 604 | 625 | 511 |
+| GPU, float64 | 16,000,000 | 2,470 | 2,470 | 2,090 |
+
+Float32 on the GPU is 10% slower at 4 million elements, where input and output just fit the
+GPU's L2 cache and the kernel is not waiting for memory, and unchanged at the other sizes.
 
 ## Sum
 
@@ -822,3 +875,5 @@ to move the 4096 product by up to 7%.
 | Float64 `tanh` from `exp(-2 \|x\|)`, with a quotient of polynomials below 0.5 | The library's float64 `exp` is up to 43,000 ulp off, the result 3,900. With an exact `exp` of Ember's own it was 2.7 ulp but slower than the `expm1` form (970 against 762 µs for 4 million on the GPU). |
 | Float32 `tanh` returning 1 through a select on \|x\| ≥ 7.905, or x held at 9 and the result at 1 | 5% and 11% slower on the CPU for 65,536 elements. Holding x where the quotient first rounds to 1 costs nothing. A separate branch for tiny x cost 5%; one shared leading coefficient gives the same result. |
 | bfloat16 `tanh` on the GPU with the float32 formula | 14.4 µs for 4 million elements against 12.0 with the library's float32 `tanh`, with the same 0.5 ulp. |
+| `sigmoid` as t / (1 + t) or 1 / (1 + t) with t = exp(-\|x\|), scaled in two steps so that subnormal results are exact | 35 to 60% slower than the library's `exp` on the CPU in float32 and float64, 22 to 26% on the GPU in float64. One clamped `exp` is within 4%. |
+| Ember's float32 `exp` for `sigmoid` on the CPU, and for bfloat16 on the GPU | 4% slower than the library's on the CPU (7.2 against 6.95 µs for 65,536). bfloat16 on the GPU: 16.5 against 12.2 µs for 4 million, with the same 0.5 ulp. |

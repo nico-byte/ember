@@ -51,7 +51,9 @@ def relu_grad[
 
 @always_inline
 def sigmoid[d: DType, w: Int](x: SIMD[d, w]) -> SIMD[d, w]:
-    """Sigmoid: 1 / (1 + exp(-x)).
+    """Sigmoid: 1 / (1 + exp(-x)), within 2.4 ulp in float32 on the GPU
+    and 5.2 on the CPU, 2 in float64, and 0.5 in the 16-bit types, which
+    are computed in float32. A NaN stays one.
 
     Parameters:
         d: The element type.
@@ -64,7 +66,83 @@ def sigmoid[d: DType, w: Int](x: SIMD[d, w]) -> SIMD[d, w]:
         The elementwise sigmoid.
     """
     comptime assert d.is_floating_point(), "needs a float type"
-    return 1 / (1 + exp(-x))
+    comptime if d == DType.float64:
+        # The library's float64 exp is 43,000 ulp off at -11, more beyond.
+        var v = x.cast[DType.float64]()
+        return _keep_nan(v, 1 / (1 + _exp64(-v))).cast[d]()
+    else:
+        var v = x.cast[DType.float32]()
+        comptime if d == DType.float32:
+            # The library's exp is 12 ulp off at -11 on the GPU and 60 at
+            # -84. On the CPU it is within 5 and 4% faster than `_exp32`.
+            comptime if is_gpu():
+                return _keep_nan(v, 1 / (1 + _exp32(-v))).cast[d]()
+            else:
+                return _keep_nan(v, 1 / (1 + exp(-v))).cast[d]()
+        else:
+            # 16-bit types: the library's errors round away.
+            return _keep_nan(v, 1 / (1 + exp(-v))).cast[d]()
+
+
+@always_inline
+def _keep_nan[d: DType, w: Int](x: SIMD[d, w], y: SIMD[d, w]) -> SIMD[d, w]:
+    """y, and x where x is a NaN. The library's exp returns infinity for a
+    NaN on the CPU, so sigmoid returned 0. (`x.ne(x)` cannot find a NaN:
+    it is an ordered comparison, false for one.)"""
+    return x.eq(x).select(y, x)
+
+
+@always_inline
+def _exp32[w: Int](z0: SIMD[DType.float32, w]) -> SIMD[DType.float32, w]:
+    """exp(z) in float32 for sigmoid: 2^k exp(r) with z = k ln(2) + r and
+    exp(r) from the polynomial of Cephes' expf. ln(2) is in two parts, the
+    first with 9 bits, so that k times it is exact: with one part the
+    error grows with |k|.
+
+    z is held between -87.3 (2^-126, the smallest scale) and 89, where k is
+    128 and the scale's bits are those of infinity. A NaN becomes 89: the
+    cast of a NaN to an integer is undefined."""
+    comptime T = SIMD[DType.float32, w]
+    var z = z0.gt(T(-87.3)).select(z0, T(-87.3))
+    z = z.lt(T(89)).select(z, T(89))
+    var k = math.floor(z.fma(T(1.44269504088896341), T(0.5)))
+    var r = k.fma(T(-0.693359375), z)
+    r = k.fma(T(2.12194440e-4), r)
+    var p = T(1.9875691500e-4)
+    p = p.fma(r, 1.3981999507e-3)
+    p = p.fma(r, 8.3334519073e-3)
+    p = p.fma(r, 4.1665795894e-2)
+    p = p.fma(r, 1.6666665459e-1)
+    p = p.fma(r, 5.0000001201e-1)
+    var e = p.fma(r * r, r) + 1
+    return e * bitcast[DType.float32, w]((k.cast[DType.int32]() + 127) << 23)
+
+
+@always_inline
+def _exp64[w: Int](z0: SIMD[DType.float64, w]) -> SIMD[DType.float64, w]:
+    """exp(z) in float64 for sigmoid, as `_exp32`: the Taylor series to
+    degree 13 for exp(r), z held between -708.3 and 710."""
+    comptime T = SIMD[DType.float64, w]
+    var z = z0.gt(T(-708.3)).select(z0, T(-708.3))
+    z = z.lt(T(710)).select(z, T(710))
+    var k = math.floor(z.fma(T(1.4426950408889634), T(0.5)))
+    var r = k.fma(T(-6.93147180369123816490e-01), z)
+    r = k.fma(T(-1.90821492927058770002e-10), r)
+    var e = T(1.0 / 6227020800.0)
+    e = e.fma(r, 1.0 / 479001600.0)
+    e = e.fma(r, 1.0 / 39916800.0)
+    e = e.fma(r, 1.0 / 3628800.0)
+    e = e.fma(r, 1.0 / 362880.0)
+    e = e.fma(r, 1.0 / 40320.0)
+    e = e.fma(r, 1.0 / 5040.0)
+    e = e.fma(r, 1.0 / 720.0)
+    e = e.fma(r, 1.0 / 120.0)
+    e = e.fma(r, 1.0 / 24.0)
+    e = e.fma(r, 1.0 / 6.0)
+    e = e.fma(r, 0.5)
+    e = e.fma(r, 1.0)
+    e = e.fma(r, 1.0)
+    return e * bitcast[DType.float64, w]((k.cast[DType.int64]() + 1023) << 52)
 
 
 @always_inline
@@ -159,10 +237,11 @@ def _tanh64[w: Int](x: SIMD[DType.float64, w]) -> SIMD[DType.float64, w]:
     m = 2^k (exp(r) - 1) + (2^k - 1): exp(r) - 1 is r times a polynomial
     of degree 12 (the Taylor series; what is left out is under 2e-17 of
     it), and 2^k - 1 is exact. From |x| = 20 on, m rounds to -1 and the
-    result to 1 or -1."""
+    result to 1 or -1. A NaN is computed as 20 and put back at the end:
+    the cast of a NaN to an integer is undefined."""
     comptime T = SIMD[DType.float64, w]
     var a = abs(x)
-    a = a.gt(T(20)).select(T(20), a)
+    a = a.lt(T(20)).select(a, T(20))
     var z = -2 * a
     var k = math.floor(z.fma(T(1.4426950408889634), T(0.5)))
     # ln(2) in two parts: k times the first is exact.
@@ -184,7 +263,7 @@ def _tanh64[w: Int](x: SIMD[DType.float64, w]) -> SIMD[DType.float64, w]:
     e = e * r
     var scale = bitcast[DType.float64, w]((k.cast[DType.int64]() + 1023) << 52)
     var m = scale.fma(e, scale - 1)
-    return math.copysign(-m / (m + 2), x)
+    return _keep_nan(x, math.copysign(-m / (m + 2), x))
 
 
 @always_inline

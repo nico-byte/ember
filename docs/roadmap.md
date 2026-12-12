@@ -74,8 +74,8 @@ The steps:
    the device dispatch. Elementwise kernels are in (`ember.kernels.gpu.elementwise`): the
    tensor operators (`+ - * / **`, with a tensor or a scalar), `relu`, `relu_`,
    `relu_backward`, `sigmoid` and `tanh` run on the device of their input. They apply the
-   CPU's SIMD formulas, 4 elements per thread, and agree with the CPU to 8.4e-7 relative
-   (`sigmoid`) or better. On the RTX 5060 Ti a large `add` moves 340-350 GB/s, 78 % of the
+   CPU's SIMD formulas, 4 elements per thread, and agree with the CPU to 2.5e-6 relative
+   (`**`) or better. On the RTX 5060 Ti a large `add` moves 340-350 GB/s, 78 % of the
    memory's 448 GB/s; a small one costs about 15 µs, mostly allocating the output, which
    step 2 addresses. Tensors on two devices, or a failed launch, stop the process: these
    operators cannot raise.

@@ -320,6 +320,100 @@ def check_tanh(mut results: TensorTestResults) raises:
     _check_tanh[F64](results, "float64", 8)
 
 
+def _sigmoid_error[dtype: DType](x: Tensor[dtype], y: Tensor[dtype]) -> Float64:
+    """The largest distance of y from sigmoid(x) in units in the last
+    place; 1e300 if an element is not a number or outside 0 to 1. The
+    exact value is 1 / (2 + expm1(-x)) with the library's float64 expm1,
+    which is within 1 ulp (its exp is not)."""
+    var worst = 0.0
+    for i in range(x.size):
+        var got = Float64(y.load(i))
+        if isnan(got) or got < 0 or got > 1:
+            return 1e300
+        var want = 1.0 / (2.0 + math.expm1(-Float64(x.load(i))))
+        worst = max(worst, _ulps[dtype](got, want))
+    return worst
+
+
+def _check_sigmoid[
+    dtype: DType
+](
+    mut results: TensorTestResults,
+    name: String,
+    bound: Float64,
+    apart_bound: Float64,
+) raises:
+    # -30 to 30 in steps of 0.001, and magnitudes from 1e-6 with both
+    # signs.
+    var x = Tensor[dtype]([60001 + 2000])
+    for i in range(60001):
+        x.store(i, Scalar[dtype](-30.0 + 0.001 * Float64(i)))
+    for i in range(2000):
+        var m = math.exp(math.log(1e-6) + math.log(3e7) * Float64(i) / 1999.0)
+        x.store(60001 + i, Scalar[dtype](m if i % 2 == 0 else -m))
+    var values: List[Float64] = [
+        math.nan[F64](),
+        100.0,
+        math.inf[F64](),
+        -math.inf[F64](),
+        0.0,
+    ]
+    var expected: List[Float64] = [0.0, 1.0, 1.0, 0.0, 0.5]
+    var special = Tensor[dtype]([5])
+    for i in range(5):
+        special.store(i, Scalar[dtype](values[i]))
+    var devices: List[Device] = [Device.cpu()]
+    if gpu_count() > 0:
+        devices.append(Device.gpu())
+    for device in devices:
+        var tag = String(
+            name, " sigmoid on the ", "CPU" if device.is_cpu() else "GPU"
+        )
+        var worst = _sigmoid_error(x, sigmoid(x.to(device)).cpu())
+        results.assert_close(
+            Float64(Int(worst <= bound)),
+            1,
+            String(tag, ": ", worst, " ulp, at most ", bound),
+        )
+        var s = sigmoid(special.to(device)).cpu()
+        results.assert_close(
+            Float64(Int(isnan(s.load(0)))), 1, tag + ": a NaN stays one"
+        )
+        var ends = True
+        for i in range(1, 5):
+            ends = ends and Float64(s.load(i)) == expected[i]
+        results.assert_close(
+            Float64(Int(ends)),
+            1,
+            tag + ": 1 at 100 and infinity, 0 at -infinity, 0.5 at 0",
+        )
+    if gpu_count() > 0:
+        var cpu = sigmoid(x)
+        var gpu = sigmoid(x.to(Device.gpu())).cpu()
+        var apart = 0.0
+        for i in range(x.size):
+            apart = max(
+                apart,
+                _ulps[dtype](Float64(gpu.load(i)), Float64(cpu.load(i))),
+            )
+        results.assert_close(
+            Float64(Int(apart <= apart_bound)),
+            1,
+            String(name, " sigmoid: the devices are ", apart, " ulp apart"),
+        )
+
+
+def check_sigmoid(mut results: TensorTestResults) raises:
+    print("\nTest: sigmoid accuracy")
+    # With the standard library's exp: a NaN returned 0 on the CPU, float64
+    # was 43,000 ulp off at -11 and float32 on the GPU 12.
+    # float32 runs the library's exp on the CPU and Ember's on the GPU.
+    _check_sigmoid[F32](results, "float32", 4, 5)
+    _check_sigmoid[BF16](results, "bfloat16", 0.52, 1)
+    # Against a reference that is itself 2 ulp off.
+    _check_sigmoid[F64](results, "float64", 6, 1)
+
+
 def check_gpu_reductions(mut results: TensorTestResults) raises:
     if gpu_count() == 0:
         print("\nSkipped: GPU reductions (no GPU)")
@@ -873,6 +967,7 @@ def device_test() raises:
     check_gpu_tensors(results)
     check_gpu_elementwise(results)
     check_tanh(results)
+    check_sigmoid(results)
     check_gpu_reductions(results)
     check_gpu_pooling(results)
     check_gpu_matmul(results)
