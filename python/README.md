@@ -1,7 +1,7 @@
 # ember-mojo
 
-Fast matrix products and neural network training for NumPy arrays, with an API like
-PyTorch's. It is [Ember](https://github.com/nico-byte/ember), a tensor, autograd and
+Fast matrix products and neural network training for NumPy arrays, on the CPU and on a
+GPU, with an API like PyTorch's. It is [Ember](https://github.com/nico-byte/ember), a tensor, autograd and
 neural network library written in [Mojo](https://mojolang.org).
 
 ```sh
@@ -56,14 +56,96 @@ A small CNN on MNIST trains at 3.5 s per epoch from Python, 4 % slower than the 
 written in Mojo. The [guide](https://nico-byte.github.io/ember/getting-started/python/)
 lists the whole API.
 
+## Training on a GPU
+
+Create the layers with `device="gpu"` and put the batches in `ember.Tensor`s on the GPU.
+The rest of the step stays the same:
+
+```python
+model = ember.Sequential(
+    ember.Linear(784, 128, device="gpu"),
+    ember.ReLU(),
+    ember.Linear(128, 10, device="gpu"),
+)
+opt = ember.Adam(model.parameters(), lr=1e-3)
+tape = ember.Tape()
+
+for images, labels in batches:  # float32 [64, 784] and int labels [64]
+    x = ember.Tensor(images, device="gpu")
+    y = ember.Tensor(labels, device="gpu")
+    loss = ember.cross_entropy(model(tape.input(x)), y)
+    tape.backward(loss)
+    opt.step()
+    opt.zero_grad()
+    print(loss.item())
+    tape.reset()
+```
+
+The GPU kernels are Ember's own, written in Mojo. For small models the launches cost more
+than the kernels, so `ember.capture(step)` records the GPU work of one step, and
+`replay()` runs it with one call:
+
+```python
+x = ember.Tensor.zeros((64, 784), device="gpu")
+y = ember.Tensor.zeros((64,), dtype="int32", device="gpu")
+loss_out = ember.Tensor.zeros((), device="gpu")
+
+
+def step():
+    opt.zero_grad()
+    loss = ember.cross_entropy(model(tape.input(x)), y)
+    tape.backward(loss)
+    opt.step()
+    loss_out.copy_from(loss)
+    tape.reset()
+
+
+graph = ember.capture(step)
+for images, labels in batches:
+    x.copy_from(images)
+    y.copy_from(labels)
+    graph.replay()
+    print(loss_out.item())
+```
+
+On an RTX 5060 Ti, a step of an MLP (784-128-10, batch 64) takes 0.21 to 0.29 ms eager
+and 0.07 to 0.09 ms captured, against 0.57 ms for PyTorch eager and 0.09 ms for PyTorch
+with a CUDA graph.
+
+- `ember.Tape("bfloat16")` computes the step in bfloat16 on tensor cores, as
+  `torch.autocast` does; the weights and the optimizer stay float32.
+- `ember.set_float32_matmul_precision("high")` lets float32 products use tensor cores in
+  TF32, as in PyTorch.
+
+## Your own formulas
+
+`ember.compile` turns a Python function of NumPy operations into one loop, or one GPU
+kernel, and works out its derivative:
+
+```python
+@ember.compile
+def gelu(x):
+    return 0.5 * x * (1 + np.tanh(0.7978845608 * (x + 0.044715 * x**3)))
+
+
+y = gelu(array)                 # on an array: a new float32 array, or out=
+h = gelu(tape.input(x))         # on a Value: one operation on the tape, CPU or GPU
+```
+
+For 1,048,576 elements on the CPU this GELU takes 0.10 ms, against 37 ms for the same
+function in NumPy. The first call of a formula compiles it, about 5 seconds; the result
+is cached for later runs.
+
 ## How it works
 
 The package contains the Mojo source of Ember. The first `import ember` compiles it
 for the CPU of your machine, for example with AVX-512 on a recent x86 CPU or NEON on Apple
-silicon. This takes about 10 seconds. Later imports use the compiled file from a cache.
+silicon, and for its GPU if Mojo finds one. This takes about 10 seconds. Later imports use
+the compiled file from a cache.
 
-The functions read the NumPy arrays in place and write the result into a new array. There is
-no copy when the inputs are C-contiguous and have the result dtype.
+The functions read the NumPy arrays in place and write the result into a new array, or into
+the array that `out=` names. There is no copy when the inputs are C-contiguous and have the
+result dtype.
 
 ## Requirements
 
@@ -71,6 +153,8 @@ no copy when the inputs are C-contiguous and have the result dtype.
   platforms of the Mojo compiler.
 - Python 3.10 to 3.14.
 - The `mojo` and `max` packages, about 1 GB. pip installs them as dependencies.
+- For the GPU: a GPU that Mojo supports, with its driver. Only an NVIDIA RTX 5060 Ti
+  (Linux under WSL 2) has been tested.
 
 ## Matrix products
 
@@ -80,6 +164,8 @@ no copy when the inputs are C-contiguous and have the result dtype.
 | `matmul_nt(a, b)`    | `a @ b.T` for 2D arrays.                                                 |
 
 Both accept float32 and float64 arrays. The result is float64 if an operand is float64.
+`out=` writes the result into an array you give, which saves the page faults of a new
+array for a large result.
 
 ## Speed
 
