@@ -4,6 +4,7 @@ All changes to Ember, by version. `scripts/release.py` writes this file from the
 
 ## [0.3.0](https://github.com/nico-byte/ember/releases/tag/v0.3.0) - 2026-12-12
 
+- Show GPU training, step capture, compile and out= in the package README ([d566a25](https://github.com/nico-byte/ember/commit/d566a253785d2980a2b5388f704bc38f87bece22))
 - Add ember.compile: a Python function as one loop or one GPU kernel ([5eb8729](https://github.com/nico-byte/ember/commit/5eb872978685c26f1d48f08b06f330224bca01c7))
 - Keep the gradient of sum as one number; own log, square root, parallel sum ([bf27062](https://github.com/nico-byte/ember/commit/bf27062a66fa45c811fee9eff865a11563423efb))
 - Add map: a formula over tensors and scalars in one loop or one GPU kernel ([0b3f02a](https://github.com/nico-byte/ember/commit/0b3f02ab5ed7080aa42b6690ecc808a50a75c53e))
